@@ -1,0 +1,49 @@
+# SBU Default Configuration
+# All values from the paper unless noted otherwise.
+
+model:
+  name: "internistai/II-Medical-8B"     # paper's model (Qwen3-8B fine-tuned)
+  # Alternative smaller models for testing:
+  # name: "Qwen/Qwen2.5-1.5B"
+  # name: "meta-llama/Llama-3.2-3B"
+  max_length: 512
+
+embedding:
+  model: "text-embedding-ada-002"
+  dimension: 1536
+
+memory:
+  store_size: 2000
+  top_k: 5
+  oversampling_factor: 3
+  semantic_weight: 0.7
+  keyword_weight: 0.3
+  index_rebuild_threshold: 100     # tau
+
+parameter:
+  lambda_f: 1.5                    # forgetting coefficient
+  temperature: 2.0                 # softmax temperature
+  learning_rate: 1.0e-5
+  epochs: 3
+  batch_size: 4
+  entropy_fallback: true
+
+evaluation:
+  forget_sizes: [100, 1000]        # QF=100 and QF=1000
+  num_runs: 3                      # paper reports mean and std over 3 runs
+  datasets:
+    - medqa
+    - medmcqa
+    - medreason
+
+baselines:
+  parameter_level:
+    - original                     # no unlearning
+    - gradient_ascent              # GA
+    - npo                          # Negative Preference Optimization
+    - sequential_lora              # Sequential LoRA/Retrain
+    - adapter_merging              # TIES adapter merging
+  memory_level:
+    - naive_deletion               # delete target entries only
+    - reindexing                   # rebuild vector index
+    - retraining_oracle            # rebuild from retain set (upper bound)

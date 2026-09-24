@@ -1,0 +1,32 @@
+# Data (downloaded, not committed)
+data/
+*.csv
+*.jsonl
+
+# Model checkpoints
+checkpoints/
+outputs/
+wandb/
+
+# Python
+__pycache__/
+*.pyc
+*.egg-info/
+dist/
+build/
+venv/
+.venv/
+
+# Environment
+.env
+
+# Jupyter
+.ipynb_checkpoints/
+
+# OS
+.DS_Store
+Thumbs.db
+
+# IDE
+.vscode/
+.idea/

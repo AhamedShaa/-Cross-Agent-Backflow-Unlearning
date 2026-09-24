@@ -1,0 +1,31 @@
+# Core ML
+torch==2.4.1
+transformers==4.45.2
+accelerate==1.0.1
+peft==0.13.2
+datasets==3.0.1
+evaluate==0.4.3
+
+# Embeddings and vector store
+openai==1.51.2
+chromadb==0.5.12
+rank-bm25==0.2.2
+
+# Experiment tracking
+scikit-learn==1.5.2
+numpy==1.26.4
+pandas==2.2.3
+matplotlib==3.9.2
+seaborn==0.13.2
+tqdm==4.66.5
+
+# Notebooks
+jupyterlab==4.2.5
+ipywidgets==8.1.5
+
+# Config and utilities
+pyyaml==6.0.2
+python-dotenv==1.0.1
+
+# Reproducibility
+safetensors==0.4.5
