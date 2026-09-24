@@ -1,0 +1,54 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "sbu"
+version = "0.1.0"
+description = "Synchronized Backflow Unlearning for LLM agents"
+requires-python = ">=3.10"
+dependencies = [
+    "torch==2.4.1",
+    "transformers==4.45.2",
+    "accelerate==1.0.1",
+    "peft==0.13.2",
+    "datasets==3.0.1",
+    "evaluate==0.4.3",
+    "openai==1.51.2",
+    "chromadb==0.5.12",
+    "rank-bm25==0.2.2",
+    "numpy==1.26.4",
+    "pyyaml==6.0.2",
+    "python-dotenv==1.0.1",
+    "safetensors==0.4.5",
+    "tqdm==4.66.5",
+]
+
+[project.optional-dependencies]
+notebooks = [
+    "jupyterlab==4.2.5",
+    "ipywidgets==8.1.5",
+    "matplotlib==3.9.2",
+    "seaborn==0.13.2",
+    "pandas==2.2.3",
+    "scikit-learn==1.5.2",
+]
+dev = [
+    "sbu[notebooks]",
+    "pytest>=8.0",
+    "pytest-cov>=5.0",
+]
+
+# PyTorch CUDA 12.1 wheels.
+# Remove this section if you want CPU-only torch (installs from PyPI instead).
+[[tool.uv.index]]
+name = "pytorch-cu121"
+url = "https://download.pytorch.org/whl/cu121"
+explicit = true
+
+[tool.uv.sources]
+torch = { index = "pytorch-cu121" }
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-v"

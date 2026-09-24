@@ -54,23 +54,27 @@ sbu-project/
 
 ## Setup
 
-### 1. Clone and create environment
+### 1. Clone and install uv
 
 ```bash
 git clone https://github.com/YOUR_USERNAME/sbu-unlearning.git
-cd sbu-unlearning
+cd sbu-unlearning/sbu-project
 
-python -m venv venv
-source venv/bin/activate   # Linux/Mac
-# venv\Scripts\activate    # Windows
+# Install uv (replaces pip + venv management)
+pip install uv
+# Linux/Mac alternative: curl -LsSf https://astral.sh/uv/install.sh | sh
 ```
 
 ### 2. Install dependencies
 
 ```bash
-pip install -r requirements.txt
-pip install -e .   # install sbu as editable package
+# Creates .venv and installs everything in one step
+uv sync --extra dev
 ```
+
+`uv.lock` is committed to the repo — this guarantees every collaborator gets byte-for-byte identical packages. No more "works on my machine."
+
+**CPU-only machines:** Edit `pyproject.toml`, remove the `[tool.uv.sources]` block, then `uv sync --extra dev`. PyTorch CPU wheels install from PyPI automatically.
 
 ### 3. GPU setup
 
@@ -80,12 +84,12 @@ Tested on: NVIDIA A100 (40GB), RTX 4090 (24GB), RTX 3090 (24GB).
 Check your GPU:
 ```bash
 nvidia-smi
-python -c "import torch; print(torch.cuda.is_available()); print(torch.cuda.get_device_name(0))"
+uv run python -c "import torch; print(torch.cuda.is_available()); print(torch.cuda.get_device_name(0))"
 ```
 
 If using Google Colab:
 - Runtime > Change runtime type > GPU (T4 or A100)
-- The notebooks include Colab-specific setup cells
+- Install uv in the first cell: `!pip install uv && uv sync --extra dev`
 
 If using a cloud instance (Lambda, RunPod, Vast.ai):
 - Select an instance with at least 24GB VRAM
@@ -93,19 +97,17 @@ If using a cloud instance (Lambda, RunPod, Vast.ai):
 
 ### 4. Set API keys
 
+Copy the template and add your key:
 ```bash
-export OPENAI_API_KEY="sk-..."   # for text-embedding-ada-002
-```
-
-Or create a `.env` file:
-```
-OPENAI_API_KEY=sk-...
+cp .env.example .env      # Linux/Mac
+copy .env.example .env    # Windows
+# Edit .env: set OPENAI_API_KEY=sk-...
 ```
 
 ### 5. Download datasets
 
 ```bash
-python scripts/download_data.py
+uv run python scripts/download_data.py
 ```
 
 This downloads MedQA, MedMCQA, and MedReason from HuggingFace.
@@ -113,10 +115,18 @@ This downloads MedQA, MedMCQA, and MedReason from HuggingFace.
 ### 6. Run experiments
 
 ```bash
-jupyter lab
+uv run jupyter lab
 ```
 
-Open notebooks in order. Each is self-contained with explanations.
+Open notebooks in order (01 → 07). Each is self-contained with explanations.
+
+### 7. Run tests
+
+```bash
+uv run pytest tests/ -v
+```
+
+Tests cover the three pure-Python components (Blocklist, DependencyGraph, AuditLog) — no GPU or API key required.
 
 ## Key hyperparameters (from the paper)
 

@@ -17,6 +17,9 @@ build/
 venv/
 .venv/
 
+# uv — lock file IS committed (reproducibility); managed env is not
+# uv.lock  <-- do NOT ignore this; it must be tracked in git
+
 # Environment
 .env
 

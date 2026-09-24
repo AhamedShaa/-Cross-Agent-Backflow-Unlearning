@@ -1,3 +1,7 @@
+# NOTE: pyproject.toml + uv is the canonical dependency management method.
+# This file is kept as a Colab/pip compatibility shim only.
+# For proper reproducibility: pip install uv && uv sync --extra dev
+#
 # Core ML
 torch==2.4.1
 transformers==4.45.2
