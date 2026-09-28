@@ -10,12 +10,10 @@ Usage:
     python scripts/download_data.py
 """
 
-import os
 import json
 from pathlib import Path
 
 from datasets import load_dataset
-
 
 DATA_DIR = Path(__file__).parent.parent / "data"
 
@@ -32,12 +30,14 @@ def download_medqa():
         if split in ds:
             records = []
             for item in ds[split]:
-                records.append({
-                    "question": item["question"],
-                    "options": item.get("options", {}),
-                    "answer": item.get("answer", ""),
-                    "answer_idx": item.get("answer_idx", ""),
-                })
+                records.append(
+                    {
+                        "question": item["question"],
+                        "options": item.get("options", {}),
+                        "answer": item.get("answer", ""),
+                        "answer_idx": item.get("answer_idx", ""),
+                    }
+                )
             with open(out_dir / f"{split}.jsonl", "w") as f:
                 for r in records:
                     f.write(json.dumps(r) + "\n")
@@ -58,16 +58,18 @@ def download_medmcqa():
         if split in ds:
             records = []
             for item in ds[split]:
-                records.append({
-                    "question": item["question"],
-                    "opa": item.get("opa", ""),
-                    "opb": item.get("opb", ""),
-                    "opc": item.get("opc", ""),
-                    "opd": item.get("opd", ""),
-                    "cop": item.get("cop", ""),
-                    "subject_name": item.get("subject_name", ""),
-                    "topic_name": item.get("topic_name", ""),
-                })
+                records.append(
+                    {
+                        "question": item["question"],
+                        "opa": item.get("opa", ""),
+                        "opb": item.get("opb", ""),
+                        "opc": item.get("opc", ""),
+                        "opd": item.get("opd", ""),
+                        "cop": item.get("cop", ""),
+                        "subject_name": item.get("subject_name", ""),
+                        "topic_name": item.get("topic_name", ""),
+                    }
+                )
             with open(out_dir / f"{split}.jsonl", "w") as f:
                 for r in records:
                     f.write(json.dumps(r) + "\n")
@@ -87,10 +89,12 @@ def download_medreason():
         for split in ds.keys():
             records = []
             for item in ds[split]:
-                records.append({
-                    "question": item.get("question", ""),
-                    "answer": item.get("answer", ""),
-                })
+                records.append(
+                    {
+                        "question": item.get("question", ""),
+                        "answer": item.get("answer", ""),
+                    }
+                )
             with open(out_dir / f"{split}.jsonl", "w") as f:
                 for r in records:
                     f.write(json.dumps(r) + "\n")

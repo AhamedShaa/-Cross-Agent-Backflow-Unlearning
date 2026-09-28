@@ -1,6 +1,3 @@
-from sbu.memory.audit import AuditLog
-
-
 def _log_entry(audit, request_id="req_001"):
     return audit.log_deletion(
         request_id=request_id,
@@ -47,9 +44,16 @@ def test_tampered_prev_hash_fails(audit):
 def test_entry_contains_required_fields(audit):
     entry = _log_entry(audit)
     required = {
-        "request_id", "timestamp", "forget_ids", "dependency_closure",
-        "deleted_nodes", "outdated_nodes", "blocklist_size_after",
-        "index_rebuilt", "prev_hash", "entry_hash",
+        "request_id",
+        "timestamp",
+        "forget_ids",
+        "dependency_closure",
+        "deleted_nodes",
+        "outdated_nodes",
+        "blocklist_size_after",
+        "index_rebuilt",
+        "prev_hash",
+        "entry_hash",
     }
     assert required.issubset(entry.keys())
 
@@ -59,3 +63,19 @@ def test_get_entries_returns_copy(audit):
     entries = audit.get_entries()
     entries.clear()
     assert audit.entry_count == 1  # original unaffected
+
+
+def test_not_found_recorded_and_hashed(audit):
+    entry = audit.log_deletion(
+        request_id="req_001",
+        forget_ids=["mem_001", "ghost"],
+        dependency_closure=set(),
+        deleted_nodes=set(),
+        outdated_nodes=set(),
+        blocklist_size=2,
+        index_rebuilt=False,
+        not_found=["ghost"],
+    )
+    assert entry["not_found"] == ["ghost"]
+    audit._entries[0]["not_found"] = []
+    assert audit.verify_chain() is False

@@ -22,14 +22,15 @@ Paper reference: Section 3.2.1
 
 from rank_bm25 import BM25Okapi
 
-from config import (
+from sbu.config import (
     KEYWORD_WEIGHT,
     OVERSAMPLING_FACTOR,
     SEMANTIC_WEIGHT,
     TOP_K,
 )
-from memory.blocklist import Blocklist
-from memory.store import MemoryStore
+
+from .blocklist import Blocklist
+from .store import MemoryStore
 
 
 class HybridRetriever:
@@ -54,7 +55,10 @@ class HybridRetriever:
         """
         # Step 1: Get more candidates than needed (oversampling)
         # This compensates for items lost to blocklist filtering
-        n_candidates = self._top_k * self._oversampling
+        # Capped at the store size: Chroma warns when asked for more.
+        n_candidates = min(self._top_k * self._oversampling, self._store.count)
+        if n_candidates == 0:
+            return []
 
         # Semantic search via Chroma
         raw_results = self._store.query_semantic(
@@ -75,12 +79,14 @@ class HybridRetriever:
             distance = raw_results["distances"][0][i]
             semantic_score = 1.0 - distance
 
-            candidates.append({
-                "id": cid,
-                "document": doc,
-                "metadata": meta,
-                "semantic_score": semantic_score,
-            })
+            candidates.append(
+                {
+                    "id": cid,
+                    "document": doc,
+                    "metadata": meta,
+                    "semantic_score": semantic_score,
+                }
+            )
 
         # Step 2: BM25 keyword scoring
         # Tokenize all candidate documents for BM25
@@ -88,7 +94,9 @@ class HybridRetriever:
         if tokenized_docs:
             bm25 = BM25Okapi(tokenized_docs)
             query_tokens = query.lower().split()
-            keyword_scores = bm25.get_scores(query_tokens)
+            # BM25Okapi can yield negative scores on tiny corpora (terms
+            # present in most documents get negative IDF); clamp to 0.
+            keyword_scores = [max(0.0, float(s)) for s in bm25.get_scores(query_tokens)]
 
             # Normalize BM25 scores to [0, 1]
             max_kw = max(keyword_scores) if max(keyword_scores) > 0 else 1.0
@@ -107,27 +115,23 @@ class HybridRetriever:
 
         # Step 4: Blocklist filtering — O(1) per candidate
         # This is where Invariant 1 is enforced
-        filtered = [
-            c for c in candidates
-            if not self._blocklist.is_blocked(c["id"])
-        ]
+        filtered = [c for c in candidates if not self._blocklist.is_blocked(c["id"])]
 
         # Step 5: Filter outdated items
-        filtered = [
-            c for c in filtered
-            if c["metadata"].get("status") != "outdated"
-        ]
+        filtered = [c for c in filtered if c["metadata"].get("status") != "outdated"]
 
         # Step 6: Sort by hybrid score, return top-k
         filtered.sort(key=lambda x: x["score"], reverse=True)
 
         results = []
         for c in filtered[: self._top_k]:
-            results.append({
-                "id": c["id"],
-                "document": c["document"],
-                "metadata": c["metadata"],
-                "score": c["score"],
-            })
+            results.append(
+                {
+                    "id": c["id"],
+                    "document": c["document"],
+                    "metadata": c["metadata"],
+                    "score": c["score"],
+                }
+            )
 
         return results

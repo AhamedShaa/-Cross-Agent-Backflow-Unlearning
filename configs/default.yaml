@@ -2,7 +2,7 @@
 # All values from the paper unless noted otherwise.
 
 model:
-  name: "internistai/II-Medical-8B"     # paper's model (Qwen3-8B fine-tuned)
+  name: "Intelligent-Internet/II-Medical-8B"     # paper's model (Qwen3-8B fine-tuned)
   # Alternative smaller models for testing:
   # name: "Qwen/Qwen2.5-1.5B"
   # name: "meta-llama/Llama-3.2-3B"

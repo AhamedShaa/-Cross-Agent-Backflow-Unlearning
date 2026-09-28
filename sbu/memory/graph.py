@@ -111,7 +111,7 @@ class DependencyGraph:
         return closure
 
     def process_deletion(
-        self, forget_ids: list[str]
+        self, forget_ids: list[str], closure: set[str] | None = None
     ) -> tuple[set[str], set[str]]:
         """
         Process a deletion request through the dependency graph.
@@ -123,59 +123,55 @@ class DependencyGraph:
         Example cascade:
           m_001 (forgotten) → s_001 (ref 2→0, deleted) → r_001 (ref 1→0, deleted)
 
+        Args:
+          forget_ids: IDs requested for deletion
+          closure:    precomputed Dep(forget_ids); computed if omitted
+
         Returns:
           to_delete: set of derived IDs to physically delete (ref = 0)
           to_mark_outdated: set of derived IDs to flag (ref > 0)
         """
-        closure = self.compute_dependency_closure(forget_ids)
+        if closure is None:
+            closure = self.compute_dependency_closure(forget_ids)
 
         # All nodes being removed: forget set + any derived with ref→0
         removed: set[str] = set(forget_ids)
         to_delete: set[str] = set()
-        to_mark_outdated: set[str] = set()
 
-        # Iterative cascade: keep processing until no new deletions
+        # Iterate to a fixpoint. Every surviving closure node is re-evaluated
+        # on each pass, because a parent may be cascade-deleted after the
+        # node was first seen with live parents.
         changed = True
         while changed:
             changed = False
-            for derived_id in list(closure - to_delete - to_mark_outdated):
+            for derived_id in closure - to_delete:
                 parents = self._parents.get(derived_id, [])
-                # Count parents that are removed (forgotten OR cascade-deleted)
-                live_parents = [p for p in parents if p not in removed]
-                new_ref = len(live_parents)
-                self._ref_counts[derived_id] = new_ref
-
-                if new_ref <= 0:
+                if not any(p not in removed for p in parents):
                     to_delete.add(derived_id)
-                    removed.add(derived_id)  # this node is now removed too
-                    changed = True  # might cascade further
-                else:
-                    to_mark_outdated.add(derived_id)
-                    self._outdated.add(derived_id)
+                    removed.add(derived_id)
+                    changed = True
 
-        # A node might first be marked outdated then cascade-deleted
-        # in a later iteration. Clean up the overlap.
-        to_mark_outdated -= to_delete
+        to_mark_outdated = closure - to_delete
 
-        # Clean up graph edges for all removed nodes
+        # Final ref counts for survivors
+        for derived_id in to_mark_outdated:
+            live = [p for p in self._parents.get(derived_id, []) if p not in removed]
+            self._ref_counts[derived_id] = len(live)
+            self._parents[derived_id] = live
+        self._outdated.update(to_mark_outdated)
+
+        # Clean up graph state for all removed nodes
         for rid in removed:
-            if rid in self._children:
-                del self._children[rid]
-            # Remove from children's parent lists
-            for derived_id in closure:
-                if derived_id in self._parents:
-                    self._parents[derived_id] = [
-                        p for p in self._parents[derived_id]
-                        if p not in removed
+            # Detach from surviving parents' child lists
+            for parent in self._parents.get(rid, []):
+                if parent not in removed and parent in self._children:
+                    self._children[parent] = [
+                        c for c in self._children[parent] if c != rid
                     ]
-
-        # Clean up fully deleted derived nodes
-        for did in to_delete:
-            if did in self._parents:
-                del self._parents[did]
-            if did in self._ref_counts:
-                del self._ref_counts[did]
-            self._outdated.discard(did)
+            self._children.pop(rid, None)
+            self._parents.pop(rid, None)
+            self._ref_counts.pop(rid, None)
+            self._outdated.discard(rid)
 
         return to_delete, to_mark_outdated
 

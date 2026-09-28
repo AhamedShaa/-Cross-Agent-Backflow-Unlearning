@@ -19,11 +19,12 @@ Paper reference: Section 3.2.1, Algorithm 1 Step A
 
 import uuid
 
-from config import INDEX_REBUILD_THRESHOLD
-from memory.audit import AuditLog
-from memory.blocklist import Blocklist
-from memory.graph import DependencyGraph
-from memory.store import MemoryStore
+from sbu.config import INDEX_REBUILD_THRESHOLD
+
+from .audit import AuditLog
+from .blocklist import Blocklist
+from .graph import DependencyGraph
+from .store import MemoryStore
 
 
 class MemoryUnlearner:
@@ -51,6 +52,10 @@ class MemoryUnlearner:
         """
         request_id = f"del_{uuid.uuid4().hex[:6]}"
 
+        # IDs that are not in the store were never memorised (or were
+        # already deleted). Report them rather than silently no-op.
+        not_found = [fid for fid in forget_ids if self._store.get_by_id(fid) is None]
+
         # ─── Step 1: Block targets immediately ───────────────────
         # This is the FIRST action: instant protection.
         # From this moment, retrieval cannot return these IDs.
@@ -66,7 +71,7 @@ class MemoryUnlearner:
         #   ref hits 0 → add to delete set (isolated)
         #   ref > 0   → mark outdated (shared)
         to_delete, to_mark_outdated = self._graph.process_deletion(
-            forget_ids
+            forget_ids, closure=closure
         )
 
         # Also block all derived nodes that will be deleted
@@ -84,7 +89,8 @@ class MemoryUnlearner:
         # ─── Step 5: Rebuild index if needed ─────────────────────
         index_rebuilt = False
         if self._blocklist.needs_index_rebuild(INDEX_REBUILD_THRESHOLD):
-            self._store.rebuild_index(self._blocklist.get_all_blocked())
+            self._store.rebuild_index(self._blocklist.get_pending())
+            self._blocklist.mark_rebuilt()
             index_rebuilt = True
 
         # ─── Step 6: Audit log ───────────────────────────────────
@@ -96,11 +102,13 @@ class MemoryUnlearner:
             outdated_nodes=to_mark_outdated,
             blocklist_size=self._blocklist.size,
             index_rebuilt=index_rebuilt,
+            not_found=not_found,
         )
 
         return {
             "request_id": request_id,
             "forget_ids": forget_ids,
+            "not_found": not_found,
             "closure_size": len(closure),
             "deleted_derived": len(to_delete),
             "marked_outdated": len(to_mark_outdated),

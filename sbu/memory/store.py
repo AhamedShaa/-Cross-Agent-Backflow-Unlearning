@@ -21,29 +21,32 @@ Paper reference: Section 4.1
 """
 
 import os
+import uuid
 from datetime import datetime, timezone
 
 import chromadb
+from chromadb.config import Settings
 from chromadb.utils.embedding_functions import OpenAIEmbeddingFunction
 
-from config import COLLECTION_NAME, EMBEDDING_MODEL
+from sbu.config import COLLECTION_NAME, EMBEDDING_MODEL
 
 
 def _get_embedding_function():
     """
     Create the embedding function.
-    Uses OpenAI text-embedding-ada-002 (d=1536) to match the paper.
-    Requires OPENAI_API_KEY environment variable.
+    Uses OpenAI text-embedding-ada-002 (d=1536) routed through OpenRouter.
+    Requires OPENROUTER_API_KEY environment variable.
     """
-    api_key = os.environ.get("OPENAI_API_KEY")
+    api_key = os.environ.get("OPENROUTER_API_KEY")
     if not api_key:
         raise ValueError(
-            "OPENAI_API_KEY not set. Export it before running:\n"
-            "  export OPENAI_API_KEY='sk-...'"
+            "OPENROUTER_API_KEY not set. Add it to your .env file:\n"
+            "  OPENROUTER_API_KEY=sk-or-..."
         )
     return OpenAIEmbeddingFunction(
         api_key=api_key,
         model_name=EMBEDDING_MODEL,
+        api_base="https://openrouter.ai/api/v1",
     )
 
 
@@ -56,15 +59,23 @@ class MemoryStore:
             persist_dir: directory for persistent storage.
                          None = in-memory only (good for testing).
         """
+        settings = Settings(anonymized_telemetry=False)
         if persist_dir:
-            self._client = chromadb.PersistentClient(path=persist_dir)
+            self._client = chromadb.PersistentClient(
+                path=persist_dir, settings=settings
+            )
+            collection_name = COLLECTION_NAME
         else:
-            self._client = chromadb.Client()  # in-memory
+            # In-memory clients share one process-wide backend, so a fixed
+            # collection name would leak state between stores (e.g. when a
+            # notebook cell is re-run). Give each in-memory store its own.
+            self._client = chromadb.EphemeralClient(settings=settings)
+            collection_name = f"{COLLECTION_NAME}_{uuid.uuid4().hex[:8]}"
 
         self._embed_fn = _get_embedding_function()
 
         self._collection = self._client.get_or_create_collection(
-            name=COLLECTION_NAME,
+            name=collection_name,
             embedding_function=self._embed_fn,
             metadata={"hnsw:space": "cosine"},  # cosine similarity
         )
@@ -84,7 +95,15 @@ class MemoryStore:
             text: the content to store and embed
             memory_type: one of "episodic", "semantic", "reflection", "kg"
             source_ids: list of parent IDs (provenance). None for raw episodic.
+
+        Raises:
+            ValueError: if item_id already exists. Chroma silently ignores
+                duplicate adds, which would desync the store from the
+                dependency graph.
         """
+        if self.get_by_id(item_id) is not None:
+            raise ValueError(f"Memory ID already exists: {item_id}")
+
         metadata = {
             "type": memory_type,
             "source_ids": ",".join(source_ids) if source_ids else "",
@@ -117,9 +136,7 @@ class MemoryStore:
                 metadatas=[{"status": "outdated"}],
             )
 
-    def query_semantic(
-        self, query_text: str, n_results: int = 10
-    ) -> dict:
+    def query_semantic(self, query_text: str, n_results: int = 10) -> dict:
         """
         Pure semantic (vector similarity) search.
         Returns raw Chroma results with ids, documents, distances, metadatas.
@@ -152,16 +169,18 @@ class MemoryStore:
         result = self._collection.get()
         items = []
         for i in range(len(result["ids"])):
-            items.append({
-                "id": result["ids"][i],
-                "document": result["documents"][i],
-                "metadata": result["metadatas"][i],
-            })
+            items.append(
+                {
+                    "id": result["ids"][i],
+                    "document": result["documents"][i],
+                    "metadata": result["metadatas"][i],
+                }
+            )
         return items
 
     def rebuild_index(self, blocked_ids: set[str]) -> None:
         """
-        Rebuild the vector index by removing all blocked items.
+        Rebuild the vector index by removing the given blocked items.
 
         Paper reference: Section 3.2.1
           "The system periodically rebuilds the vector index when |B|

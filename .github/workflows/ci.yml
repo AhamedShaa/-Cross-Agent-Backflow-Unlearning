@@ -1,0 +1,27 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+
+      - name: Install dependencies
+        run: uv sync --extra dev
+
+      - name: Lint
+        run: make lint
+
+      # No GPU or API key needed: tests use an offline embedding function
+      # and a tiny randomly initialised model.
+      - name: Test
+        run: uv run pytest tests/ --cov=sbu --cov-report=term-missing

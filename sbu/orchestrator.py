@@ -22,11 +22,7 @@ The orchestrator also handles:
 Paper reference: Section 3.2.3 (Unified Optimization), Algorithm 1
 """
 
-from memory.blocklist import Blocklist
-from memory.graph import DependencyGraph
-from memory.store import MemoryStore
-from memory.audit import AuditLog
-from memory.unlearner import MemoryUnlearner
+from sbu.memory.unlearner import MemoryUnlearner
 
 
 class SBUOrchestrator:
@@ -42,7 +38,7 @@ class SBUOrchestrator:
         self,
         memory_unlearner: MemoryUnlearner,
         parameter_unlearner=None,  # None = skip parameter pathway
-        dataloader=None,           # DataLoader for parameter training
+        dataloader=None,  # DataLoader for parameter training
     ):
         """
         Args:
@@ -50,6 +46,10 @@ class SBUOrchestrator:
             parameter_unlearner: the parameter pathway (optional)
                                  Skip when LLM was not fine-tuned on forget data.
             dataloader:          DataLoader for parameter training batches
+
+        Note: the dataloader is fixed at construction and is NOT derived
+        from the forget_ids passed to unlearn(). The caller is responsible
+        for building its forget split from the same records.
         """
         self._mem_unlearner = memory_unlearner
         self._param_unlearner = parameter_unlearner

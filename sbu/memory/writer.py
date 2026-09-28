@@ -24,8 +24,8 @@ edges pointing from its source items.
 
 import uuid
 
-from memory.graph import DependencyGraph
-from memory.store import MemoryStore
+from .graph import DependencyGraph
+from .store import MemoryStore
 
 
 def _generate_id(prefix: str) -> str:
@@ -39,12 +39,19 @@ class MemoryWriter:
         self._store = store
         self._graph = graph
 
-    def write_episodic(self, text: str, item_id: str | None = None) -> str:
+    def write_episodic(
+        self,
+        text: str,
+        item_id: str | None = None,
+        source_ids: list[str] | None = None,
+    ) -> str:
         """
-        Store a raw episodic memory (dialogue turn, Q&A pair, etc.)
+        Store an episodic memory (dialogue turn, Q&A pair, etc.)
 
-        These are ROOT nodes in the dependency graph: no parents.
-        They are the source material from which everything else derives.
+        Raw episodic entries are ROOT nodes in the dependency graph: no
+        parents. An agent turn generated from retrieved context, however,
+        is derived from those memories; pass them as source_ids so that
+        forgetting a source also cascades to the turns that repeated it.
 
         Returns the generated item ID.
         """
@@ -56,11 +63,13 @@ class MemoryWriter:
             item_id=item_id,
             text=text,
             memory_type="episodic",
-            source_ids=None,  # no parents
+            source_ids=source_ids,
         )
 
-        # Register as root node in dependency graph
+        # Register in dependency graph
         self._graph.add_node(item_id)
+        for sid in source_ids or []:
+            self._graph.add_derivation(parent_id=sid, child_id=item_id)
 
         return item_id
 
@@ -146,9 +155,7 @@ class MemoryWriter:
             item_id = _generate_id("k")
 
         if not source_ids:
-            raise ValueError(
-                "KG nodes MUST have source_ids for dependency tracking."
-            )
+            raise ValueError("KG nodes MUST have source_ids for dependency tracking.")
 
         self._store.add(
             item_id=item_id,

@@ -44,8 +44,12 @@ sbu-project/
 ├── configs/
 │   └── default.yaml            # All hyperparameters (lambda_F, T, top_k, etc.)
 ├── data/                       # Downloaded datasets — gitignored
-├── requirements.txt
-├── setup.py
+├── tests/                      # pytest suite (offline: no GPU / API key)
+├── pyproject.toml              # Dependencies + black/ruff/pytest config
+├── uv.lock                     # Locked dependency versions
+├── Makefile                    # install / test / lint / format shortcuts
+├── .pre-commit-config.yaml     # black, ruff, nbstripout hooks
+├── requirements.txt            # pip/Colab compatibility shim
 └── .env.example                # Template for required environment variables
 ```
 
@@ -55,7 +59,7 @@ Only one variable is required:
 
 | Variable | Purpose | Where used |
 |---|---|---|
-| `OPENAI_API_KEY` | `text-embedding-ada-002` embeddings (1536-dim) | `sbu/memory/store.py:38`, notebooks |
+| `OPENROUTER_API_KEY` | `text-embedding-ada-002` embeddings via OpenRouter; also for LLM calls via `agent.py` | `sbu/memory/store.py`, notebooks |
 
 Without a key, `MemoryStore` will raise at construction. The notebooks fall back to ChromaDB's default embeddings when the key is absent.
 
@@ -81,19 +85,33 @@ pip install uv
 # 2. Install all dependencies (creates .venv automatically)
 uv sync --extra dev
 
-# 3. Copy env template and fill in your key
+# 3. Copy env template and fill in your OpenRouter key
 copy .env.example .env         # Windows
 # cp .env.example .env         # Linux/Mac
 
-# 4. Download datasets (~2-3 GB)
+# 4. Register the Jupyter kernel (run once — makes it selectable in VS Code / JupyterLab)
+uv run python -m ipykernel install --user --name sbu --display-name "SBU Project (Python 3.11)"
+# Then select "SBU Project (Python 3.11)" in the kernel picker when opening any notebook
+
+# 5. Download datasets (~2-3 GB)
 uv run python scripts/download_data.py
 
-# 5. Launch notebooks
+# 6. Launch notebooks
 uv run jupyter lab
 
-# 6. Run tests (no GPU / API key needed)
+# 7. Run tests (no GPU / API key needed)
 uv run pytest tests/ -v
+
+# 8. Enable git hooks (black, ruff, notebook output stripping)
+uv run pre-commit install
 ```
+
+## Development workflow
+
+- `make format`: black + `ruff check --fix`
+- `make lint`: `ruff check` + `black --check` (what CI runs)
+- `make test` / `make test-cov`: pytest, optionally with coverage
+- Notebooks are **generated** by `scripts/generate_notebooks.py`. Edit the generator, then run `uv run python scripts/generate_notebooks.py`; direct edits to `.ipynb` files are lost on the next regeneration.
 
 **Why uv over pip:** `uv sync` installs everything in one step (10-100× faster than pip), and `uv.lock` captures exact hashes for every transitive dependency — not just top-level pins.
 
@@ -102,7 +120,7 @@ uv run pytest tests/ -v
 Parameter unlearning requires a CUDA GPU. Memory pathway works on CPU.
 
 - Tested on: NVIDIA A100 (40GB), RTX 4090 (24GB), RTX 3090 (24GB)
-- Minimum: 24GB VRAM for the default model (`internistai/II-Medical-8B`)
+- Minimum: 24GB VRAM for the default model (`internistai/II-Medical-8B`) for inference. The parameter pathway currently does full fine-tuning plus a same-size frozen reference model, which does not fit in 24GB for an 8B model; use a smaller model (e.g. `Qwen/Qwen2.5-1.5B`) until LoRA support is added.
 - Check: `python -c "import torch; print(torch.cuda.is_available())"`
 
 Google Colab: Runtime > Change runtime type > GPU (T4 or A100).
@@ -110,22 +128,27 @@ Google Colab: Runtime > Change runtime type > GPU (T4 or A100).
 ## Main API
 
 ```python
-from sbu.memory import MemoryStore, MemoryWriter, MemoryUnlearner, HybridRetriever
-from sbu.parameter import ParameterUnlearner
+from sbu.memory import (
+    AuditLog, Blocklist, DependencyGraph, HybridRetriever,
+    MemoryStore, MemoryUnlearner, MemoryWriter,
+)
 from sbu.orchestrator import SBUOrchestrator
 from sbu.agent import Agent
 
-# Build components
-store = MemoryStore()
-writer = MemoryWriter(store)
-unlearner = MemoryUnlearner(store)
-retriever = HybridRetriever(store)
+# Build components (graph, blocklist and audit log are shared)
+store = MemoryStore()            # in-memory; MemoryStore(persist_dir=...) to persist
+graph = DependencyGraph()
+blocklist = Blocklist()
+writer = MemoryWriter(store, graph)
+retriever = HybridRetriever(store, blocklist)
+unlearner = MemoryUnlearner(store, graph, blocklist, AuditLog())
 
-# Run the agent
-agent = Agent(store, retriever, writer, llm_fn=my_model_fn)
-response = agent.query("What is the treatment for diabetes?")
+# Run the agent (each turn is saved with the retrieved IDs as provenance)
+agent = Agent(llm_fn=my_model_fn, retriever=retriever, writer=writer)
+result = agent.query("What is the treatment for diabetes?")
 
-# Unlearn a set of memory IDs
+# Unlearn a set of memory IDs (memory pathway always runs first;
+# pass parameter_unlearner + dataloader to also run the parameter pathway)
 orchestrator = SBUOrchestrator(memory_unlearner=unlearner)
 orchestrator.unlearn(forget_ids=["mem_001", "mem_002"])
 ```

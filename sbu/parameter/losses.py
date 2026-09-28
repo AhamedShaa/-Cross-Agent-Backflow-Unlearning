@@ -26,6 +26,16 @@ import torch
 import torch.nn.functional as F
 
 
+def _masked_token_mean(
+    per_token: torch.Tensor, attention_mask: torch.Tensor | None
+) -> torch.Tensor:
+    """Average a (batch, seq_len) tensor over real (non-padding) tokens."""
+    if attention_mask is None:
+        return per_token.mean()
+    mask = attention_mask.to(per_token.dtype)
+    return (per_token * mask).sum() / mask.sum().clamp(min=1.0)
+
+
 def retain_loss(
     logits: torch.Tensor,
     labels: torch.Tensor,
@@ -43,22 +53,22 @@ def retain_loss(
     Returns:
         scalar loss tensor
 
-    This is standard language model training loss. Nothing special.
-    The model learns to predict the correct next token for retained data.
+    This is standard causal language model loss: the logits at position t
+    predict the token at position t+1, so logits and labels are shifted
+    by one before comparison.
     """
-    # Reshape for cross-entropy: (batch*seq, vocab) vs (batch*seq,)
-    batch_size, seq_len, vocab_size = logits.shape
-    logits_flat = logits.view(-1, vocab_size)
-    labels_flat = labels.view(-1)
+    vocab_size = logits.shape[-1]
+    shift_logits = logits[:, :-1, :].reshape(-1, vocab_size)
+    shift_labels = labels[:, 1:].reshape(-1)
 
-    loss = F.cross_entropy(logits_flat, labels_flat, ignore_index=-100)
-    return loss
+    return F.cross_entropy(shift_logits, shift_labels, ignore_index=-100)
 
 
 def forget_loss_kl(
     student_logits: torch.Tensor,
     reference_logits: torch.Tensor,
     temperature: float = 2.0,
+    attention_mask: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """
     KL divergence loss on forget samples.
@@ -68,8 +78,13 @@ def forget_loss_kl(
 
     The mechanism:
     1. Scale both models' logits by temperature T (softens distributions)
-    2. Compute KL(student || reference)
-    3. Multiply by T² to compensate for gradient magnitude reduction
+    2. Compute the per-token KL(reference || student)
+    3. Average over real (non-padding) tokens
+    4. Multiply by T² to compensate for gradient magnitude reduction
+
+    Direction: F.kl_div(log q, p) computes KL(p || q), so with the student
+    as log-input and the reference as target this is KL(reference ||
+    student), the forward KL used in distillation.
 
     Why temperature helps:
     - Trained model has sharp peaks (high confidence on correct tokens)
@@ -87,36 +102,38 @@ def forget_loss_kl(
         student_logits:   trained model logits, shape (batch, seq_len, vocab)
         reference_logits: random model logits, same shape
         temperature:      softmax temperature (paper optimal: 2.0)
+        attention_mask:   (batch, seq_len); padding positions are excluded.
+                          None = average over all positions.
 
     Returns:
-        scalar loss tensor (already multiplied by T²)
+        scalar loss tensor (already multiplied by T²), averaged per token
+        so that its scale is comparable to the token-averaged retain CE
 
     Paper equation (4):
         p_θ = softmax(z_θ / T)
         p_θ₀ = softmax(z_θ₀ / T)
     """
-    # Temperature-scaled softmax (Equation 4)
-    # Dividing logits by T before softmax flattens the distribution
-    student_probs = F.log_softmax(student_logits / temperature, dim=-1)
-    reference_probs = F.softmax(reference_logits / temperature, dim=-1)
+    # Temperature-scaled softmax (Equation 4), in fp32 for stability
+    student_log_probs = F.log_softmax(student_logits.float() / temperature, dim=-1)
+    reference_probs = F.softmax(reference_logits.float() / temperature, dim=-1)
 
-    # KL(student || reference)
-    # F.kl_div expects log-probabilities as input, probabilities as target
-    # reduction="batchmean" averages over batch dimension
-    kl = F.kl_div(
-        student_probs,
+    # Per-token KL(reference || student), summed over the vocabulary
+    per_token = F.kl_div(
+        student_log_probs,
         reference_probs,
-        reduction="batchmean",
+        reduction="none",
         log_target=False,
-    )
+    ).sum(dim=-1)
+
+    kl = _masked_token_mean(per_token, attention_mask)
 
     # Multiply by T² to compensate for temperature scaling
-    # This keeps gradient magnitudes correct relative to the retain loss
-    return kl * (temperature ** 2)
+    return kl * (temperature**2)
 
 
 def forget_loss_entropy(
     logits: torch.Tensor,
+    attention_mask: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """
     Entropy fallback loss for forget samples.
@@ -135,29 +152,32 @@ def forget_loss_entropy(
     under identical λ_F and T settings."
 
     Args:
-        logits: model output logits, shape (batch, seq_len, vocab_size)
+        logits:         model output logits, shape (batch, seq_len, vocab_size)
+        attention_mask: (batch, seq_len); padding positions are excluded.
 
     Returns:
         scalar loss tensor (negative entropy, to be minimized)
     """
-    probs = F.softmax(logits, dim=-1)
-    log_probs = F.log_softmax(logits, dim=-1)
+    log_probs = F.log_softmax(logits.float(), dim=-1)
+    probs = log_probs.exp()
 
-    # Entropy = -Σ p * log(p), averaged over batch and sequence
-    entropy = -(probs * log_probs).sum(dim=-1).mean()
+    # Entropy = -Σ p * log(p), averaged over real tokens
+    per_token = -(probs * log_probs).sum(dim=-1)
+    entropy = _masked_token_mean(per_token, attention_mask)
 
     # Return negative entropy so that minimizing this = maximizing entropy
     return -entropy
 
 
 def combined_loss(
-    retain_logits: torch.Tensor,
-    retain_labels: torch.Tensor,
-    forget_student_logits: torch.Tensor,
-    forget_reference_logits: torch.Tensor,
+    retain_logits: torch.Tensor | None,
+    retain_labels: torch.Tensor | None,
+    forget_student_logits: torch.Tensor | None,
+    forget_reference_logits: torch.Tensor | None,
     lambda_f: float = 1.5,
     temperature: float = 2.0,
     use_entropy_fallback: bool = False,
+    forget_attention_mask: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, dict]:
     """
     The complete SBU parameter unlearning loss (Equation 3).
@@ -172,35 +192,53 @@ def combined_loss(
     do NOT multiply by T² again here. λ_F is the only external
     multiplier.
 
+    A mixed batch may contain only one kind of sample; pass None for the
+    missing side and its term contributes 0.
+
     Args:
-        retain_logits:          model logits on retain batch
-        retain_labels:          target tokens for retain batch
-        forget_student_logits:  model logits on forget batch
+        retain_logits:          model logits on retain batch (or None)
+        retain_labels:          target tokens for retain batch (or None)
+        forget_student_logits:  model logits on forget batch (or None)
         forget_reference_logits: reference model logits on forget batch
         lambda_f:               forgetting coefficient (paper optimal: 1.5)
         temperature:            softmax temperature (paper optimal: 2.0)
         use_entropy_fallback:   if True, use entropy instead of KL
+        forget_attention_mask:  padding mask for the forget batch
 
     Returns:
         total_loss: scalar tensor to backpropagate
         loss_dict:  breakdown for logging
     """
+    if retain_logits is None and forget_student_logits is None:
+        raise ValueError("combined_loss needs retain or forget logits")
+    anchor = retain_logits if retain_logits is not None else forget_student_logits
+    zero = anchor.new_zeros(())
+
     # Retain component: standard cross-entropy
-    l_retain = retain_loss(retain_logits, retain_labels)
+    l_retain = (
+        zero if retain_logits is None else retain_loss(retain_logits, retain_labels)
+    )
 
     # Forget component: KL-to-random or entropy fallback
-    if use_entropy_fallback:
-        l_forget = forget_loss_entropy(forget_student_logits)
+    if forget_student_logits is None:
+        l_forget = zero
+    elif use_entropy_fallback:
+        l_forget = forget_loss_entropy(
+            forget_student_logits, attention_mask=forget_attention_mask
+        )
     else:
         l_forget = forget_loss_kl(
             forget_student_logits,
             forget_reference_logits,
             temperature=temperature,
+            attention_mask=forget_attention_mask,
         )
 
         # Check for NaN — trigger entropy fallback if needed
         if torch.isnan(l_forget) or torch.isinf(l_forget):
-            l_forget = forget_loss_entropy(forget_student_logits)
+            l_forget = forget_loss_entropy(
+                forget_student_logits, attention_mask=forget_attention_mask
+            )
             use_entropy_fallback = True
 
     # Combined loss (Equation 3)

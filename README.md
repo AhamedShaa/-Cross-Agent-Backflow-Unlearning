@@ -47,7 +47,7 @@ sbu-project/
 │   └── default.yaml            # Hyperparameter config
 ├── data/                       # Downloaded datasets (gitignored)
 ├── requirements.txt            # Pinned dependencies
-├── setup.py                    # Package installation
+├── pyproject.toml              # Package + tooling configuration
 ├── .gitignore
 └── README.md
 ```
@@ -95,14 +95,24 @@ If using a cloud instance (Lambda, RunPod, Vast.ai):
 - Select an instance with at least 24GB VRAM
 - CUDA 12.1+ and PyTorch 2.x should be pre-installed
 
-### 4. Set API keys
+### 4. Set API key
 
-Copy the template and add your key:
+Copy the template and add your OpenRouter key:
 ```bash
 cp .env.example .env      # Linux/Mac
 copy .env.example .env    # Windows
-# Edit .env: set OPENAI_API_KEY=sk-...
+# Edit .env: set OPENROUTER_API_KEY=sk-or-...
 ```
+
+Get your key at https://openrouter.ai/keys. Used for `text-embedding-ada-002` embeddings and optional LLM calls via `agent.py`.
+
+### 4b. Register the Jupyter kernel (run once)
+
+```bash
+uv run python -m ipykernel install --user --name sbu --display-name "SBU Project (Python 3.11)"
+```
+
+After this, open any `.ipynb` and select **"SBU Project (Python 3.11)"** from the kernel picker (top-right in VS Code, or Kernel → Change Kernel in JupyterLab).
 
 ### 5. Download datasets
 
@@ -126,7 +136,9 @@ Open notebooks in order (01 → 07). Each is self-contained with explanations.
 uv run pytest tests/ -v
 ```
 
-Tests cover the three pure-Python components (Blocklist, DependencyGraph, AuditLog) — no GPU or API key required.
+Tests cover the memory pathway (store, writer, retriever, graph, blocklist, unlearner, audit log), the agent loop, the orchestrator ordering, and the parameter pathway (losses, data, trainer on a tiny random model). No GPU or API key required: an offline embedding function replaces OpenRouter.
+
+Lint and format with `make lint` / `make format` (black + ruff). `uv run pre-commit install` enables the same checks, plus notebook output stripping, on every commit.
 
 ## Key hyperparameters (from the paper)
 

@@ -22,13 +22,21 @@ class Blocklist:
         # set lookups are O(1) average case
         self._blocked: set[str] = set()
 
+        # IDs blocked since the last index rebuild. The blocked set itself is
+        # permanent (a forgotten ID must never be served again), so the
+        # rebuild trigger is based on this set instead.
+        self._pending: set[str] = set()
+
     def add(self, memory_id: str) -> None:
         """Block a single memory ID. O(1)."""
-        self._blocked.add(memory_id)
+        if memory_id not in self._blocked:
+            self._blocked.add(memory_id)
+            self._pending.add(memory_id)
 
     def add_batch(self, memory_ids: list[str]) -> None:
         """Block multiple memory IDs at once."""
-        self._blocked.update(memory_ids)
+        for memory_id in memory_ids:
+            self.add(memory_id)
 
     def is_blocked(self, memory_id: str) -> bool:
         """Check if an ID is blocked. O(1)."""
@@ -48,14 +56,27 @@ class Blocklist:
     def size(self) -> int:
         return len(self._blocked)
 
+    @property
+    def pending_size(self) -> int:
+        """Number of IDs blocked since the last index rebuild."""
+        return len(self._pending)
+
     def needs_index_rebuild(self, threshold: int) -> bool:
         """
-        Check if blocklist has grown past the rebuild threshold tau.
+        Check if IDs blocked since the last rebuild exceed threshold tau.
         Paper uses tau = 100.
         When True, the vector index should be rebuilt to remove tombstones.
         """
-        return len(self._blocked) > threshold
+        return len(self._pending) > threshold
 
     def get_all_blocked(self) -> set[str]:
-        """Return a copy of all blocked IDs (for index rebuild)."""
+        """Return a copy of all blocked IDs."""
         return self._blocked.copy()
+
+    def get_pending(self) -> set[str]:
+        """Return a copy of IDs blocked since the last rebuild."""
+        return self._pending.copy()
+
+    def mark_rebuilt(self) -> None:
+        """Reset the rebuild counter after the index has been rebuilt."""
+        self._pending.clear()

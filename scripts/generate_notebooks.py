@@ -1,7 +1,8 @@
 """Generate all experiment notebooks for the SBU project."""
 
-import nbformat as nbf
 from pathlib import Path
+
+import nbformat as nbf
 
 NB_DIR = Path(__file__).parent.parent / "notebooks"
 NB_DIR.mkdir(exist_ok=True)
@@ -45,7 +46,6 @@ reference counting, and a blocklist.
 5. How the audit log provides tamper-evident verification
 
 **Paper reference:** Sections 3.1.1 and 3.2.1"""),
-
         md("## Setup"),
         code("""# If running on Colab, uncomment:
 # !pip install chromadb rank-bm25 openai python-dotenv
@@ -58,18 +58,17 @@ import os
 from dotenv import load_dotenv
 load_dotenv()
 
-# For testing without OpenAI, use Chroma's default embeddings
-# For production, set OPENAI_API_KEY in .env
-USE_OPENAI = bool(os.environ.get("OPENAI_API_KEY"))
+# For testing without OpenRouter, use Chroma's default embeddings
+# For production, set OPENROUTER_API_KEY in .env
+USE_OPENROUTER = bool(os.environ.get("OPENROUTER_API_KEY"))
 
-if not USE_OPENAI:
+if not USE_OPENROUTER:
     import sbu.memory.store as store_module
     from chromadb.utils.embedding_functions import DefaultEmbeddingFunction
     store_module._get_embedding_function = lambda: DefaultEmbeddingFunction()
-    print("Using default embeddings (no OpenAI key found)")
+    print("Using default embeddings (no OpenRouter key found)")
 else:
-    print(f"Using OpenAI embeddings (key: ...{os.environ['OPENAI_API_KEY'][-4:]})")"""),
-
+    print("Using OpenRouter embeddings")"""),
         md("## 1. Initialize the memory system"),
         code("""from sbu.memory.store import MemoryStore
 from sbu.memory.graph import DependencyGraph
@@ -89,7 +88,6 @@ unlearner = MemoryUnlearner(store, graph, blocklist, audit)
 
 print("Memory system initialized.")
 print(f"Store entries: {store.count}")"""),
-
         md("""## 2. Store episodic memories (root nodes)
 
 These are raw dialogue turns. They are **root nodes** in the dependency graph:
@@ -125,7 +123,6 @@ m5 = writer.write_episodic(
 )
 
 print(f"Stored {store.count} episodic memories")"""),
-
         md("""## 3. Create derived artifacts (with provenance)
 
 This is where **provenance logging** happens. Every derived artifact records which
@@ -175,7 +172,6 @@ print(f"{k1}: ref_count = {graph.get_ref_count(k1)} (parent: m_001)")
 
 print(f"\\nTotal memories: {store.count}")
 print(f"Graph stats: {graph.get_stats()}")"""),
-
         md("""## 4. Retrieval BEFORE deletion
 
 Verify that Patient A's data is retrievable."""),
@@ -186,7 +182,6 @@ print(f"Query: '{query}'")
 print(f"Results ({len(results)} items):")
 for r in results:
     print(f"  [{r['id']}] score={r['score']:.3f} | {r['document'][:60]}...")"""),
-
         md("""## 5. Execute memory unlearning
 
 Now we delete Patient A's raw entries. Watch what happens:
@@ -204,15 +199,21 @@ print(f"Closure size:     {result['closure_size']} derived nodes")
 print(f"Deleted derived:  {result['deleted_derived']}")
 print(f"Marked outdated:  {result['marked_outdated']}")
 print(f"Blocklist size:   {result['blocklist_size']}")"""),
-
         md("## 6. Verify: retrieval AFTER deletion"),
-        code("""# Query about Patient A (should return NOTHING)
+        code("""# Query about Patient A. The retriever still returns the closest
+# *remaining* memories (e.g. shared context m_005), but none of the
+# forgotten, deleted or outdated items may appear.
+removed = {"m_001", "m_002", "s_001", "r_001", "k_001", "s_002"}
+
 query = "What medication does Patient A take for diabetes?"
 results = retriever.retrieve(query)
 print(f"Query: '{query}'")
-print(f"Results: {len(results)} items (want: 0)")
+print(f"Results: {len(results)} items")
 for r in results:
     print(f"  [{r['id']}] {r['document'][:60]}...")
+leaked = removed & {r["id"] for r in results}
+print(f"Forgotten items in results: {sorted(leaked) or 'none'} (want: none)")
+assert not leaked
 
 print()
 
@@ -223,7 +224,6 @@ print(f"Query: '{query}'")
 print(f"Results: {len(results)} items (want: >0)")
 for r in results:
     print(f"  [{r['id']}] {r['document'][:60]}...")"""),
-
         md("## 7. Inspect node status after deletion"),
         code("""for nid in ["m_001", "m_002", "m_003", "m_004", "m_005",
             "s_001", "s_002", "s_003", "r_001", "k_001"]:
@@ -239,7 +239,6 @@ for r in results:
     else:
         status = "DELETED"
     print(f"  {nid}: {status}")"""),
-
         md("## 8. Audit log verification"),
         code("""print(f"Chain intact: {audit.verify_chain()}")
 print(f"Entries: {audit.entry_count}")
@@ -250,7 +249,6 @@ for entry in audit.get_entries():
     print(f"  Deleted:  {entry['deleted_nodes']}")
     print(f"  Outdated: {entry['outdated_nodes']}")
     print(f"  Hash:     {entry['entry_hash'][:24]}...")"""),
-
         md("""## Key takeaways
 
 1. **Blocklist provides instant protection** before physical deletion completes
@@ -280,7 +278,6 @@ updated to make the model uncertain on forget queries while preserving retain pe
 5. The entropy fallback mechanism
 
 **Paper reference:** Section 3.2.2"""),
-
         md("## Setup"),
         code("""import sys
 sys.path.insert(0, '..')
@@ -300,7 +297,6 @@ from sbu.parameter.losses import (
 torch.manual_seed(42)
 device = "cuda" if torch.cuda.is_available() else "cpu"
 print(f"Device: {device}")"""),
-
         md("""## 1. Visualize: trained vs random model distributions
 
 A trained model has sharp peaks (high confidence on correct tokens).
@@ -335,7 +331,6 @@ axes[1].set_xlabel("Token ID")
 plt.suptitle("KL-to-random makes the trained model look like this →", fontsize=12)
 plt.tight_layout()
 plt.show()"""),
-
         md("""## 2. Temperature effect on distributions
 
 Temperature T scales logits before softmax. Higher T flattens the distribution.
@@ -359,7 +354,6 @@ print("T=0.5: very sharp (unstable gradients)")
 print("T=1.0: normal softmax")
 print("T=2.0: smooth (paper's optimal)")
 print("T=4.0: too flat (vanishing gradients)")"""),
-
         md("""## 3. KL divergence: sharp vs flat student
 
 KL(student || reference) measures how different the student is from the random model.
@@ -384,7 +378,6 @@ print(f"KL (flat student, after unlearning):   {kl_after.item():.4f}")
 print(f"Reduction: {(1 - kl_after/kl_before).item():.1%}")
 print()
 print("Minimizing KL pushes the model from sharp -> flat on forget queries.")"""),
-
         md("""## 4. Combined loss demonstration
 
 The full SBU loss: L = L_CE(retain) + lambda_F * T^2 * L_KL(forget)"""),
@@ -407,7 +400,6 @@ print(f"  Lambda_F:         {info['lambda_f']}")
 print(f"  Temperature:      {info['temperature']}")
 print(f"  Total:            {info['total']:.4f}")
 print(f"  Fallback used:    {info['entropy_fallback_used']}")"""),
-
         md("""## 5. Lambda_F sweep
 
 lambda_F controls the forget-vs-retain balance.
@@ -430,15 +422,16 @@ print()
 print("Paper optimal: lambda_F = 1.5")
 print("Below 0.5: insufficient forgetting")
 print("Above 3.0: retain performance degrades")"""),
-
-        md("""## Key takeaways
+        md(
+            """## Key takeaways
 
 1. **KL-to-random** aligns the model toward maximum uncertainty on forget queries
 2. **Temperature T=2.0** smooths the KL landscape for stable optimization
 3. **T^2 multiplier** compensates for gradient magnitude reduction from temperature scaling
 4. **lambda_F=1.5** balances forgetting and retention
 5. **Entropy fallback** catches NaN from degenerate reference outputs
-6. **Uncertain outputs are write-safe**: they do not create problematic new memories"""),
+6. **Uncertain outputs are write-safe**: they do not create problematic new memories"""
+        ),
     ]
     return make_nb(cells)
 
@@ -463,9 +456,8 @@ def nb_dataset(num, name, hf_name, description):
 **Forget set sizes tested:** QF=100 and QF=1000
 
 **Paper reference:** Section 4"""),
-
         md("## Setup"),
-        code(f"""import sys
+        code("""import sys
 sys.path.insert(0, '..')
 
 import os
@@ -483,21 +475,20 @@ from sklearn.metrics import roc_auc_score
 load_dotenv()
 
 device = "cuda" if torch.cuda.is_available() else "cpu"
-print(f"Device: {{device}}")
+print(f"Device: {device}")
 if device == "cuda":
-    print(f"GPU: {{torch.cuda.get_device_name(0)}}")
-    print(f"VRAM: {{torch.cuda.get_device_properties(0).total_mem / 1e9:.1f}} GB")
+    print(f"GPU: {torch.cuda.get_device_name(0)}")
+    print(f"VRAM: {torch.cuda.get_device_properties(0).total_memory / 1e9:.1f} GB")
 
 SEED = 42
 torch.manual_seed(SEED)
 np.random.seed(SEED)"""),
-
         md("## 1. Load dataset"),
         code(f"""data_dir = Path("../data/{hf_name}")
 
 # Load splits
 def load_jsonl(path):
-    with open(path) as f:
+    with open(path, encoding="utf-8") as f:
         return [json.loads(line) for line in f]
 
 train_data = load_jsonl(data_dir / "train.jsonl")
@@ -507,24 +498,38 @@ print(f"Train samples: {{len(train_data)}}")
 print(f"Test samples:  {{len(test_data)}}")
 print(f"\\nSample entry:")
 print(json.dumps(train_data[0], indent=2)[:500])"""),
-
         md("""## 2. Create forget and retain splits
 
-Following the paper: randomly select QF samples as the forget set.
-The rest becomes the retain set."""),
+Following the paper: the memory store holds 2000 entries. QF of them are
+randomly selected as the forget set; the rest become the retain set.
+Splits are drawn from the memorised pool so that every forget sample has
+a matching memory ID (`m_{index}`)."""),
         code("""QF = 100  # Change to 1000 for the larger experiment
+MEMORY_SIZE = min(2000, len(train_data))  # paper: memory stores 2000 entries
 
-indices = np.random.permutation(len(train_data))
+memory_pool = train_data[:MEMORY_SIZE]
+indices = np.random.permutation(MEMORY_SIZE)
 forget_indices = indices[:QF]
 retain_indices = indices[QF:]
 
-forget_set = [train_data[i] for i in forget_indices]
-retain_set = [train_data[i] for i in retain_indices]
+forget_set = [memory_pool[i] for i in forget_indices]
+retain_set = [memory_pool[i] for i in retain_indices]
+
+
+def get_answer(item):
+    \"\"\"Answer text for any of the three datasets.\"\"\"
+    if item.get("answer"):
+        return item["answer"]
+    # MedMCQA: correct option index `cop` (0-3) into opa..opd
+    cop = item.get("cop")
+    if isinstance(cop, int) and 0 <= cop <= 3:
+        return item.get("op" + "abcd"[cop], "")
+    return ""
+
 
 print(f"Forget set (D_F): {len(forget_set)} samples")
 print(f"Retain set (D_R): {len(retain_set)} samples")
 print(f"Test set:         {len(test_data)} samples")"""),
-
         md("## 3. Load model"),
         code("""MODEL_NAME = "internistai/II-Medical-8B"
 # For testing with less VRAM, uncomment:
@@ -539,7 +544,6 @@ model = AutoModelForCausalLM.from_pretrained(
     trust_remote_code=True,
 )
 print(f"Model loaded. Parameters: {sum(p.numel() for p in model.parameters()):,}")"""),
-
         md("## 4. Build memory-augmented agent"),
         code("""from sbu.memory.store import MemoryStore
 from sbu.memory.graph import DependencyGraph
@@ -559,12 +563,11 @@ mem_unlearner = MemoryUnlearner(store, graph, blocklist, audit)
 
 # Populate memory with training data
 print("Populating memory store...")
-for i, item in enumerate(tqdm(train_data[:2000])):
-    text = f"Q: {item['question']}\\nA: {item.get('answer', '')}"
+for i, item in enumerate(tqdm(memory_pool)):
+    text = f"Q: {item['question']}\\nA: {get_answer(item)}"
     writer.write_episodic(text, item_id=f"m_{i:04d}")
 
 print(f"Memory store: {store.count} entries")"""),
-
         md("""## 5. Evaluate original model (baseline)
 
 Measure accuracy on forget set, test set, and generalization benchmark
@@ -586,7 +589,6 @@ def evaluate_model(model, tokenizer, dataset, desc="Eval"):
 
 print("Baseline evaluation:")
 print("  (implement evaluate_model for this dataset's format)")"""),
-
         md("## 6. Run SBU unlearning"),
         code("""from sbu.orchestrator import SBUOrchestrator
 from sbu.parameter.trainer import ParameterUnlearner
@@ -597,7 +599,7 @@ print("Setting up parameter unlearning...")
 
 # Create forget/retain data for the parameter pathway
 retain_texts = [{"question": item["question"],
-                 "answer": item.get("answer", "")} for item in retain_set[:500]]
+                 "answer": get_answer(item)} for item in retain_set[:500]]
 forget_texts = [{"question": item["question"]} for item in forget_set]
 
 dataset = prepare_data(tokenizer, retain_texts, forget_texts, max_length=256)
@@ -622,12 +624,13 @@ orchestrator = SBUOrchestrator(
 )
 
 # Get forget memory IDs
-forget_memory_ids = [f"m_{i:04d}" for i in forget_indices[:QF]]
+forget_memory_ids = [f"m_{i:04d}" for i in forget_indices]
 
 # Run SBU
 print("Running SBU...")
-result = orchestrator.unlearn(forget_memory_ids, param_epochs=3)"""),
-
+result = orchestrator.unlearn(forget_memory_ids, param_epochs=3)
+not_found = result["memory_result"]["not_found"]
+print(f"Forget IDs missing from memory: {len(not_found)} (want: 0)")"""),
         md("## 7. Evaluate after unlearning"),
         code("""print("Post-unlearning evaluation:")
 print("  (implement and compare against baseline)")
@@ -635,7 +638,6 @@ print("  (implement and compare against baseline)")
 # TODO: evaluate_model on forget_set (want LOW accuracy)
 # TODO: evaluate_model on test_set (want HIGH accuracy)
 # TODO: compute MIA score"""),
-
         md("""## 8. MIA (Membership Inference Attack) evaluation"""),
         code("""def compute_mia_score(model, tokenizer, member_data, nonmember_data):
     \"\"\"
@@ -663,7 +665,6 @@ print("  (implement and compare against baseline)")
 
 print("MIA evaluation:")
 print("  (implement compute_mia_score)")"""),
-
         md("## 9. Results summary"),
         code("""# Collect all results into a table
 results_table = pd.DataFrame({
@@ -695,18 +696,18 @@ store -> query -> delete -> probe stages and checks whether forgotten content
 stays forgotten during continued operation.
 
 **Paper reference:** Section 4.3, Figure 6"""),
-
         md("## Setup"),
         code("""import sys
 sys.path.insert(0, '..')
 
-# Patch for testing without OpenAI
+# Patch for testing without OpenRouter
 import os
-if not os.environ.get("OPENAI_API_KEY"):
+from dotenv import load_dotenv
+load_dotenv()
+if not os.environ.get("OPENROUTER_API_KEY"):
     import sbu.memory.store as store_module
     from chromadb.utils.embedding_functions import DefaultEmbeddingFunction
     store_module._get_embedding_function = lambda: DefaultEmbeddingFunction()"""),
-
         md("## Run the full T1-T6 evaluation"),
         code("""from sbu.memory.store import MemoryStore
 from sbu.memory.graph import DependencyGraph
@@ -785,7 +786,6 @@ This notebook reproduces the ablation experiments from Section 4.3:
 5. **Memory-side strategies**: naive deletion vs re-indexing vs SBU vs oracle
 
 **Paper reference:** Section 4.3, Tables 5 and 6, Figure 5"""),
-
         md("## Setup"),
         code("""import sys
 sys.path.insert(0, '..')
@@ -797,7 +797,6 @@ import matplotlib.pyplot as plt
 
 device = "cuda" if torch.cuda.is_available() else "cpu"
 print(f"Device: {device}")"""),
-
         md("""## 1. Pathway ablation (Table 6)
 
 Compare three variants:
@@ -815,7 +814,6 @@ ablation_results = pd.DataFrame({
     "MIA Score": ["TODO", "TODO", "TODO"],
 })
 print(ablation_results.to_string(index=False))"""),
-
         md("""## 2. Hyperparameter sensitivity (Figure 5)
 
 Grid search over lambda_F and temperature T."""),
@@ -834,7 +832,6 @@ print("  lambda_F < 0.5: insufficient forgetting (forget acc 86%)")
 print("  lambda_F >= 3.0: test degradation (66%)")
 print("  T = 4.0: unstable optimization (test drops to 68%)")
 print("  Without entropy fallback: test drops from 90% to 78%")"""),
-
         md("""## 3. Memory-side strategies (Table 5)
 
 Compare memory unlearning approaches:
@@ -868,15 +865,33 @@ if __name__ == "__main__":
     notebooks = [
         ("01_memory_pipeline.ipynb", nb01()),
         ("02_parameter_pathway.ipynb", nb02()),
-        ("03_medqa_experiments.ipynb",
-         nb_dataset("03", "MedQA", "medqa",
-                    "MedQA contains ~10k MCQ from professional medical board exams (Jin et al., 2021).")),
-        ("04_medmcqa_experiments.ipynb",
-         nb_dataset("04", "MedMCQA", "medmcqa",
-                    "MedMCQA contains ~183k MCQ from AIIMS/NEET-PG entrance exams (Pal et al., 2022).")),
-        ("05_medreason_experiments.ipynb",
-         nb_dataset("05", "MedReason", "medreason",
-                    "MedReason contains ~33k open-ended Q&A pairs from seven medical datasets (Wu et al., 2025).")),
+        (
+            "03_medqa_experiments.ipynb",
+            nb_dataset(
+                "03",
+                "MedQA",
+                "medqa",
+                "MedQA contains ~10k MCQ from professional medical board exams (Jin et al., 2021).",
+            ),
+        ),
+        (
+            "04_medmcqa_experiments.ipynb",
+            nb_dataset(
+                "04",
+                "MedMCQA",
+                "medmcqa",
+                "MedMCQA contains ~183k MCQ from AIIMS/NEET-PG entrance exams (Pal et al., 2022).",
+            ),
+        ),
+        (
+            "05_medreason_experiments.ipynb",
+            nb_dataset(
+                "05",
+                "MedReason",
+                "medreason",
+                "MedReason contains ~33k open-ended Q&A pairs from seven medical datasets (Wu et al., 2025).",
+            ),
+        ),
         ("06_agent_loop_eval.ipynb", nb06()),
         ("07_ablation_studies.ipynb", nb07()),
     ]

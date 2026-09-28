@@ -33,8 +33,8 @@ Paper reference: Section 3.2.2, Algorithm 1 Step B
 import torch
 from torch.utils.data import DataLoader
 
-from parameter.losses import combined_loss
-from parameter.data import split_batch
+from .data import split_batch
+from .losses import combined_loss
 
 
 class ParameterUnlearner:
@@ -55,31 +55,51 @@ class ParameterUnlearner:
         temperature: float = 2.0,
         learning_rate: float = 1e-5,
         device: str = "cuda",
+        use_entropy_fallback: bool = False,
     ):
         """
         Args:
             student_model:  the trained model to unlearn from
-            model_class:    the model's class (e.g., AutoModelForCausalLM)
-                            Used to create the random reference model
+            model_class:    the model's class, e.g. AutoModelForCausalLM or
+                            type(model). Used to create the random reference
+                            model (via from_config when available)
             model_config:   the model's config object
                             Used to initialize the random reference
             lambda_f:       forgetting coefficient (paper optimal: 1.5)
             temperature:    softmax temperature (paper optimal: 2.0)
             learning_rate:  optimizer learning rate
-            device:         "cuda" or "cpu"
+            device:         "cuda" or "cpu". Ignored for placement when the
+                            student was loaded with device_map (accelerate
+                            already placed it); inputs follow the student.
+            use_entropy_fallback: always use the entropy loss instead of KL
         """
-        self.device = device
         self.lambda_f = lambda_f
         self.temperature = temperature
+        self.use_entropy_fallback = use_entropy_fallback
 
-        # Student model (the one we are modifying)
-        self.student = student_model.to(device)
+        # Student model (the one we are modifying). A model dispatched with
+        # device_map="auto" must not be moved with .to().
+        if getattr(student_model, "hf_device_map", None):
+            self.student = student_model
+            self.device = str(next(student_model.parameters()).device)
+        else:
+            self.student = student_model.to(device)
+            self.device = device
         self.student.train()
 
         # Reference model: RANDOMLY INITIALIZED, same architecture
         # This is θ₀ in the paper — a model that has never seen any data.
         # Its outputs are high-entropy (maximally uncertain).
-        self.reference = model_class(model_config).to(device)
+        # Auto classes cannot be instantiated directly; use from_config.
+        # Concrete HF classes expose _from_config, which also honours dtype.
+        dtype = next(student_model.parameters()).dtype
+        if hasattr(model_class, "from_config"):
+            reference = model_class.from_config(model_config, torch_dtype=dtype)
+        elif hasattr(model_class, "_from_config"):
+            reference = model_class._from_config(model_config, torch_dtype=dtype)
+        else:
+            reference = model_class(model_config).to(dtype)
+        self.reference = reference.to(self.device)
         self.reference.eval()  # inference mode only
 
         # Freeze reference model — no gradients, no updates, ever
@@ -87,9 +107,7 @@ class ParameterUnlearner:
             param.requires_grad = False
 
         # Optimizer for student only
-        self.optimizer = torch.optim.AdamW(
-            self.student.parameters(), lr=learning_rate
-        )
+        self.optimizer = torch.optim.AdamW(self.student.parameters(), lr=learning_rate)
 
     def _forward_student(self, batch: dict) -> torch.Tensor:
         """Run student model forward pass, return logits."""
@@ -128,23 +146,21 @@ class ParameterUnlearner:
         retain_batch, forget_batch = split_batch(batch)
 
         # --- Retain forward pass ---
+        retain_logits = retain_labels = None
         if retain_batch is not None:
             retain_logits = self._forward_student(retain_batch)
-            retain_labels = retain_batch["labels"].to(self.device)
-        else:
-            # No retain samples in this batch (rare, but handle it)
-            vocab_size = self.student.config.vocab_size
-            retain_logits = torch.zeros(1, 1, vocab_size, device=self.device)
-            retain_labels = torch.zeros(1, 1, dtype=torch.long, device=self.device)
+            retain_labels = retain_batch["labels"].to(retain_logits.device)
 
         # --- Forget forward pass (both student and reference) ---
+        forget_student_logits = forget_reference_logits = forget_mask = None
         if forget_batch is not None:
             forget_student_logits = self._forward_student(forget_batch)
-            forget_reference_logits = self._forward_reference(forget_batch)
-        else:
-            vocab_size = self.student.config.vocab_size
-            forget_student_logits = torch.zeros(1, 1, vocab_size, device=self.device)
-            forget_reference_logits = torch.zeros(1, 1, vocab_size, device=self.device)
+            forget_reference_logits = self._forward_reference(forget_batch).to(
+                forget_student_logits.device
+            )
+            forget_mask = forget_batch["attention_mask"].to(
+                forget_student_logits.device
+            )
 
         # --- Combined loss (Equation 3) ---
         total_loss, loss_dict = combined_loss(
@@ -154,6 +170,8 @@ class ParameterUnlearner:
             forget_reference_logits=forget_reference_logits,
             lambda_f=self.lambda_f,
             temperature=self.temperature,
+            use_entropy_fallback=self.use_entropy_fallback,
+            forget_attention_mask=forget_mask,
         )
 
         # --- Backpropagate and update ---
@@ -212,10 +230,7 @@ class ParameterUnlearner:
                     )
 
             avg_epoch_loss = sum(epoch_losses) / len(epoch_losses)
-            print(
-                f"Epoch {epoch+1}/{epochs} | "
-                f"Avg Loss: {avg_epoch_loss:.4f}"
-            )
+            print(f"Epoch {epoch+1}/{epochs} | " f"Avg Loss: {avg_epoch_loss:.4f}")
 
         return history
 

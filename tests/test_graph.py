@@ -1,6 +1,3 @@
-from sbu.memory.graph import DependencyGraph
-
-
 def test_add_root_node(graph):
     graph.add_node("m_001")
     assert graph.get_children("m_001") == []
@@ -75,3 +72,33 @@ def test_no_self_loop(graph):
     graph.add_node("m_001")
     closure = graph.compute_dependency_closure(["m_001"])
     assert len(closure) == 0
+
+
+def test_cascade_reaches_node_with_direct_and_derived_parent(graph):
+    # r_001 depends on m_001 directly AND on s_001 (itself only from m_001).
+    # Both parents go away, so r_001 must be deleted, not left "outdated"
+    # with zero live parents, regardless of set iteration order.
+    graph.add_derivation("m_001", "s_001")
+    graph.add_derivation("m_001", "r_001")
+    graph.add_derivation("s_001", "r_001")
+    for i in range(5):
+        graph.add_derivation("m_001", f"x_{i}")
+    to_delete, to_outdated = graph.process_deletion(["m_001"])
+    assert {"s_001", "r_001"} <= to_delete
+    assert to_outdated == set()
+    assert not graph.is_outdated("r_001")
+
+
+def test_outdated_node_keeps_only_live_parents(graph):
+    graph.add_derivation("m_001", "s_001")
+    graph.add_derivation("m_002", "s_001")
+    graph.process_deletion(["m_001"])
+    assert graph.get_parents("s_001") == ["m_002"]
+    assert graph.get_ref_count("s_001") == 1
+
+
+def test_deleted_child_pruned_from_surviving_parent(graph):
+    # Forgetting a derived node detaches it from its surviving parent
+    graph.add_derivation("m_001", "s_001")
+    graph.process_deletion(["s_001"])
+    assert "s_001" not in graph.get_children("m_001")

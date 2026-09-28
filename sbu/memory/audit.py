@@ -29,6 +29,7 @@ class AuditLog:
         outdated_nodes: set[str],
         blocklist_size: int,
         index_rebuilt: bool,
+        not_found: list[str] | None = None,
     ) -> dict:
         """
         Record a deletion operation with full provenance.
@@ -37,6 +38,7 @@ class AuditLog:
         - What was requested (forget_ids)
         - What was affected (dependency_closure)
         - What was actually deleted vs marked outdated
+        - Requested IDs that were not present in the store
         - System state after (blocklist size, rebuild status)
         - Hash chain link to previous entry
         """
@@ -49,6 +51,7 @@ class AuditLog:
             "outdated_nodes": sorted(outdated_nodes),
             "blocklist_size_after": blocklist_size,
             "index_rebuilt": index_rebuilt,
+            "not_found": sorted(not_found or []),
             "prev_hash": self._prev_hash,
         }
 

@@ -24,8 +24,8 @@ Paper reference: Section 3.1
   "An agent A = (π_θ, M, r, w)"
 """
 
-from memory.retriever import HybridRetriever
-from memory.writer import MemoryWriter
+from sbu.memory.retriever import HybridRetriever
+from sbu.memory.writer import MemoryWriter
 
 
 class Agent:
@@ -102,10 +102,14 @@ class Agent:
         response = self._llm(prompt)
 
         # Step 4: Write to memory (the step that enables backflow)
+        # The turn is derived from the retrieved context, so record it as
+        # provenance: forgetting any of those memories must reach this turn.
         memory_id = None
         if save_response:
             turn_text = f"User: {user_message}\nAssistant: {response}"
-            memory_id = self._writer.write_episodic(turn_text)
+            memory_id = self._writer.write_episodic(
+                turn_text, source_ids=retrieved_ids or None
+            )
 
         return {
             "response": response,

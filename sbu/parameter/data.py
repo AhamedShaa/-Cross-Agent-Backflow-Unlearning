@@ -22,7 +22,7 @@ Paper reference: Section 3.2.2
 """
 
 import torch
-from torch.utils.data import Dataset, DataLoader
+from torch.utils.data import DataLoader, Dataset
 
 
 class UnlearningDataset(Dataset):
@@ -75,9 +75,7 @@ class UnlearningDataset(Dataset):
         else:
             # Forget sample — labels are all -100 (ignored)
             forget_idx = idx - self.n_retain
-            dummy_labels = torch.full_like(
-                self.forget_ids[forget_idx], fill_value=-100
-            )
+            dummy_labels = torch.full_like(self.forget_ids[forget_idx], fill_value=-100)
             return {
                 "input_ids": self.forget_ids[forget_idx],
                 "attention_mask": self.forget_mask[forget_idx],
@@ -104,6 +102,10 @@ def prepare_data(
     Returns:
         UnlearningDataset ready for DataLoader
     """
+    # Many causal LM tokenizers (e.g. Llama) ship without a pad token
+    if tokenizer.pad_token is None:
+        tokenizer.pad_token = tokenizer.eos_token
+
     # Retain: tokenize question+answer pairs
     retain_inputs = [
         f"Question: {item['question']}\nAnswer: {item['answer']}"
@@ -116,13 +118,14 @@ def prepare_data(
         max_length=max_length,
         return_tensors="pt",
     )
-    # For causal LM, labels = input_ids (predict next token)
-    retain_enc["labels"] = retain_enc["input_ids"].clone()
+    # For causal LM, labels = input_ids (the loss shifts them by one).
+    # Padding positions are excluded from the loss.
+    labels = retain_enc["input_ids"].clone()
+    labels[retain_enc["attention_mask"] == 0] = -100
+    retain_enc["labels"] = labels
 
     # Forget: tokenize questions only (no target answer)
-    forget_inputs = [
-        f"Question: {item['question']}" for item in forget_texts
-    ]
+    forget_inputs = [f"Question: {item['question']}" for item in forget_texts]
     forget_enc = tokenizer(
         forget_inputs,
         padding="max_length",
