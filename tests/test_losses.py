@@ -78,3 +78,47 @@ def test_combined_handles_single_sided_batches():
     total, info = combined_loss(None, None, logits, torch.randn(1, 4, 10))
     assert info["retain_ce"] == 0.0
     assert torch.isfinite(total)
+
+
+def test_kl_direction_is_student_to_reference():
+    # Hand-computed KL(p_s || p_ref) for one token, T = 1
+    p_s = torch.tensor([0.7, 0.2, 0.1])
+    p_ref = torch.tensor([0.2, 0.5, 0.3])
+    expected = (p_s * (p_s.log() - p_ref.log())).sum()
+    reverse = (p_ref * (p_ref.log() - p_s.log())).sum()
+    got = forget_loss_kl(
+        p_s.log().view(1, 1, 3), p_ref.log().view(1, 1, 3), temperature=1.0
+    )
+    assert torch.allclose(got, expected, atol=1e-6)
+    assert not torch.allclose(got, reverse, atol=1e-3)
+
+
+def test_kl_applies_temperature_and_t_squared():
+    student = torch.randn(1, 2, 7)
+    reference = torch.randn(1, 2, 7)
+    t = 2.0
+    p_s = F.softmax(student / t, dim=-1)
+    expected = (
+        p_s * (F.log_softmax(student / t, -1) - F.log_softmax(reference / t, -1))
+    ).sum(-1).mean() * t**2
+    got = forget_loss_kl(student, reference, temperature=t)
+    assert torch.allclose(got, expected, atol=1e-6)
+
+
+def test_uniform_target_equals_zero_logit_reference():
+    student = torch.randn(2, 3, 11)
+    uniform = forget_loss_kl(student, None)
+    zeros = forget_loss_kl(student, torch.zeros_like(student))
+    assert torch.allclose(uniform, zeros, atol=1e-6)
+
+
+def test_fallback_disabled_propagates_nan():
+    retain = torch.randn(1, 4, 10)
+    labels = torch.randint(0, 10, (1, 4))
+    student = torch.randn(1, 4, 10)
+    reference = torch.full((1, 4, 10), float("nan"))
+    total, info = combined_loss(
+        retain, labels, student, reference, entropy_fallback=False
+    )
+    assert info["entropy_fallback_used"] is False
+    assert torch.isnan(total)

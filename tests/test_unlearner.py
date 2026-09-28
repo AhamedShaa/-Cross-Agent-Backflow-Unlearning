@@ -1,6 +1,5 @@
 import pytest
 
-import sbu.memory.unlearner as unlearner_module
 from sbu.memory.unlearner import MemoryUnlearner
 from sbu.memory.writer import MemoryWriter
 
@@ -48,9 +47,11 @@ def test_unknown_ids_are_reported(system):
     assert result["audit_entry"]["not_found"] == ["m_999"]
 
 
-def test_index_rebuild_triggers_once_per_threshold(system, monkeypatch):
-    monkeypatch.setattr(unlearner_module, "INDEX_REBUILD_THRESHOLD", 2)
-    writer, unlearner = system
+def test_index_rebuild_triggers_once_per_threshold(store, graph, blocklist, audit):
+    writer = MemoryWriter(store, graph)
+    unlearner = MemoryUnlearner(
+        store, graph, blocklist, audit, index_rebuild_threshold=2
+    )
     for i in range(6):
         writer.write_episodic(f"m {i}", item_id=f"m_{i}")
 

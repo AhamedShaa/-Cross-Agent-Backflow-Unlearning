@@ -15,7 +15,8 @@ LLM agents store knowledge in two places: model weights and external memory (Chr
 ```
 sbu-project/
 ├── sbu/                        # Core Python library (installable package)
-│   ├── config.py               # Global constants from the paper
+│   ├── config.py               # YAML config loader (typed, validated) + paper defaults
+│   ├── factory.py              # Builds model, memory system, trainer, splits from a config
 │   ├── agent.py                # Retrieve-generate-write agent loop
 │   ├── orchestrator.py         # Dual-pathway unlearning coordinator (enforces ordering)
 │   ├── memory/
@@ -26,6 +27,10 @@ sbu-project/
 │   │   ├── blocklist.py        # O(1) hash-set filter — blocks IDs before physical delete
 │   │   ├── audit.py            # SHA-256 hash-chain tamper-evident log
 │   │   └── unlearner.py        # 6-step memory deletion pipeline
+│   ├── eval/
+│   │   ├── mcq.py              # MCQ accuracy via option-letter log-probability
+│   │   ├── mia.py              # Loss-based membership inference (AUC, MIA score)
+│   │   └── judge.py            # Generation + LLM-as-judge (OpenRouter, cached)
 │   └── parameter/
 │       ├── losses.py           # KL-to-random + CE + entropy fallback (paper Eq. 3)
 │       ├── data.py             # Mixed-batch dataset (retain + forget interleaved)
@@ -42,14 +47,16 @@ sbu-project/
 │   ├── download_data.py        # Downloads MedQA/MedMCQA/MedReason from HuggingFace
 │   └── generate_notebooks.py  # Regenerates all notebooks programmatically
 ├── configs/
-│   └── default.yaml            # All hyperparameters (lambda_F, T, top_k, etc.)
+│   ├── stage1_colab_t4.yaml    # Stage 1: Colab T4, Qwen2.5-0.5B
+│   └── stage2_a100.yaml        # Stage 2: 2x A100, II-Medical-8B (paper model)
 ├── data/                       # Downloaded datasets — gitignored
 ├── tests/                      # pytest suite (offline: no GPU / API key)
 ├── pyproject.toml              # Dependencies + black/ruff/pytest config
 ├── uv.lock                     # Locked dependency versions
 ├── Makefile                    # install / test / lint / format shortcuts
 ├── .pre-commit-config.yaml     # black, ruff, nbstripout hooks
-├── requirements.txt            # pip/Colab compatibility shim
+├── requirements.txt            # pip compatibility shim
+├── requirements-colab.txt      # Colab install list (keeps Colab torch/numpy)
 └── .env.example                # Template for required environment variables
 ```
 
@@ -115,15 +122,19 @@ uv run pre-commit install
 
 **Why uv over pip:** `uv sync` installs everything in one step (10-100× faster than pip), and `uv.lock` captures exact hashes for every transitive dependency — not just top-level pins.
 
-## GPU requirements
+## Configuration and hardware
 
-Parameter unlearning requires a CUDA GPU. Memory pathway works on CPU.
+Every model, hardware and hyperparameter setting lives in one YAML file; source code never changes between runs. Notebooks pick the file with a single line (`CONFIG_PATH`):
 
-- Tested on: NVIDIA A100 (40GB), RTX 4090 (24GB), RTX 3090 (24GB)
-- Minimum: 24GB VRAM for the default model (`internistai/II-Medical-8B`) for inference. The parameter pathway currently does full fine-tuning plus a same-size frozen reference model, which does not fit in 24GB for an 8B model; use a smaller model (e.g. `Qwen/Qwen2.5-1.5B`) until LoRA support is added.
-- Check: `python -c "import torch; print(torch.cuda.is_available())"`
+| Stage | Config | Hardware | Model |
+|---|---|---|---|
+| 1 | `configs/stage1_colab_t4.yaml` | Colab T4 (15 GB) | `Qwen/Qwen2.5-0.5B`, to prove the method runs |
+| 2 | `configs/stage2_a100.yaml` | 2x A100 80GB | `Intelligent-Internet/II-Medical-8B` (Qwen3), for numbers comparable with the paper |
 
-Google Colab: Runtime > Change runtime type > GPU (T4 or A100).
+- The parameter pathway is **full fine-tuning** (AdamW over all parameters), with a frozen, randomly initialised reference model built by `AutoModelForCausalLM.from_config`. `reference.mode: uniform` uses a uniform KL target and loads no reference model.
+- `model.dtype: auto` resolves to bfloat16 on GPUs with native bf16 (A100) and to float32 otherwise (T4, CPU). Training in float16 is refused: pure-fp16 AdamW produces NaN weights (verified).
+- Unknown config keys raise, so typos fail loudly.
+- Colab: the notebook setup cell clones the repo and installs `requirements-colab.txt`, which leaves Colab's torch and numpy alone. Store `OPENROUTER_API_KEY` as a Colab secret.
 
 ## Main API
 
@@ -153,12 +164,26 @@ orchestrator = SBUOrchestrator(memory_unlearner=unlearner)
 orchestrator.unlearn(forget_ids=["mem_001", "mem_002"])
 ```
 
+Config-driven experiment (what notebooks 03-05 do):
+
+```python
+from sbu import factory
+from sbu.config import load_config
+
+cfg = load_config("configs/stage1_colab_t4.yaml")
+splits = factory.make_splits(cfg)                 # forget/retain/test from data/
+model, tokenizer = factory.load_model_and_tokenizer(cfg)
+mem = factory.build_memory_system(cfg)
+param_unlearner = factory.build_parameter_unlearner(cfg, model)
+loader = factory.build_dataloader(cfg, tokenizer, splits.retain, splits.forget)
+```
+
 ## Notebooks run order
 
 Run in order 01 → 07. Each notebook is self-contained with explanations.
 Start with 01 and 02 to understand memory and parameter pathways before running experiments.
 
-## Baselines reproduced
+## Baselines (planned, not implemented yet)
 
 - Parameter-level: GA, NPO, Sequential LoRA, Adapter Merging
 - Memory-level: Naive Deletion, Re-indexing, Retraining Oracle

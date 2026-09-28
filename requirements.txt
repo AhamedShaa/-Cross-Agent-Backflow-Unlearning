@@ -4,9 +4,8 @@
 #
 # Core ML
 torch==2.4.1
-transformers==4.45.2
-accelerate==1.0.1
-peft==0.13.2
+transformers>=4.56,<5  # Qwen3 support + dtype= kwarg
+accelerate>=1.0.1
 datasets==3.0.1
 evaluate==0.4.3
 

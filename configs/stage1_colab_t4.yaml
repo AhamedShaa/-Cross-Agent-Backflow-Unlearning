@@ -1,0 +1,53 @@
+# Stage 1: Google Colab free tier (T4, 15 GB).
+# Small model to prove the method works end to end.
+# Switch to the paper setup by pointing CONFIG_PATH at stage2_a100.yaml.
+
+model:
+  name: "Qwen/Qwen2.5-0.5B"
+  # auto -> bfloat16 if the GPU supports it natively, else float32.
+  # The T4 has no native bf16, so this resolves to float32 (fits: ~0.5B params
+  # x (weights + grads + 2 Adam states + reference) ~ 10 GB + activations).
+  # float16 is rejected for training: pure-fp16 AdamW produces NaN weights.
+  dtype: "auto"
+  device_map: null
+  max_length: 256
+
+reference:
+  mode: "random"          # random | uniform (uniform loads no reference model)
+  device: null            # null = same device as the student
+
+parameter:
+  lambda_f: 1.5
+  temperature: 2.0
+  learning_rate: 1.0e-5
+  epochs: 3
+  batch_size: 4
+  entropy_fallback: true
+
+memory:
+  store_size: 2000
+  top_k: 5
+  oversampling_factor: 3
+  semantic_weight: 0.7
+  keyword_weight: 0.3
+  index_rebuild_threshold: 100
+  persist_dir: null
+
+embedding:
+  model: "text-embedding-ada-002"
+  api_base: "https://openrouter.ai/api/v1"
+  dimension: 1536
+
+data:
+  dataset: "medqa"        # medqa | medmcqa | medreason
+  data_dir: "data"
+  qf: 100                 # forget-set size (paper: 100 and 1000)
+  retain_size: 500
+  test_size: 200
+  seed: 42
+
+eval:
+  batch_size: 8
+  max_new_tokens: 512
+  judge_model: "openai/gpt-4o-mini"
+  judge_cache: "outputs/judge_cache.jsonl"

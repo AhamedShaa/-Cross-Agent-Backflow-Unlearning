@@ -34,11 +34,13 @@ class MemoryUnlearner:
         graph: DependencyGraph,
         blocklist: Blocklist,
         audit_log: AuditLog,
+        index_rebuild_threshold: int = INDEX_REBUILD_THRESHOLD,
     ):
         self._store = store
         self._graph = graph
         self._blocklist = blocklist
         self._audit = audit_log
+        self._rebuild_threshold = index_rebuild_threshold
 
     def unlearn(self, forget_ids: list[str]) -> dict:
         """
@@ -88,7 +90,7 @@ class MemoryUnlearner:
 
         # ─── Step 5: Rebuild index if needed ─────────────────────
         index_rebuilt = False
-        if self._blocklist.needs_index_rebuild(INDEX_REBUILD_THRESHOLD):
+        if self._blocklist.needs_index_rebuild(self._rebuild_threshold):
             self._store.rebuild_index(self._blocklist.get_pending())
             self._blocklist.mark_rebuilt()
             index_rebuilt = True

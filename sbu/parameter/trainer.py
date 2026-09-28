@@ -5,14 +5,15 @@ Parameter Unlearning Trainer
 Implements Algorithm 1, Step B from the paper.
 
 The training loop:
-  1. Load the trained model (student) and a frozen random model (reference)
+  1. Load the trained model (student) and a frozen random model (reference);
+     in "uniform" mode no reference is loaded and the target is uniform
   2. For each mini-batch containing retain + forget samples:
      a. Split batch into retain and forget sub-batches
      b. Retain sub-batch → cross-entropy loss (preserve utility)
      c. Forget sub-batch → forward through BOTH student and reference
         → KL divergence loss (align student to random on forget queries)
-     d. Combined loss = L_CE + λ_F * L_KL
-     e. Backpropagate and update student weights
+     d. Combined loss = L_CE + λ_F * T² * L_KL
+     e. Backpropagate and update ALL student weights (full fine-tuning)
 
 The reference model (θ₀):
   - Same architecture as the student
@@ -32,50 +33,69 @@ Paper reference: Section 3.2.2, Algorithm 1 Step B
 
 import torch
 from torch.utils.data import DataLoader
+from transformers import AutoModelForCausalLM
 
 from .data import split_batch
 from .losses import combined_loss
 
+REFERENCE_MODES = ("random", "uniform")
+
 
 class ParameterUnlearner:
     """
-    Manages the parameter unlearning training loop.
+    Manages the parameter unlearning training loop (full fine-tuning).
 
     Usage:
-        unlearner = ParameterUnlearner(student_model, model_config)
+        unlearner = ParameterUnlearner(student_model, reference_mode="random")
         unlearner.unlearn(dataloader, epochs=3)
     """
 
     def __init__(
         self,
         student_model: torch.nn.Module,
-        model_class: type,
-        model_config,
+        reference_mode: str = "random",
         lambda_f: float = 1.5,
         temperature: float = 2.0,
         learning_rate: float = 1e-5,
+        entropy_fallback: bool = True,
         device: str = "cuda",
-        use_entropy_fallback: bool = False,
+        reference_device: str | None = None,
     ):
         """
         Args:
-            student_model:  the trained model to unlearn from
-            model_class:    the model's class, e.g. AutoModelForCausalLM or
-                            type(model). Used to create the random reference
-                            model (via from_config when available)
-            model_config:   the model's config object
-                            Used to initialize the random reference
-            lambda_f:       forgetting coefficient (paper optimal: 1.5)
-            temperature:    softmax temperature (paper optimal: 2.0)
-            learning_rate:  optimizer learning rate
-            device:         "cuda" or "cpu". Ignored for placement when the
-                            student was loaded with device_map (accelerate
-                            already placed it); inputs follow the student.
-            use_entropy_fallback: always use the entropy loss instead of KL
+            student_model:    the trained model to unlearn from. ALL of its
+                              parameters are updated (full fine-tuning).
+            reference_mode:   "random"  = frozen, randomly initialised model
+                                          with the student's architecture
+                              "uniform" = KL target is the uniform
+                                          distribution; no reference model
+            lambda_f:         forgetting coefficient (paper optimal: 1.5)
+            temperature:      softmax temperature (paper optimal: 2.0)
+            learning_rate:    AdamW learning rate
+            entropy_fallback: replace a NaN/inf KL batch with -H(p_θ)
+            device:           "cuda" or "cpu". Ignored for placement when the
+                              student was loaded with device_map (accelerate
+                              already placed it); inputs follow the student.
+            reference_device: where to put the reference model
+                              (None = the student's first device)
         """
+        if reference_mode not in REFERENCE_MODES:
+            raise ValueError(f"reference_mode must be one of {REFERENCE_MODES}")
+
+        dtype = next(student_model.parameters()).dtype
+        if dtype == torch.float16:
+            # Pure-fp16 AdamW: eps=1e-8 underflows to 0, so parameters with a
+            # zero gradient (e.g. unused embedding rows) become 0/0 = NaN.
+            raise ValueError(
+                "Full fine-tuning in float16 produces NaN weights with AdamW. "
+                "Load the student in bfloat16 or float32 (model.dtype in the "
+                "config; 'auto' picks bfloat16 when supported, else float32)."
+            )
+
         self.lambda_f = lambda_f
         self.temperature = temperature
-        self.use_entropy_fallback = use_entropy_fallback
+        self.entropy_fallback = entropy_fallback
+        self.reference_mode = reference_mode
 
         # Student model (the one we are modifying). A model dispatched with
         # device_map="auto" must not be moved with .to().
@@ -87,26 +107,23 @@ class ParameterUnlearner:
             self.device = device
         self.student.train()
 
-        # Reference model: RANDOMLY INITIALIZED, same architecture
-        # This is θ₀ in the paper — a model that has never seen any data.
-        # Its outputs are high-entropy (maximally uncertain).
-        # Auto classes cannot be instantiated directly; use from_config.
-        # Concrete HF classes expose _from_config, which also honours dtype.
-        dtype = next(student_model.parameters()).dtype
-        if hasattr(model_class, "from_config"):
-            reference = model_class.from_config(model_config, torch_dtype=dtype)
-        elif hasattr(model_class, "_from_config"):
-            reference = model_class._from_config(model_config, torch_dtype=dtype)
-        else:
-            reference = model_class(model_config).to(dtype)
-        self.reference = reference.to(self.device)
-        self.reference.eval()  # inference mode only
+        # Reference model θ₀: RANDOMLY INITIALIZED, same architecture, same
+        # dtype. Built from the config, never from pretrained weights: it
+        # has never seen any data, so its outputs are high-entropy.
+        self.reference = None
+        if reference_mode == "random":
+            reference = AutoModelForCausalLM.from_config(
+                student_model.config, dtype=dtype
+            )
+            self.reference_device = reference_device or self.device
+            self.reference = reference.to(self.reference_device)
+            self.reference.eval()  # inference mode only
 
-        # Freeze reference model — no gradients, no updates, ever
-        for param in self.reference.parameters():
-            param.requires_grad = False
+            # Freeze reference model: no gradients, no updates, ever
+            for param in self.reference.parameters():
+                param.requires_grad = False
 
-        # Optimizer for student only
+        # Full fine-tuning: the optimizer updates ALL student parameters
         self.optimizer = torch.optim.AdamW(self.student.parameters(), lr=learning_rate)
 
     def _forward_student(self, batch: dict) -> torch.Tensor:
@@ -118,11 +135,16 @@ class ParameterUnlearner:
         return outputs.logits
 
     @torch.no_grad()
-    def _forward_reference(self, batch: dict) -> torch.Tensor:
-        """Run reference model forward pass, return logits. No gradients."""
+    def _forward_reference(self, batch: dict) -> torch.Tensor | None:
+        """
+        Reference logits for a forget batch, no gradients.
+        Returns None in uniform mode (the loss uses a uniform target).
+        """
+        if self.reference is None:
+            return None
         outputs = self.reference(
-            input_ids=batch["input_ids"].to(self.device),
-            attention_mask=batch["attention_mask"].to(self.device),
+            input_ids=batch["input_ids"].to(self.reference_device),
+            attention_mask=batch["attention_mask"].to(self.reference_device),
         )
         return outputs.logits
 
@@ -155,9 +177,11 @@ class ParameterUnlearner:
         forget_student_logits = forget_reference_logits = forget_mask = None
         if forget_batch is not None:
             forget_student_logits = self._forward_student(forget_batch)
-            forget_reference_logits = self._forward_reference(forget_batch).to(
-                forget_student_logits.device
-            )
+            forget_reference_logits = self._forward_reference(forget_batch)
+            if forget_reference_logits is not None:
+                forget_reference_logits = forget_reference_logits.to(
+                    forget_student_logits.device
+                )
             forget_mask = forget_batch["attention_mask"].to(
                 forget_student_logits.device
             )
@@ -170,7 +194,7 @@ class ParameterUnlearner:
             forget_reference_logits=forget_reference_logits,
             lambda_f=self.lambda_f,
             temperature=self.temperature,
-            use_entropy_fallback=self.use_entropy_fallback,
+            entropy_fallback=self.entropy_fallback,
             forget_attention_mask=forget_mask,
         )
 

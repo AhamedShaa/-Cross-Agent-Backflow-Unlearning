@@ -30,7 +30,9 @@ class HashingEmbeddingFunction(EmbeddingFunction[Documents]):
 @pytest.fixture
 def fake_embeddings(monkeypatch):
     monkeypatch.setattr(
-        store_module, "_get_embedding_function", HashingEmbeddingFunction
+        store_module,
+        "_get_embedding_function",
+        lambda *args, **kwargs: HashingEmbeddingFunction(),
     )
 
 

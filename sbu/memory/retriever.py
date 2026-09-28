@@ -40,11 +40,15 @@ class HybridRetriever:
         blocklist: Blocklist,
         top_k: int = TOP_K,
         oversampling: int = OVERSAMPLING_FACTOR,
+        semantic_weight: float = SEMANTIC_WEIGHT,
+        keyword_weight: float = KEYWORD_WEIGHT,
     ):
         self._store = store
         self._blocklist = blocklist
         self._top_k = top_k
         self._oversampling = oversampling
+        self._semantic_weight = semantic_weight
+        self._keyword_weight = keyword_weight
 
     def retrieve(self, query: str) -> list[dict]:
         """
@@ -109,8 +113,8 @@ class HybridRetriever:
         # Step 3: Compute hybrid score
         for c in candidates:
             c["score"] = (
-                SEMANTIC_WEIGHT * c["semantic_score"]
-                + KEYWORD_WEIGHT * c["keyword_score"]
+                self._semantic_weight * c["semantic_score"]
+                + self._keyword_weight * c["keyword_score"]
             )
 
         # Step 4: Blocklist filtering — O(1) per candidate

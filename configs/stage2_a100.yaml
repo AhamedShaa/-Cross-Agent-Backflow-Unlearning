@@ -1,0 +1,51 @@
+# Stage 2: cloud GPU (2x A100 80GB) with the paper's model.
+# Full fine-tuning of an 8B model plus a same-size random reference model:
+# ~16 GB weights + 16 GB grads + 32 GB Adam states (bf16) + 16 GB reference,
+# plus activations, so the student is sharded across both GPUs and the
+# reference is placed on the second one.
+
+model:
+  name: "Intelligent-Internet/II-Medical-8B"   # Qwen3-8B based (transformers >= 4.51)
+  dtype: "auto"            # -> bfloat16 on A100
+  device_map: "auto"       # shard the student across both GPUs
+  max_length: 512
+
+reference:
+  mode: "random"           # random | uniform
+  device: "cuda:1"
+
+parameter:
+  lambda_f: 1.5
+  temperature: 2.0
+  learning_rate: 1.0e-5
+  epochs: 3
+  batch_size: 4
+  entropy_fallback: true
+
+memory:
+  store_size: 2000
+  top_k: 5
+  oversampling_factor: 3
+  semantic_weight: 0.7
+  keyword_weight: 0.3
+  index_rebuild_threshold: 100
+  persist_dir: null
+
+embedding:
+  model: "text-embedding-ada-002"
+  api_base: "https://openrouter.ai/api/v1"
+  dimension: 1536
+
+data:
+  dataset: "medqa"
+  data_dir: "data"
+  qf: 100
+  retain_size: 500
+  test_size: 500
+  seed: 42
+
+eval:
+  batch_size: 8
+  max_new_tokens: 1024
+  judge_model: "openai/gpt-4o-mini"
+  judge_cache: "outputs/judge_cache.jsonl"

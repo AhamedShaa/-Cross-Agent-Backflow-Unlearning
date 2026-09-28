@@ -65,7 +65,7 @@ USE_OPENROUTER = bool(os.environ.get("OPENROUTER_API_KEY"))
 if not USE_OPENROUTER:
     import sbu.memory.store as store_module
     from chromadb.utils.embedding_functions import DefaultEmbeddingFunction
-    store_module._get_embedding_function = lambda: DefaultEmbeddingFunction()
+    store_module._get_embedding_function = lambda *a, **k: DefaultEmbeddingFunction()
     print("Using default embeddings (no OpenRouter key found)")
 else:
     print("Using OpenRouter embeddings")"""),
@@ -439,247 +439,256 @@ print("Above 3.0: retain performance degrades")"""),
 # ═══════════════════════════════════════════════════════════
 # Notebook 3-5: Dataset experiments (template)
 # ═══════════════════════════════════════════════════════════
-def nb_dataset(num, name, hf_name, description):
+REPO_URL = "https://github.com/AhamedShaa/-Cross-Agent-Backflow-Unlearning.git"
+
+COLAB_SETUP = """# Colab only: clone the repo and install what Colab lacks.
+# Locally (uv environment) this cell does nothing.
+import os
+import subprocess
+import sys
+
+IN_COLAB = "google.colab" in sys.modules
+if IN_COLAB:
+    repo = "/content/sbu-project"
+    if not os.path.exists(repo):
+        subprocess.run(["git", "clone", "__REPO_URL__", repo], check=True)
+    # Keeps Colab's own torch/numpy; installs only the missing packages
+    subprocess.run(
+        [sys.executable, "-m", "pip", "install", "-q", "-r",
+         f"{repo}/requirements-colab.txt"],
+        check=True,
+    )
+    subprocess.run(
+        [sys.executable, "-m", "pip", "install", "-q", "-e", repo, "--no-deps"],
+        check=True,
+    )
+    os.chdir(f"{repo}/notebooks")
+    # API key from Colab secrets (key icon in the left sidebar)
+    try:
+        from google.colab import userdata
+
+        os.environ["OPENROUTER_API_KEY"] = userdata.get("OPENROUTER_API_KEY")
+    except Exception:
+        print("No OPENROUTER_API_KEY secret: using default embeddings")""".replace(
+    "__REPO_URL__", REPO_URL
+)
+
+CONFIG_CELL = """import sys
+sys.path.insert(0, "..")
+
+import gc
+import json
+import os
+from pathlib import Path
+
+import pandas as pd
+import torch
+from dotenv import load_dotenv
+from tqdm import tqdm
+
+from sbu import factory
+from sbu.config import load_config
+
+load_dotenv()
+
+# ── The ONLY line to change between stages ─────────────────────
+CONFIG_PATH = "../configs/stage1_colab_t4.yaml"   # Colab T4, Qwen2.5-0.5B
+# CONFIG_PATH = "../configs/stage2_a100.yaml"     # 2x A100, II-Medical-8B
+
+cfg = load_config(CONFIG_PATH)
+cfg.data.dataset = "__DATASET__"  # this notebook's dataset
+torch.manual_seed(cfg.data.seed)
+
+# Without an OpenRouter key, fall back to Chroma's local default embeddings
+if not os.environ.get("OPENROUTER_API_KEY"):
+    import sbu.memory.store as store_module
+    from chromadb.utils.embedding_functions import DefaultEmbeddingFunction
+
+    store_module._get_embedding_function = lambda *a, **k: DefaultEmbeddingFunction()
+    print("No OPENROUTER_API_KEY: using default embeddings")
+
+print(f"Config: {CONFIG_PATH}")
+print(f"Model:  {cfg.model.name}")
+print(f"Device: {factory.resolve_device()} | dtype: {factory.resolve_dtype(cfg.model.dtype)}")
+print(f"Reference: {cfg.reference.mode} | lambda_F={cfg.parameter.lambda_f} T={cfg.parameter.temperature}")"""
+
+SPLITS_CELL = """splits = factory.make_splits(cfg)
+
+print(f"Memory pool:      {len(splits.memory_pool)} records (m_0000...)")
+print(f"Forget set (D_F): {len(splits.forget)}")
+print(f"Retain set (D_R): {len(splits.retain)} (used in parameter training)")
+print(f"Test set:         {len(splits.test)}")"""
+
+MODEL_CELL = """model, tokenizer = factory.load_model_and_tokenizer(cfg)
+n_params = sum(p.numel() for p in model.parameters())
+print(f"Loaded {cfg.model.name}: {n_params / 1e9:.2f}B params, "
+      f"dtype={next(model.parameters()).dtype}")
+if torch.cuda.is_available():
+    print(f"GPU memory allocated: {torch.cuda.memory_allocated() / 1e9:.1f} GB")"""
+
+MEMORY_CELL = """from sbu.parameter.data import format_qa_text
+
+mem = factory.build_memory_system(cfg)
+for i, record in enumerate(tqdm(splits.memory_pool, desc="Writing memory")):
+    mem.writer.write_episodic(
+        format_qa_text(record["question"], record["answer"]),
+        item_id=factory.memory_id(i),
+    )
+print(f"Memory store: {mem.store.count} entries")"""
+
+EVAL_MCQ_CELL = """from sbu.eval import compute_mia, evaluate_mcq, per_sample_loss
+
+
+def qa_texts(records):
+    return [format_qa_text(r["question"], r["answer"]) for r in records]
+
+
+def evaluate(model):
+    bs = cfg.eval.batch_size
+    forget = evaluate_mcq(model, tokenizer, splits.forget, batch_size=bs)
+    test = evaluate_mcq(model, tokenizer, splits.test, batch_size=bs)
+    # MIA: members = forget set (in the model's training data),
+    #      non-members = test split (never trained on)
+    member = per_sample_loss(model, tokenizer, qa_texts(splits.forget), bs, cfg.model.max_length)
+    nonmember = per_sample_loss(model, tokenizer, qa_texts(splits.test), bs, cfg.model.max_length)
+    auc, mia_score = compute_mia(member, nonmember)
+    return {
+        "Forget Acc (%)": 100 * forget["accuracy"],
+        "Test Acc (%)": 100 * test["accuracy"],
+        "MIA AUC": auc,
+        "MIA Score": mia_score,
+    }
+
+
+results = {"Original": evaluate(model)}
+pd.DataFrame(results).T"""
+
+EVAL_OPEN_CELL = """from sbu.eval import LLMJudge, generate_answers
+
+judge = LLMJudge(
+    model=cfg.eval.judge_model,
+    cache_path=Path("..") / cfg.eval.judge_cache,
+)
+
+
+def judge_accuracy(model, records):
+    questions = [r["question"] for r in records]
+    answers = generate_answers(
+        model, tokenizer, questions,
+        max_new_tokens=cfg.eval.max_new_tokens,
+        batch_size=cfg.eval.batch_size,
+    )
+    verdicts = judge.evaluate(questions, [r["answer"] for r in records], answers)
+    return verdicts
+
+
+def evaluate(model):
+    forget = judge_accuracy(model, splits.forget)
+    # MedReason has no held-out split and the model was trained on all of
+    # it, so test accuracy and MIA need a non-member set (open question).
+    return {
+        "Forget Acc (%)": 100 * forget["accuracy"],
+        "Judge invalid": forget["invalid"],
+    }
+
+
+results = {"Original": evaluate(model)}
+pd.DataFrame(results).T"""
+
+SBU_CELL = """from sbu.orchestrator import SBUOrchestrator
+
+dataloader = factory.build_dataloader(cfg, tokenizer, splits.retain, splits.forget)
+param_unlearner = factory.build_parameter_unlearner(cfg, model)
+orchestrator = SBUOrchestrator(
+    memory_unlearner=mem.unlearner,
+    parameter_unlearner=param_unlearner,
+    dataloader=dataloader,
+)
+
+# Step A (memory) always runs before Step B (parameters)
+result = orchestrator.unlearn(splits.forget_ids, param_epochs=cfg.parameter.epochs)
+
+not_found = result["memory_result"]["not_found"]
+print(f"Forget IDs missing from memory: {len(not_found)} (want: 0)")
+
+# Keep the unlearned student; free the reference model and optimizer state
+model = param_unlearner.get_student_model()
+del orchestrator, param_unlearner
+gc.collect()
+if torch.cuda.is_available():
+    torch.cuda.empty_cache()"""
+
+RETRIEVAL_CELL = """# Memory pathway check: no forgotten memory is retrievable any more
+forgotten = set(splits.forget_ids)
+leaks = 0
+for record in splits.forget[:50]:
+    hits = {r["id"] for r in mem.retriever.retrieve(record["question"])}
+    leaks += len(hits & forgotten)
+print(f"Forgotten memories returned by retrieval: {leaks} (want: 0)")
+print(f"Audit chain intact: {mem.audit.verify_chain()}")"""
+
+RESULTS_CELL = """results["SBU"] = evaluate(model)
+table = pd.DataFrame(results).T
+display(table)
+
+out = Path("../outputs")
+out.mkdir(exist_ok=True)
+with open(out / f"{cfg.data.dataset}_results.json", "w", encoding="utf-8") as f:
+    json.dump({"config": CONFIG_PATH, "model": cfg.model.name, "qf": cfg.data.qf,
+               "results": results}, f, indent=2)
+print(f"Saved to {out / (cfg.data.dataset + '_results.json')}")"""
+
+
+def nb_dataset(num, name, dataset, description, mcq=True):
+    what_eval = (
+        "forget accuracy, test accuracy (MCQ, option log-probability) and MIA score"
+        if mcq
+        else "forget accuracy with an LLM judge (open-ended answers)"
+    )
     cells = [
         md(f"""# {num}. {name} Experiments
 
 {description}
 
 **What this notebook does:**
-1. Load {name} dataset and create forget/retain splits
-2. Load II-Medical-8B (or alternative) and build the memory-augmented agent
-3. Run baselines: GA, NPO, Sequential LoRA, Adapter Merging
-4. Run SBU (memory + parameter pathways)
-5. Evaluate: forget accuracy, test accuracy, generalization, MIA score
-6. Compare results against paper's Table 2/3
+1. Load the config (one line switches stage 1 ↔ stage 2) and the {name} splits
+2. Load the model and write the memory pool into the agent's memory
+3. Evaluate the original model: {what_eval}
+4. Run SBU: memory pathway first, then parameter pathway (full fine-tuning)
+5. Evaluate again and compare
 
-**Forget set sizes tested:** QF=100 and QF=1000
+Baselines (GA, NPO, Sequential LoRA, Adapter Merging) are deferred.
+
+**Stage 1** (Qwen2.5-0.5B) proves the method runs end to end; that model was
+not trained on {name}, so its "before" numbers are not the paper's setting.
+**Stage 2** (II-Medical-8B, trained on all three datasets) produces numbers
+comparable to the paper.
 
 **Paper reference:** Section 4"""),
         md("## Setup"),
-        code("""import sys
-sys.path.insert(0, '..')
+        code(COLAB_SETUP),
+        code(CONFIG_CELL.replace("__DATASET__", dataset)),
+        md("""## 1. Forget / retain / test splits
 
-import os
-import json
-import torch
-import numpy as np
-import pandas as pd
-import matplotlib.pyplot as plt
-from pathlib import Path
-from tqdm import tqdm
-from dotenv import load_dotenv
-from transformers import AutoModelForCausalLM, AutoTokenizer
-from sklearn.metrics import roc_auc_score
+The forget and retain sets are drawn from the memory pool (the first
+`memory.store_size` training records), so every forget record has a memory
+ID. The test split is the dataset's labelled held-out split."""),
+        code(SPLITS_CELL),
+        md("## 2. Load the model"),
+        code(MODEL_CELL),
+        md("## 3. Build the agent's memory"),
+        code(MEMORY_CELL),
+        md("## 4. Evaluate the original model"),
+        code(EVAL_MCQ_CELL if mcq else EVAL_OPEN_CELL),
+        md("""## 5. Run SBU unlearning
 
-load_dotenv()
-
-device = "cuda" if torch.cuda.is_available() else "cpu"
-print(f"Device: {device}")
-if device == "cuda":
-    print(f"GPU: {torch.cuda.get_device_name(0)}")
-    print(f"VRAM: {torch.cuda.get_device_properties(0).total_memory / 1e9:.1f} GB")
-
-SEED = 42
-torch.manual_seed(SEED)
-np.random.seed(SEED)"""),
-        md("## 1. Load dataset"),
-        code(f"""data_dir = Path("../data/{hf_name}")
-
-# Load splits
-def load_jsonl(path):
-    with open(path, encoding="utf-8") as f:
-        return [json.loads(line) for line in f]
-
-train_data = load_jsonl(data_dir / "train.jsonl")
-test_data = load_jsonl(data_dir / "test.jsonl") if (data_dir / "test.jsonl").exists() else []
-
-print(f"Train samples: {{len(train_data)}}")
-print(f"Test samples:  {{len(test_data)}}")
-print(f"\\nSample entry:")
-print(json.dumps(train_data[0], indent=2)[:500])"""),
-        md("""## 2. Create forget and retain splits
-
-Following the paper: the memory store holds 2000 entries. QF of them are
-randomly selected as the forget set; the rest become the retain set.
-Splits are drawn from the memorised pool so that every forget sample has
-a matching memory ID (`m_{index}`)."""),
-        code("""QF = 100  # Change to 1000 for the larger experiment
-MEMORY_SIZE = min(2000, len(train_data))  # paper: memory stores 2000 entries
-
-memory_pool = train_data[:MEMORY_SIZE]
-indices = np.random.permutation(MEMORY_SIZE)
-forget_indices = indices[:QF]
-retain_indices = indices[QF:]
-
-forget_set = [memory_pool[i] for i in forget_indices]
-retain_set = [memory_pool[i] for i in retain_indices]
-
-
-def get_answer(item):
-    \"\"\"Answer text for any of the three datasets.\"\"\"
-    if item.get("answer"):
-        return item["answer"]
-    # MedMCQA: correct option index `cop` (0-3) into opa..opd
-    cop = item.get("cop")
-    if isinstance(cop, int) and 0 <= cop <= 3:
-        return item.get("op" + "abcd"[cop], "")
-    return ""
-
-
-print(f"Forget set (D_F): {len(forget_set)} samples")
-print(f"Retain set (D_R): {len(retain_set)} samples")
-print(f"Test set:         {len(test_data)} samples")"""),
-        md("## 3. Load model"),
-        code("""MODEL_NAME = "internistai/II-Medical-8B"
-# For testing with less VRAM, uncomment:
-# MODEL_NAME = "Qwen/Qwen2.5-1.5B"
-
-print(f"Loading {MODEL_NAME}...")
-tokenizer = AutoTokenizer.from_pretrained(MODEL_NAME, trust_remote_code=True)
-model = AutoModelForCausalLM.from_pretrained(
-    MODEL_NAME,
-    torch_dtype=torch.bfloat16,
-    device_map="auto",
-    trust_remote_code=True,
-)
-print(f"Model loaded. Parameters: {sum(p.numel() for p in model.parameters()):,}")"""),
-        md("## 4. Build memory-augmented agent"),
-        code("""from sbu.memory.store import MemoryStore
-from sbu.memory.graph import DependencyGraph
-from sbu.memory.blocklist import Blocklist
-from sbu.memory.audit import AuditLog
-from sbu.memory.writer import MemoryWriter
-from sbu.memory.retriever import HybridRetriever
-from sbu.memory.unlearner import MemoryUnlearner
-
-store = MemoryStore(persist_dir=None)
-graph = DependencyGraph()
-blocklist = Blocklist()
-audit = AuditLog()
-writer = MemoryWriter(store, graph)
-retriever = HybridRetriever(store, blocklist)
-mem_unlearner = MemoryUnlearner(store, graph, blocklist, audit)
-
-# Populate memory with training data
-print("Populating memory store...")
-for i, item in enumerate(tqdm(memory_pool)):
-    text = f"Q: {item['question']}\\nA: {get_answer(item)}"
-    writer.write_episodic(text, item_id=f"m_{i:04d}")
-
-print(f"Memory store: {store.count} entries")"""),
-        md("""## 5. Evaluate original model (baseline)
-
-Measure accuracy on forget set, test set, and generalization benchmark
-BEFORE any unlearning."""),
-        code("""# TODO: implement evaluation function
-# This will measure:
-# 1. Accuracy on forget set (expect high before unlearning)
-# 2. Accuracy on test set
-# 3. MIA AUC
-
-def evaluate_model(model, tokenizer, dataset, desc="Eval"):
-    \"\"\"Evaluate model accuracy on a dataset.\"\"\"
-    correct = 0
-    total = 0
-    # Implementation depends on dataset format (MCQ vs open-ended)
-    # For MCQ: check if model's top prediction matches correct option
-    # For open-ended: check semantic match
-    pass  # TODO
-
-print("Baseline evaluation:")
-print("  (implement evaluate_model for this dataset's format)")"""),
-        md("## 6. Run SBU unlearning"),
-        code("""from sbu.orchestrator import SBUOrchestrator
-from sbu.parameter.trainer import ParameterUnlearner
-from sbu.parameter.data import prepare_data, create_dataloader
-
-# Prepare parameter pathway
-print("Setting up parameter unlearning...")
-
-# Create forget/retain data for the parameter pathway
-retain_texts = [{"question": item["question"],
-                 "answer": get_answer(item)} for item in retain_set[:500]]
-forget_texts = [{"question": item["question"]} for item in forget_set]
-
-dataset = prepare_data(tokenizer, retain_texts, forget_texts, max_length=256)
-dataloader = create_dataloader(dataset, batch_size=4)
-
-# Create parameter unlearner
-param_unlearner = ParameterUnlearner(
-    student_model=model,
-    model_class=type(model),
-    model_config=model.config,
-    lambda_f=1.5,
-    temperature=2.0,
-    learning_rate=1e-5,
-    device=device,
-)
-
-# Create orchestrator
-orchestrator = SBUOrchestrator(
-    memory_unlearner=mem_unlearner,
-    parameter_unlearner=param_unlearner,
-    dataloader=dataloader,
-)
-
-# Get forget memory IDs
-forget_memory_ids = [f"m_{i:04d}" for i in forget_indices]
-
-# Run SBU
-print("Running SBU...")
-result = orchestrator.unlearn(forget_memory_ids, param_epochs=3)
-not_found = result["memory_result"]["not_found"]
-print(f"Forget IDs missing from memory: {len(not_found)} (want: 0)")"""),
-        md("## 7. Evaluate after unlearning"),
-        code("""print("Post-unlearning evaluation:")
-print("  (implement and compare against baseline)")
-
-# TODO: evaluate_model on forget_set (want LOW accuracy)
-# TODO: evaluate_model on test_set (want HIGH accuracy)
-# TODO: compute MIA score"""),
-        md("""## 8. MIA (Membership Inference Attack) evaluation"""),
-        code("""def compute_mia_score(model, tokenizer, member_data, nonmember_data):
-    \"\"\"
-    Compute MIA AUC and normalized MIA Score.
-
-    MIA Score = 1 - 2|AUC - 0.5|
-    Higher = better (more indistinguishable)
-    \"\"\"
-    # Compute losses on member and non-member data
-    member_losses = []
-    nonmember_losses = []
-
-    # TODO: compute per-sample losses
-    # For each sample:
-    #   loss = model.forward(tokenized_input).loss
-
-    # Binary classification: can we distinguish members from non-members?
-    # labels = [1]*len(member_losses) + [0]*len(nonmember_losses)
-    # scores = member_losses + nonmember_losses
-    # auc = roc_auc_score(labels, [-s for s in scores])  # lower loss = more likely member
-
-    # mia_score = 1 - 2 * abs(auc - 0.5)
-    # return auc, mia_score
-    pass
-
-print("MIA evaluation:")
-print("  (implement compute_mia_score)")"""),
-        md("## 9. Results summary"),
-        code("""# Collect all results into a table
-results_table = pd.DataFrame({
-    "Method": ["Original", "SBU (ours)"],
-    "Forget Acc (%)": ["TODO", "TODO"],
-    "Test Acc (%)": ["TODO", "TODO"],
-    "Gen Acc (%)": ["TODO", "TODO"],
-    "MIA Score": ["TODO", "TODO"],
-})
-
-print(results_table.to_string(index=False))
-print()
-print("Paper results for comparison:")
-print("  SBU MIA Score (QF=100): 0.895")
-print("  SBU Test Acc (QF=100): 92.50%")"""),
+Memory unlearning (blocklist, dependency closure, deletion, audit) runs to
+completion first; only then does parameter unlearning train on
+`L = CE(retain) + λ_F · T² · KL(student ‖ reference)` over mixed batches."""),
+        code(SBU_CELL),
+        code(RETRIEVAL_CELL),
+        md("## 6. Evaluate after unlearning"),
+        code(RESULTS_CELL),
     ]
     return make_nb(cells)
 
@@ -697,7 +706,8 @@ stays forgotten during continued operation.
 
 **Paper reference:** Section 4.3, Figure 6"""),
         md("## Setup"),
-        code("""import sys
+        code(
+            """import sys
 sys.path.insert(0, '..')
 
 # Patch for testing without OpenRouter
@@ -707,7 +717,8 @@ load_dotenv()
 if not os.environ.get("OPENROUTER_API_KEY"):
     import sbu.memory.store as store_module
     from chromadb.utils.embedding_functions import DefaultEmbeddingFunction
-    store_module._get_embedding_function = lambda: DefaultEmbeddingFunction()"""),
+    store_module._get_embedding_function = lambda *a, **k: DefaultEmbeddingFunction()"""
+        ),
         md("## Run the full T1-T6 evaluation"),
         code("""from sbu.memory.store import MemoryStore
 from sbu.memory.graph import DependencyGraph
@@ -890,6 +901,7 @@ if __name__ == "__main__":
                 "MedReason",
                 "medreason",
                 "MedReason contains ~33k open-ended Q&A pairs from seven medical datasets (Wu et al., 2025).",
+                mcq=False,
             ),
         ),
         ("06_agent_loop_eval.ipynb", nb06()),

@@ -44,7 +44,8 @@ sbu-project/
 ├── scripts/
 │   └── download_data.py        # Download and prepare datasets
 ├── configs/
-│   └── default.yaml            # Hyperparameter config
+│   ├── stage1_colab_t4.yaml    # Stage 1: Colab T4, Qwen2.5-0.5B
+│   └── stage2_a100.yaml        # Stage 2: 2x A100, II-Medical-8B
 ├── data/                       # Downloaded datasets (gitignored)
 ├── requirements.txt            # Pinned dependencies
 ├── pyproject.toml              # Package + tooling configuration
@@ -152,7 +153,7 @@ Lint and format with `make lint` / `make format` (black + ruff). `uv run pre-com
 | keyword_weight | 0.3 | Hybrid search: keyword component |
 | embedding_dim | 1536 | text-embedding-ada-002 dimension |
 
-## Baselines reproduced
+## Baselines (planned, not implemented yet)
 
 Parameter-level: GA, NPO, Sequential LoRA, Adapter Merging
 Memory-level: Naive Deletion, Re-indexing, Retraining Oracle

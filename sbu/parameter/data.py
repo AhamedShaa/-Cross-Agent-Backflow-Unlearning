@@ -25,6 +25,16 @@ import torch
 from torch.utils.data import DataLoader, Dataset
 
 
+def format_qa_text(question: str, answer: str) -> str:
+    """Text format for question/answer pairs in training and MIA scoring."""
+    return f"Question: {question}\nAnswer: {answer}"
+
+
+def format_question_text(question: str) -> str:
+    """Text format for forget samples (question only, no target answer)."""
+    return f"Question: {question}"
+
+
 class UnlearningDataset(Dataset):
     """
     Dataset that holds both retain and forget samples.
@@ -108,8 +118,7 @@ def prepare_data(
 
     # Retain: tokenize question+answer pairs
     retain_inputs = [
-        f"Question: {item['question']}\nAnswer: {item['answer']}"
-        for item in retain_texts
+        format_qa_text(item["question"], item["answer"]) for item in retain_texts
     ]
     retain_enc = tokenizer(
         retain_inputs,
@@ -125,7 +134,7 @@ def prepare_data(
     retain_enc["labels"] = labels
 
     # Forget: tokenize questions only (no target answer)
-    forget_inputs = [f"Question: {item['question']}" for item in forget_texts]
+    forget_inputs = [format_question_text(item["question"]) for item in forget_texts]
     forget_enc = tokenizer(
         forget_inputs,
         padding="max_length",

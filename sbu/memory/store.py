@@ -28,10 +28,12 @@ import chromadb
 from chromadb.config import Settings
 from chromadb.utils.embedding_functions import OpenAIEmbeddingFunction
 
-from sbu.config import COLLECTION_NAME, EMBEDDING_MODEL
+from sbu.config import COLLECTION_NAME, EMBEDDING_API_BASE, EMBEDDING_MODEL
 
 
-def _get_embedding_function():
+def _get_embedding_function(
+    model_name: str = EMBEDDING_MODEL, api_base: str = EMBEDDING_API_BASE
+):
     """
     Create the embedding function.
     Uses OpenAI text-embedding-ada-002 (d=1536) routed through OpenRouter.
@@ -45,19 +47,26 @@ def _get_embedding_function():
         )
     return OpenAIEmbeddingFunction(
         api_key=api_key,
-        model_name=EMBEDDING_MODEL,
-        api_base="https://openrouter.ai/api/v1",
+        model_name=model_name,
+        api_base=api_base,
     )
 
 
 class MemoryStore:
-    def __init__(self, persist_dir: str | None = None):
+    def __init__(
+        self,
+        persist_dir: str | None = None,
+        embedding_model: str = EMBEDDING_MODEL,
+        api_base: str = EMBEDDING_API_BASE,
+    ):
         """
         Initialize the memory store.
 
         Args:
             persist_dir: directory for persistent storage.
                          None = in-memory only (good for testing).
+            embedding_model: embedding model name (via OpenRouter)
+            api_base: OpenAI-compatible API base URL
         """
         settings = Settings(anonymized_telemetry=False)
         if persist_dir:
@@ -72,7 +81,9 @@ class MemoryStore:
             self._client = chromadb.EphemeralClient(settings=settings)
             collection_name = f"{COLLECTION_NAME}_{uuid.uuid4().hex[:8]}"
 
-        self._embed_fn = _get_embedding_function()
+        self._embed_fn = _get_embedding_function(
+            model_name=embedding_model, api_base=api_base
+        )
 
         self._collection = self._client.get_or_create_collection(
             name=collection_name,
