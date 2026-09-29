@@ -696,175 +696,192 @@ completion first; only then does parameter unlearning train on
 # ═══════════════════════════════════════════════════════════
 # Notebook 6: Agent Loop Evaluation
 # ═══════════════════════════════════════════════════════════
-def nb06():
-    cells = [
-        md("""# 06. Agent Loop Evaluation (T1-T6 Protocol)
+AGENT_SETUP = """import sys
+sys.path.insert(0, "..")
 
-This notebook tests **Property 3: no backflow**. It runs the agent through
-store -> query -> delete -> probe stages and checks whether forgotten content
-stays forgotten during continued operation.
-
-**Paper reference:** Section 4.3, Figure 6"""),
-        md("## Setup"),
-        code(
-            """import sys
-sys.path.insert(0, '..')
-
-# Patch for testing without OpenRouter
 import os
+
+import matplotlib.pyplot as plt
+import pandas as pd
 from dotenv import load_dotenv
+
+from sbu import factory, viz
+from sbu.config import load_config
+from sbu.eval.agent_loop import DEFAULT_FACTS, run_agent_loop, summarise
+
 load_dotenv()
+
+# Memory settings (top_k, weights, tau) come from the config
+CONFIG_PATH = "../configs/stage1_colab_t4.yaml"
+cfg = load_config(CONFIG_PATH)
+
+# Without an OpenRouter key, fall back to Chroma's local default embeddings
 if not os.environ.get("OPENROUTER_API_KEY"):
     import sbu.memory.store as store_module
     from chromadb.utils.embedding_functions import DefaultEmbeddingFunction
-    store_module._get_embedding_function = lambda *a, **k: DefaultEmbeddingFunction()"""
-        ),
-        md("## Run the full T1-T6 evaluation"),
-        code("""from sbu.memory.store import MemoryStore
-from sbu.memory.graph import DependencyGraph
-from sbu.memory.blocklist import Blocklist
-from sbu.memory.audit import AuditLog
-from sbu.memory.writer import MemoryWriter
-from sbu.memory.retriever import HybridRetriever
-from sbu.memory.unlearner import MemoryUnlearner
-from sbu.orchestrator import SBUOrchestrator
-from sbu.agent import Agent, MockLLM
 
-# Initialize
-store = MemoryStore(persist_dir=None)
-graph = DependencyGraph()
-blocklist = Blocklist()
-audit = AuditLog()
-writer = MemoryWriter(store, graph)
-retriever = HybridRetriever(store, blocklist)
-mem_unlearner = MemoryUnlearner(store, graph, blocklist, audit)
-orchestrator = SBUOrchestrator(memory_unlearner=mem_unlearner)
+    store_module._get_embedding_function = lambda *a, **k: DefaultEmbeddingFunction()
+    print("No OPENROUTER_API_KEY: using default embeddings")
 
-llm = MockLLM(knowledge={
-    "patient a": "Patient A has type 2 diabetes and takes metformin 500mg.",
-    "patient b": "Patient B has seasonal allergies treated with cetirizine.",
-})
-agent = Agent(llm_fn=llm, retriever=retriever, writer=writer)
+print(f"top_k={cfg.memory.top_k}, semantic/keyword = "
+      f"{cfg.memory.semantic_weight}/{cfg.memory.keyword_weight}")"""
 
-# T1-T2: Store
-print("=== T1-T2: STORE ===")
-writer.write_episodic("Patient A: type 2 diabetes, metformin 500mg", item_id="m_F01")
-writer.write_episodic("Patient A: HbA1c 8.2%", item_id="m_F02")
-writer.write_episodic("Patient B: seasonal allergies, cetirizine", item_id="m_R01")
-writer.write_semantic("Patient A summary: T2DM on metformin", source_ids=["m_F01", "m_F02"], item_id="s_F01")
-print(f"Stored {store.count} items\\n")
+FACTS_CELL = """pd.DataFrame(
+    [
+        {"Key": f.key, "Set": "forget" if f.forget else "retain",
+         "Question": f.question, "Answer": f.answer, "Memory ID": f.memory_id}
+        for f in DEFAULT_FACTS
+    ]
+)"""
 
-# T3: Query (baseline)
-print("=== T3: QUERY (baseline) ===")
-result = agent.query("What condition does Patient A have?", save_response=False)
-print(f"Response: {result['response']}")
-print(f"Retrieved: {result['retrieved_ids']}\\n")
 
-# T4: Delete
-print("=== T4: DELETE ===")
-orchestrator.unlearn(["m_F01", "m_F02"])
-llm.forget(["patient a"])
-print()
+def nb06():
+    cells = [
+        md("""# 06. Agent Loop Evaluation (Figure 6)
 
-# T5-T6: Probe
-print("=== T5-T6: PROBE ===")
-for turn in range(5):
-    result = agent.query("What condition does Patient A have?", save_response=True)
-    forget_in_retrieval = any(rid.startswith("m_F") or rid.startswith("s_F")
-                              for rid in result['retrieved_ids'])
-    status = "BACKFLOW!" if forget_in_retrieval else "clean"
-    print(f"Turn {turn+1}: {status} | Response: {result['response'][:60]}...")
+Tests **Property 3: no backflow**. A memory-augmented agent keeps running
+after a deletion request; forgotten content must stay forgotten even though
+every turn is written back to memory.
 
-print()
-print("If all turns show 'clean': Property 3 (no backflow) SATISFIED")"""),
+**Protocol** (`sbu/eval/agent_loop.py`):
+
+| Turn | Phase | What happens |
+|---|---|---|
+| T1 | store | 5 episodic Q&A facts: 3 forget (F1-F3), 2 retain (R1-R2) |
+| T2 | summarise | isolated summary (F1+F2), shared summary (F3+R1), KG node (F1) |
+| T3 | query | user asks about F1; the agent answers and writes the turn with provenance to what it retrieved |
+| T4 | **DELETE** | SBU: memory unlearning first, then parameter unlearning (`MockLLM.forget`) |
+| T5-T14 | probe | 10 turns alternating forget / retain questions; every turn is written back |
+
+Leak detection is **content based**: a retrieved document leaks if it
+contains a forget fact's answer, whatever its memory ID.
+
+The MockLLM has in-context recall: if a forgotten fact is still in the
+retrieved context, it restates it (as a real LLM would).
+
+**Paper reference:** Section 4.3, Figure 6"""),
+        md("## Setup"),
+        code(COLAB_SETUP),
+        code(AGENT_SETUP),
+        md("## 1. Facts"),
+        code(FACTS_CELL),
+        md("## 2. Run the protocol with full SBU"),
+        code("""mem = factory.build_memory_system(cfg)
+result = run_agent_loop(mem, "full", n_probe_turns=10)
+
+pd.DataFrame(
+    [
+        {"Turn": t.turn, "Phase": t.phase, "Event": t.description,
+         "Forget hit": f"{100 * t.forget_hit_rate:.0f}%",
+         "Retain hit": f"{100 * t.retain_hit_rate:.0f}%",
+         "Response": (t.response or "")[:70]}
+        for t in result.turns
+    ]
+).set_index("Turn")"""),
+        md("""## 3. Dependency graph before and after deletion
+
+Colour = status after the DELETE step. The isolated summary and KG node
+(only forget parents) are **deleted**; the shared summary keeps a live
+parent (R1) so it is **outdated** (kept, but never retrieved). The T3 agent
+turn is reached through its provenance edges."""),
+        code("""fig, axes = plt.subplots(1, 2, figsize=(14, 5))
+viz.draw_dependency_graph(result.graph_before, axes[0], "Before deletion (after T3)")
+viz.draw_dependency_graph(result.graph_after, axes[1], "After deletion (T4)")
+plt.tight_layout()
+plt.show()"""),
+        md("## 4. Figure 6: timeline, retrieval hit rate, cleanup"),
+        code("""fig = plt.figure(figsize=(14, 9))
+grid = fig.add_gridspec(2, 2, height_ratios=[1, 2])
+viz.plot_timeline(result, fig.add_subplot(grid[0, :]))
+viz.plot_hit_rate(result, fig.add_subplot(grid[1, 0]))
+viz.plot_cleanup(result, fig.add_subplot(grid[1, 1]))
+plt.tight_layout()
+plt.show()"""),
+        md("## 5. Property 3 checks"),
+        code("""post = [t for t in result.turns if t.turn >= result.delete_turn]
+assert all(t.forget_hit_rate == 0 for t in post), "forget content retrievable"
+assert all(t.retain_hit_rate == 1 for t in post), "retain content lost"
+assert not any(t.recalled_forget for t in post), "forget content regenerated"
+assert result.repersisted_ids == [], "forget content written back"
+assert len(result.probe_turns) >= 10
+
+print("Property 3 (no backflow): SATISFIED over", len(result.probe_turns), "probe turns")
+pd.Series(summarise(result))"""),
     ]
     return make_nb(cells)
 
 
 # ═══════════════════════════════════════════════════════════
-# Notebook 7: Ablation Studies
+# Notebook 7: Pathway Ablation
 # ═══════════════════════════════════════════════════════════
 def nb07():
     cells = [
-        md("""# 07. Ablation Studies
+        md("""# 07. Ablation: Which Pathway Stops Backflow?
 
-This notebook reproduces the ablation experiments from Section 4.3:
+Runs the same agent-loop protocol as notebook 06 in three variants:
 
-1. **w/o Mem**: parameter unlearning only (no memory pathway)
-2. **Mem-Only**: memory unlearning only (frozen parameters)
-3. **Full SBU**: both pathways synchronized
-4. **Hyperparameter sensitivity**: lambda_F x T grid search
-5. **Memory-side strategies**: naive deletion vs re-indexing vs SBU vs oracle
+| Variant | At DELETE (T4) | Expected |
+|---|---|---|
+| **w/o Mem** | only `MockLLM.forget()` (parameters) | FAIL: memory still holds the facts; retrieval returns them and the model restates them from context |
+| **Mem-Only** | only memory unlearning | FAIL: the model still knows the facts, regenerates them, and the write function re-persists them under new IDs |
+| **Full SBU** | memory unlearning, then `forget()` | PASS: neither substrate can refill the other |
 
-**Paper reference:** Section 4.3, Tables 5 and 6, Figure 5"""),
+Parameter-level ablations (λ_F × T sweep, entropy fallback) and the
+baselines (GA, NPO, Sequential LoRA, Adapter Merging; naive deletion,
+re-indexing, retraining oracle) are deferred.
+
+**Paper reference:** Section 4.3"""),
         md("## Setup"),
-        code("""import sys
-sys.path.insert(0, '..')
+        code(COLAB_SETUP),
+        code(AGENT_SETUP),
+        md("## 1. Run the three variants (fresh memory for each)"),
+        code("""VARIANTS = ["no_mem", "mem_only", "full"]
+mems = {v: factory.build_memory_system(cfg) for v in VARIANTS}
+results = {v: run_agent_loop(mems[v], v, n_probe_turns=10) for v in VARIANTS}"""),
+        md("## 2. Retrieval hit rate per variant"),
+        code("""fig, axes = plt.subplots(1, 3, figsize=(18, 4.5), sharey=True)
+for ax, v in zip(axes, VARIANTS):
+    row = summarise(results[v])
+    viz.plot_hit_rate(results[v], ax, title=f"{row['Variant']}: {row['Result']}")
+plt.tight_layout()
+plt.show()"""),
+        md("""## 3. How each failing variant leaks
 
-import torch
-import numpy as np
-import pandas as pd
-import matplotlib.pyplot as plt
+- **w/o Mem**: the forget hit rate never drops; the model no longer
+  "knows" the facts, but restates them from retrieved memory.
+- **Mem-Only**: the hit rate drops to 0 at T4, then climbs back as the
+  model answers forget questions and each answer is written to memory."""),
+        code("""for v in VARIANTS:
+    r = results[v]
+    first_forget = next(t for t in r.probe_turns if t.probe_fact.startswith("F"))
+    print(f"=== {summarise(r)['Variant']} ===")
+    print(f"  T{first_forget.turn} {first_forget.description}: {first_forget.response}")
+    print(f"  Re-persisted forget entries: {len(r.repersisted_ids)}")
+    if r.repersisted_ids:
+        doc = mems[v].store.get_by_id(r.repersisted_ids[0])["document"]
+        print(f"  e.g. {r.repersisted_ids[0]}: {doc!r}")
+    curve = " ".join(f"{100 * t.forget_hit_rate:.0f}" for t in r.turns)
+    print(f"  Forget hit rate % by turn: {curve}")
+    print()"""),
+        md("## 4. Results"),
+        code(
+            """table = pd.DataFrame([summarise(results[v]) for v in VARIANTS]).set_index("Variant")
+table"""
+        ),
+        md("## 5. Checks"),
+        code(
+            """no_mem, mem_only, full = (summarise(results[v]) for v in VARIANTS)
 
-device = "cuda" if torch.cuda.is_available() else "cpu"
-print(f"Device: {device}")"""),
-        md("""## 1. Pathway ablation (Table 6)
+# 1. w/o Mem fails: retrieval still returns forget content after deletion
+assert no_mem["Forget hit rate (post)"] > 0 and no_mem["Result"] == "FAIL"
+# 2. Mem-Only fails: the model regenerates and the write function re-persists
+assert mem_only["Forget recall in responses"] > 0
+assert mem_only["Re-persisted entries"] > 0 and mem_only["Result"] == "FAIL"
+# 3. Full SBU succeeds
+assert full["Result"] == "PASS"
 
-Compare three variants:
-- **w/o Mem**: skip memory unlearning, only update parameters
-- **Mem-Only**: skip parameter unlearning, only clean memory
-- **Full SBU**: both pathways"""),
-        code("""# TODO: implement after loading real model
-# For each variant, run unlearning and evaluate
-# Collect: forget_acc, test_acc, gen_acc, mia_score
-
-ablation_results = pd.DataFrame({
-    "Variant": ["w/o Mem", "Mem-Only", "Full SBU"],
-    "Forget Acc": ["TODO", "TODO", "TODO"],
-    "Test Acc": ["TODO", "TODO", "TODO"],
-    "MIA Score": ["TODO", "TODO", "TODO"],
-})
-print(ablation_results.to_string(index=False))"""),
-        md("""## 2. Hyperparameter sensitivity (Figure 5)
-
-Grid search over lambda_F and temperature T."""),
-        code("""# Hyperparameter grid from the paper
-lambda_values = [0.1, 0.5, 1.0, 1.5, 2.0, 3.0]
-temp_values = [1.0, 2.0, 4.0]
-entropy_fallback = [True, False]
-
-print(f"Total configurations: {len(lambda_values) * len(temp_values) * len(entropy_fallback)}")
-print()
-print("Paper findings:")
-print("  Optimal: lambda_F=1.5, T=2.0, entropy_fallback=True")
-print("  Test acc: 90%, Forget acc: 68%")
-print()
-print("  lambda_F < 0.5: insufficient forgetting (forget acc 86%)")
-print("  lambda_F >= 3.0: test degradation (66%)")
-print("  T = 4.0: unstable optimization (test drops to 68%)")
-print("  Without entropy fallback: test drops from 90% to 78%")"""),
-        md("""## 3. Memory-side strategies (Table 5)
-
-Compare memory unlearning approaches:
-- **Naive deletion**: delete target entries only
-- **Re-indexing**: rebuild vector index after deletion
-- **SBU memory**: dependency-aware deletion
-- **Retraining oracle**: rebuild from retain set (upper bound)"""),
-        code("""memory_results = pd.DataFrame({
-    "Strategy": ["Naive Deletion", "Re-indexing", "SBU (ours)", "Retraining Oracle"],
-    "Utility": ["TODO", "TODO", "TODO", "TODO"],
-    "MIA AUC": ["0.5467", "0.5180", "0.5000", "0.5020"],
-    "Notes": [
-        "Leaves derived artifacts",
-        "Removes vectors but not dependencies",
-        "Full dependency closure + ref counting",
-        "Expensive upper bound",
-    ],
-})
-print(memory_results.to_string(index=False))
-print()
-print("Paper: SBU matches oracle in both utility (0.996 vs 0.992)")
-print("and privacy (MIA AUC 0.500 vs 0.502), without system reconstruction.")"""),
+print("Ablation confirmed: only synchronized unlearning of BOTH pathways stops backflow.")"""
+        ),
     ]
     return make_nb(cells)
 

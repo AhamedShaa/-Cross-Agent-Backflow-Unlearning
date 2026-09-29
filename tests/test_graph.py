@@ -102,3 +102,13 @@ def test_deleted_child_pruned_from_surviving_parent(graph):
     graph.add_derivation("m_001", "s_001")
     graph.process_deletion(["s_001"])
     assert "s_001" not in graph.get_children("m_001")
+
+
+def test_nodes_and_edges(graph):
+    graph.add_node("m_001")
+    graph.add_derivation("m_001", "s_001")
+    graph.add_derivation("s_001", "r_001")
+    assert graph.nodes() == {"m_001", "s_001", "r_001"}
+    assert sorted(graph.edges()) == [("m_001", "s_001"), ("s_001", "r_001")]
+    graph.process_deletion(["m_001"])
+    assert graph.edges() == []

@@ -34,6 +34,7 @@ notebooks = [
     "jupyterlab==4.2.5",
     "ipywidgets==8.1.5",
     "matplotlib==3.9.2",
+    "networkx>=3.0",  # dependency-graph plots (sbu/viz.py)
     "seaborn==0.13.2",
     "pandas==2.2.3",
 ]
@@ -64,6 +65,8 @@ addopts = "-v"
 filterwarnings = [
     # chromadb 0.5.x on pydantic >= 2.11; third-party, not actionable here
     "ignore:Accessing the 'model_fields' attribute:DeprecationWarning",
+    # matplotlib 3.9 on pyparsing >= 3.3 (third-party)
+    "ignore:'\\w+' deprecated - use '\\w+'",
 ]
 
 [tool.coverage.run]

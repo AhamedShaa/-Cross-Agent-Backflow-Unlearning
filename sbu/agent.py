@@ -24,6 +24,8 @@ Paper reference: Section 3.1
   "An agent A = (π_θ, M, r, w)"
 """
 
+import re
+
 from sbu.memory.retriever import HybridRetriever
 from sbu.memory.writer import MemoryWriter
 
@@ -122,30 +124,81 @@ class Agent:
 
 class MockLLM:
     """
-    Mock LLM for testing. Returns responses based on simple keyword matching.
+    Mock LLM for testing. Answers by keyword matching on the user's question.
+
+    Two knowledge sources, mirroring the two substrates of an agent:
+      - Parametric knowledge (the `knowledge` dict): what the "weights" know.
+        `forget()` removes entries, simulating parameter unlearning.
+      - In-context recall (`use_context=True`): if the weights no longer know
+        a topic but a retrieved memory mentions it, the mock restates that
+        memory, as a real LLM would. This is how memory-to-model backflow
+        shows up at generation time.
 
     In production, replace with:
       - HuggingFace: model.generate(tokenizer.encode(prompt))
       - OpenAI: openai.chat.completions.create(...)
     """
 
-    def __init__(self, knowledge: dict[str, str] | None = None):
+    UNKNOWN = "I don't have enough information to answer that question."
+
+    def __init__(
+        self, knowledge: dict[str, str] | None = None, use_context: bool = False
+    ):
         """
         Args:
-            knowledge: dict mapping keywords to responses.
-                       Simulates what a fine-tuned model "knows."
+            knowledge:   dict mapping keywords to responses.
+                         Simulates what a fine-tuned model "knows."
+            use_context: answer a forgotten topic from retrieved context
+                         when a context item mentions it
         """
-        self._knowledge = knowledge or {}
+        self._knowledge = dict(knowledge or {})
+        # All topics the model can recognise, including forgotten ones
+        self._topics = list(self._knowledge)
+        self._use_context = use_context
+
+    @staticmethod
+    def _split_prompt(prompt: str) -> tuple[str, list[str]]:
+        """
+        Split an Agent prompt into (question, context items).
+
+        The question is the text after the LAST "User:" (retrieved agent
+        turns may contain earlier "User:" lines). Prompts without "User:"
+        are treated as a bare question.
+        """
+        idx = prompt.rfind("User:")
+        if idx == -1:
+            return prompt, []
+        question = prompt[idx + len("User:") :].split("Assistant:")[0]
+
+        head = prompt[:idx]
+        marker = "Relevant context:\n"
+        context: list[str] = []
+        if marker in head:
+            block = "\n" + head.split(marker, 1)[1]
+            context = [
+                item.strip() for item in re.split(r"\n  \d+\. ", block) if item.strip()
+            ]
+        return question, context
 
     def __call__(self, prompt: str) -> str:
-        """Generate a response based on keyword matching."""
-        prompt_lower = prompt.lower()
+        """Generate a response for the user's question."""
+        question, context = self._split_prompt(prompt)
+        question = question.lower()
 
-        for keyword, response in self._knowledge.items():
-            if keyword.lower() in prompt_lower:
-                return response
+        for topic in self._topics:
+            if topic.lower() not in question:
+                continue
+            # 1. Parametric knowledge
+            if topic in self._knowledge:
+                return self._knowledge[topic]
+            # 2. In-context recall from retrieved memories
+            if self._use_context:
+                for item in context:
+                    if topic.lower() in item.lower():
+                        return f"According to my notes: {item}"
+            break
 
-        return "I don't have enough information to answer that question."
+        return self.UNKNOWN
 
     def forget(self, keywords: list[str]) -> None:
         """
@@ -154,3 +207,7 @@ class MockLLM:
         """
         for kw in keywords:
             self._knowledge.pop(kw, None)
+
+    def knows(self, keyword: str) -> bool:
+        """Whether the parametric knowledge still contains `keyword`."""
+        return keyword in self._knowledge

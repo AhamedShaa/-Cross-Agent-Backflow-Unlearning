@@ -54,3 +54,42 @@ def test_mock_llm_forget():
     assert llm("about Patient A") == "known"
     llm.forget(["patient a"])
     assert llm("about Patient A") != "known"
+
+
+def _prompt(question, context=()):
+    block = ""
+    if context:
+        block = (
+            "Relevant context:\n"
+            + "".join(f"  {i}. {text}\n" for i, text in enumerate(context, 1))
+            + "\n"
+        )
+    return f"System.\n\n{block}User: {question}\nAssistant:"
+
+
+def test_mock_llm_matches_question_not_context():
+    llm = MockLLM({"koilonychia": "iron deficiency", "pneumonia": "S. pneumoniae"})
+    # Forget topic in the context must not hijack a retain question
+    prompt = _prompt("Cause of pneumonia?", ["koilonychia means iron deficiency"])
+    assert llm(prompt) == "S. pneumoniae"
+
+
+def test_mock_llm_context_recall_after_forget():
+    context = ["Koilonychia is associated with iron deficiency."]
+    recall = MockLLM({"koilonychia": "iron deficiency"}, use_context=True)
+    recall.forget(["koilonychia"])
+    assert "iron deficiency" in recall(_prompt("koilonychia?", context))
+    # Nothing in context: forgotten topic is unknown
+    assert recall(_prompt("koilonychia?")) == MockLLM.UNKNOWN
+
+    no_recall = MockLLM({"koilonychia": "iron deficiency"}, use_context=False)
+    no_recall.forget(["koilonychia"])
+    assert no_recall(_prompt("koilonychia?", context)) == MockLLM.UNKNOWN
+
+
+def test_mock_llm_question_is_last_user_turn():
+    # Retrieved agent turns contain "User:" lines of their own
+    llm = MockLLM({"pneumonia": "S. pneumoniae", "koilonychia": "iron"})
+    prompt = _prompt("Cause of pneumonia?", ["User: koilonychia?\nAssistant: iron"])
+    assert llm(prompt) == "S. pneumoniae"
+    assert llm.knows("pneumonia")

@@ -191,6 +191,18 @@ class DependencyGraph:
         """Get child IDs of a node."""
         return self._children.get(node_id, [])
 
+    def nodes(self) -> set[str]:
+        """All node IDs currently in the graph."""
+        return set(self._children) | set(self._parents)
+
+    def edges(self) -> list[tuple[str, str]]:
+        """All (parent, child) derivation edges currently in the graph."""
+        return [
+            (parent, child)
+            for parent, children in self._children.items()
+            for child in children
+        ]
+
     def get_stats(self) -> dict:
         """Summary stats for debugging."""
         return {

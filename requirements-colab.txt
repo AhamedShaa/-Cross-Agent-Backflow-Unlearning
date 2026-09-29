@@ -11,3 +11,5 @@ python-dotenv
 openai>=1.51.2
 scikit-learn
 datasets
+networkx
+matplotlib
