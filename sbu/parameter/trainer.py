@@ -2,21 +2,23 @@
 Parameter Unlearning Trainer
 =============================
 
-Implements Algorithm 1, Step B from the paper.
+Implements Algorithm 1, Step B from the paper, with LoRA adapters.
 
 The training loop:
-  1. Load the trained model (student) and a frozen random model (reference);
-     in "uniform" mode no reference is loaded and the target is uniform
+  1. Wrap the trained model (student) with LoRA adapters: the base weights
+     are frozen, only the adapters train. Load a frozen random model
+     (reference); in "uniform" mode no reference is loaded and the target
+     is uniform
   2. For each mini-batch containing retain + forget samples:
      a. Split batch into retain and forget sub-batches
      b. Retain sub-batch → cross-entropy loss (preserve utility)
      c. Forget sub-batch → forward through BOTH student and reference
         → KL divergence loss (align student to random on forget queries)
      d. Combined loss = L_CE + λ_F * T² * L_KL
-     e. Backpropagate and update ALL student weights (full fine-tuning)
+     e. Backpropagate and update the LoRA adapters
 
 The reference model (θ₀):
-  - Same architecture as the student
+  - Same architecture as the student, no adapters
   - Randomly initialized weights (never trained)
   - FROZEN — no gradients, no updates, ever
   - Used only for forward passes to get the target distribution
@@ -28,10 +30,27 @@ Why randomly initialized?
   maximally uncertain — indistinguishable from never having seen
   the data.
 
+QLoRA is the same loop with a student the caller loaded in 4-bit
+(sbu.factory.load_model_and_tokenizer); the trainer does not need to know.
+
+Checkpoints: with a checkpoint_dir, the adapters, optimizer state and loss
+history are saved after every epoch. unlearn() resumes from the last saved
+epoch, and returns at once if the run already finished, so a Colab
+disconnect costs at most one epoch and a trained run is never retrained.
+
 Paper reference: Section 3.2.2, Algorithm 1 Step B
 """
 
+import shutil
+from pathlib import Path
+
 import torch
+from peft import (
+    LoraConfig,
+    get_peft_model,
+    load_peft_weights,
+    set_peft_model_state_dict,
+)
 from torch.utils.data import DataLoader
 from transformers import AutoModelForCausalLM
 
@@ -40,80 +59,83 @@ from .losses import combined_loss
 
 REFERENCE_MODES = ("random", "uniform")
 
+# Written last, so a checkpoint folder holding it is complete
+TRAINER_STATE = "trainer_state.pt"
+
 
 class ParameterUnlearner:
     """
-    Manages the parameter unlearning training loop (full fine-tuning).
+    Manages the parameter unlearning training loop (LoRA adapters).
 
     Usage:
-        unlearner = ParameterUnlearner(student_model, reference_mode="random")
+        from sbu.parameter.lora_utils import default_lora_config
+
+        unlearner = ParameterUnlearner(student_model, default_lora_config())
         unlearner.unlearn(dataloader, epochs=3)
     """
 
     def __init__(
         self,
         student_model: torch.nn.Module,
-        reference_mode: str = "random",
+        lora_config: LoraConfig,
+        reference_mode: str = "uniform",
         lambda_f: float = 1.5,
         temperature: float = 2.0,
-        learning_rate: float = 1e-5,
+        learning_rate: float = 1e-4,
         entropy_fallback: bool = True,
         device: str = "cuda",
         reference_device: str | None = None,
+        checkpoint_dir: str | Path | None = None,
     ):
         """
         Args:
-            student_model:    the trained model to unlearn from. ALL of its
-                              parameters are updated (full fine-tuning).
+            student_model:    the trained model to unlearn from (may be loaded
+                              in 4-bit). It is wrapped with get_peft_model:
+                              base weights frozen, only the adapters train.
+            lora_config:      peft LoraConfig (see lora_utils.default_lora_config)
             reference_mode:   "random"  = frozen, randomly initialised model
                                           with the student's architecture
                               "uniform" = KL target is the uniform
                                           distribution; no reference model
             lambda_f:         forgetting coefficient (paper optimal: 1.5)
             temperature:      softmax temperature (paper optimal: 2.0)
-            learning_rate:    AdamW learning rate
+            learning_rate:    AdamW learning rate. 1e-4, 10x the usual full
+                              fine-tuning rate: LoRA updates far fewer
+                              parameters (Biderman et al. 2024)
             entropy_fallback: replace a NaN/inf KL batch with -H(p_θ)
             device:           "cuda" or "cpu". Ignored for placement when the
                               student was loaded with device_map (accelerate
                               already placed it); inputs follow the student.
             reference_device: where to put the reference model
                               (None = the student's first device)
+            checkpoint_dir:   where to save a checkpoint after every epoch
+                              and resume from (None = no checkpoints)
         """
         if reference_mode not in REFERENCE_MODES:
             raise ValueError(f"reference_mode must be one of {REFERENCE_MODES}")
-
-        dtype = next(student_model.parameters()).dtype
-        if dtype == torch.float16:
-            # Pure-fp16 AdamW: eps=1e-8 underflows to 0, so parameters with a
-            # zero gradient (e.g. unused embedding rows) become 0/0 = NaN.
-            raise ValueError(
-                "Full fine-tuning in float16 produces NaN weights with AdamW. "
-                "Load the student in bfloat16 or float32 (model.dtype in the "
-                "config; 'auto' picks bfloat16 when supported, else float32)."
-            )
 
         self.lambda_f = lambda_f
         self.temperature = temperature
         self.entropy_fallback = entropy_fallback
         self.reference_mode = reference_mode
+        self.checkpoint_dir = Path(checkpoint_dir) if checkpoint_dir else None
 
         # Student model (the one we are modifying). A model dispatched with
-        # device_map="auto" must not be moved with .to().
+        # device_map (always the case for 4-bit) must not be moved with .to().
         if getattr(student_model, "hf_device_map", None):
-            self.student = student_model
             self.device = str(next(student_model.parameters()).device)
         else:
-            self.student = student_model.to(device)
+            student_model.to(device)
             self.device = device
-        self.student.train()
 
         # Reference model θ₀: RANDOMLY INITIALIZED, same architecture, same
-        # dtype. Built from the config, never from pretrained weights: it
+        # dtype, no adapters. Built from the config, never from pretrained
+        # weights (a 4-bit student's quantization settings are ignored): it
         # has never seen any data, so its outputs are high-entropy.
         self.reference = None
         if reference_mode == "random":
             reference = AutoModelForCausalLM.from_config(
-                student_model.config, dtype=dtype
+                student_model.config, dtype=student_model.dtype
             )
             self.reference_device = reference_device or self.device
             self.reference = reference.to(self.reference_device)
@@ -123,8 +145,13 @@ class ParameterUnlearner:
             for param in self.reference.parameters():
                 param.requires_grad = False
 
-        # Full fine-tuning: the optimizer updates ALL student parameters
-        self.optimizer = torch.optim.AdamW(self.student.parameters(), lr=learning_rate)
+        # Freezes the base weights; peft keeps the adapters in float32, so
+        # AdamW is numerically safe whatever the base dtype
+        self.student = get_peft_model(student_model, lora_config)
+        self.student.train()
+
+        trainable = [p for p in self.student.parameters() if p.requires_grad]
+        self.optimizer = torch.optim.AdamW(trainable, lr=learning_rate)
 
     def _forward_student(self, batch: dict) -> torch.Tensor:
         """Run student model forward pass, return logits."""
@@ -204,6 +231,43 @@ class ParameterUnlearner:
 
         return loss_dict
 
+    def _save_checkpoint(self, epochs_done: int, history: list[dict]) -> None:
+        """
+        Save adapters + optimizer + history to checkpoint_dir/last. Written to
+        a temporary folder first, so an interrupted save never corrupts the
+        previous checkpoint.
+        """
+        last = self.checkpoint_dir / "last"
+        tmp = self.checkpoint_dir / "last.tmp"
+        shutil.rmtree(tmp, ignore_errors=True)
+        self.student.save_pretrained(tmp)
+        torch.save(
+            {
+                "epochs_done": epochs_done,
+                "optimizer": self.optimizer.state_dict(),
+                "history": history,
+            },
+            tmp / TRAINER_STATE,
+        )
+        shutil.rmtree(last, ignore_errors=True)
+        tmp.rename(last)
+
+    def _load_checkpoint(self) -> tuple[int, list[dict]]:
+        """Restore the newest complete checkpoint; (0, []) if there is none."""
+        for folder in (self.checkpoint_dir / "last", self.checkpoint_dir / "last.tmp"):
+            if (folder / TRAINER_STATE).exists():
+                break
+        else:
+            return 0, []
+        weights = load_peft_weights(str(folder), device=self.device)
+        set_peft_model_state_dict(self.student, weights)
+        state = torch.load(
+            folder / TRAINER_STATE, map_location=self.device, weights_only=True
+        )
+        self.optimizer.load_state_dict(state["optimizer"])
+        print(f"Loaded checkpoint {folder}: {state['epochs_done']} epoch(s) done")
+        return state["epochs_done"], state["history"]
+
     def unlearn(
         self,
         dataloader: DataLoader,
@@ -220,18 +284,25 @@ class ParameterUnlearner:
               Compute L_KL on forget samples
               Update θ ← θ - η·∇θ(L_CE + λ_F·T²·L_KL)
 
+        With a checkpoint_dir, training starts after the last saved epoch
+        and a checkpoint is saved at the end of every epoch.
+
         Args:
             dataloader: DataLoader yielding mixed batches
-            epochs: number of training epochs (paper uses ~3-5)
+            epochs: total number of training epochs (paper uses ~3-5)
             log_every: print loss every N steps
 
         Returns:
-            history: list of loss dicts for analysis
+            history: list of loss dicts for analysis (all epochs, including
+                     those restored from a checkpoint)
         """
-        history = []
-        global_step = 0
+        start, history = self._load_checkpoint() if self.checkpoint_dir else (0, [])
+        if start >= epochs:
+            print(f"Already trained for {start} epoch(s): skipping training")
+            return history
+        global_step = len(history)
 
-        for epoch in range(epochs):
+        for epoch in range(start, epochs):
             epoch_losses = []
 
             for batch in dataloader:
@@ -255,10 +326,12 @@ class ParameterUnlearner:
 
             avg_epoch_loss = sum(epoch_losses) / len(epoch_losses)
             print(f"Epoch {epoch+1}/{epochs} | " f"Avg Loss: {avg_epoch_loss:.4f}")
+            if self.checkpoint_dir:
+                self._save_checkpoint(epoch + 1, history)
 
         return history
 
     def get_student_model(self) -> torch.nn.Module:
-        """Return the unlearned student model."""
+        """Return the unlearned student (the peft model, adapters active)."""
         self.student.eval()
         return self.student

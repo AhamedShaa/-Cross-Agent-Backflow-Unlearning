@@ -7,7 +7,7 @@ Reproduction of "Agentic Unlearning: When LLM Agent Meets Machine Unlearning" (a
 LLM agents store knowledge in two places: model weights and external memory (ChromaDB). When you delete information from one, it can "backflow" back from the other. SBU prevents this by cleaning both simultaneously in the right order.
 
 - **Memory pathway**: dependency-aware deletion with blocklist, reference counting, and audit trail
-- **Parameter pathway**: KL-to-random alignment that makes the model uncertain on forget queries
+- **Parameter pathway**: KL-to-random alignment that makes the model uncertain on forget queries, trained as LoRA adapters on a 4-bit base (QLoRA)
 - **Ordering rule**: memory cleanup MUST run before parameter training — violating this lets dirty retrieval context re-enter gradients
 
 ## Project structure
@@ -30,25 +30,31 @@ sbu-project/
 │   ├── eval/
 │   │   ├── mcq.py              # MCQ accuracy via option-letter log-probability
 │   │   ├── mia.py              # Loss-based membership inference (AUC, MIA score)
-│   │   └── judge.py            # Generation + LLM-as-judge (OpenRouter, cached)
+│   │   ├── judge.py            # Generation + LLM-as-judge (OpenRouter, cached)
+│   │   ├── agent_loop.py       # Single-agent backflow protocol (Figure 6, MockLLM)
+│   │   └── cross_agent_backflow.py  # Coordinator/Worker backflow experiment
+│   ├── multiagent/             # Coordinator, Worker, MessageBus (C2), TraceLogger
+│   ├── detection/
+│   │   └── fact_leak_detector.py  # Embedding + LLM-judge leak detection per channel
 │   └── parameter/
 │       ├── losses.py           # KL-to-random + CE + entropy fallback (paper Eq. 3)
 │       ├── data.py             # Mixed-batch dataset (retain + forget interleaved)
-│       └── trainer.py          # Student model vs. frozen random reference model
-├── notebooks/                  # 7 Jupyter notebooks (primary entry points)
+│       ├── lora_utils.py       # LoraConfig (all attention + MLP projections, alpha = 2r)
+│       └── trainer.py          # LoRA student vs. frozen random/uniform reference
+├── notebooks/                  # 8 Jupyter notebooks (primary entry points)
 │   ├── 01_memory_pipeline.ipynb
 │   ├── 02_parameter_pathway.ipynb
 │   ├── 03_medqa_experiments.ipynb
 │   ├── 04_medmcqa_experiments.ipynb
 │   ├── 05_medreason_experiments.ipynb
 │   ├── 06_agent_loop_eval.ipynb
-│   └── 07_ablation_studies.ipynb
+│   ├── 07_ablation_studies.ipynb
+│   └── 08_cross_agent_backflow.ipynb
 ├── scripts/
 │   ├── download_data.py        # Downloads MedQA/MedMCQA/MedReason from HuggingFace
 │   └── generate_notebooks.py  # Regenerates all notebooks programmatically
 ├── configs/
-│   ├── stage1_colab_t4.yaml    # Stage 1: Colab T4, Qwen2.5-0.5B
-│   └── stage2_a100.yaml        # Stage 2: 2x A100, II-Medical-8B (paper model)
+│   └── colab_qlora.yaml        # II-Medical-8B, QLoRA, one Colab GPU (all experiments)
 ├── data/                       # Downloaded datasets — gitignored
 ├── tests/                      # pytest suite (offline: no GPU / API key)
 ├── pyproject.toml              # Dependencies + black/ruff/pytest config
@@ -80,7 +86,8 @@ Without a key, `MemoryStore` will raise at construction. The notebooks fall back
 | `tau` | 100 | Blocklist size threshold that triggers index rebuild |
 | `semantic_weight` | 0.7 | Hybrid search: semantic component |
 | `keyword_weight` | 0.3 | Hybrid search: BM25 keyword component |
-| `embedding_dim` | 1536 | text-embedding-ada-002 output dimension |
+| `lora.r` / `lora.alpha` | 16 / 32 | LoRA rank and scaling (alpha = 2r) |
+| `learning_rate` | 1e-4 | AdamW on the LoRA adapters |
 
 ## Setup commands (in order)
 
@@ -124,17 +131,15 @@ uv run pre-commit install
 
 ## Configuration and hardware
 
-Every model, hardware and hyperparameter setting lives in one YAML file; source code never changes between runs. Notebooks pick the file with a single line (`CONFIG_PATH`):
+Every model, hardware and hyperparameter setting lives in one YAML file; source code never changes between runs. All experiment notebooks use `configs/colab_qlora.yaml`: `Intelligent-Internet/II-Medical-8B` (Qwen3-8B based, trained on all three datasets) on one Colab GPU (T4 15 GB, L4 or A100).
 
-| Stage | Config | Hardware | Model |
-|---|---|---|---|
-| 1 | `configs/stage1_colab_t4.yaml` | Colab T4 (15 GB) | `Qwen/Qwen2.5-0.5B`, to prove the method runs |
-| 2 | `configs/stage2_a100.yaml` | 2x A100 80GB | `Intelligent-Internet/II-Medical-8B` (Qwen3), for numbers comparable with the paper |
-
-- The parameter pathway is **full fine-tuning** (AdamW over all parameters), with a frozen, randomly initialised reference model built by `AutoModelForCausalLM.from_config`. `reference.mode: uniform` uses a uniform KL target and loads no reference model.
-- `model.dtype: auto` resolves to bfloat16 on GPUs with native bf16 (A100) and to float32 otherwise (T4, CPU). Training in float16 is refused: pure-fp16 AdamW produces NaN weights (verified).
+- The parameter pathway is **QLoRA**: the student's base weights are loaded in 4-bit (`quantization`) and frozen; `get_peft_model` attaches LoRA adapters (`lora` section) and only they train. Full fine-tuning is not supported.
+- `reference.mode: uniform` (default) uses a uniform KL target and loads no reference model. `random` builds a frozen, randomly initialised model with `AutoModelForCausalLM.from_config` (never quantized, never given adapters): ~16 GB extra for 8B, so A100 only.
+- `model.dtype: auto` (the unquantized embeddings, norms and lm_head) resolves to bfloat16 on GPUs with native bf16 (L4, A100) and to float32 otherwise (T4, CPU); `quantization.bnb_compute_dtype: auto` resolves to bfloat16 or float16.
+- Checkpoints: `parameter.checkpoint_dir` (Colab config: `outputs/checkpoints`; notebooks switch to Google Drive when it mounts) holds one folder per run, `<dataset>_<hash of every training-relevant setting>` with a `run.json`. The trainer saves adapters + optimizer + loss history to `last/` after every epoch; `unlearn()` resumes from it, or skips training when the run already finished. Only `parameter.epochs` may change for a run to continue.
+- Multi-agent (notebook 08): the model is loaded once; the Coordinator generates with the unlearning adapters on, the Worker with them off (`peft` `disable_adapter()`), i.e. from the never-unlearned base.
 - Unknown config keys raise, so typos fail loudly.
-- Colab: the notebook setup cell clones the repo and installs `requirements-colab.txt`, which leaves Colab's torch and numpy alone. Store `OPENROUTER_API_KEY` as a Colab secret.
+- Colab (browser or the VS Code Colab extension): the notebook setup cell clones or `git pull`s the repo from GitHub (so local changes must be pushed first), installs `requirements-colab.txt` (leaves Colab's torch and numpy alone), and downloads the dataset if missing. `OPENROUTER_API_KEY` comes from a Colab secret, else a prompt. Notebooks 03-05 start with `SMOKE_TEST = True` (tiny sizes) to check memory before the full run.
 
 ## Main API
 
@@ -170,18 +175,18 @@ Config-driven experiment (what notebooks 03-05 do):
 from sbu import factory
 from sbu.config import load_config
 
-cfg = load_config("configs/stage1_colab_t4.yaml")
+cfg = load_config("configs/colab_qlora.yaml")
 splits = factory.make_splits(cfg)                 # forget/retain/test from data/
 model, tokenizer = factory.load_model_and_tokenizer(cfg)
 mem = factory.build_memory_system(cfg)
-param_unlearner = factory.build_parameter_unlearner(cfg, model)
+param_unlearner = factory.build_parameter_unlearner(cfg, model)  # wraps model with LoRA
 loader = factory.build_dataloader(cfg, tokenizer, splits.retain, splits.forget)
 ```
 
 ## Notebooks run order
 
-Run in order 01 → 07. Each notebook is self-contained with explanations.
-Start with 01 and 02 to understand memory and parameter pathways before running experiments.
+Run in order 01 → 08. Each notebook is self-contained with explanations.
+01, 02, 06 and 07 need no GPU (no LLM is loaded). 03-05 and 08 load II-Medical-8B and run on a Colab GPU.
 
 ## Baselines (planned, not implemented yet)
 

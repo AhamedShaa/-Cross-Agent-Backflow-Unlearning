@@ -4,6 +4,7 @@ from sbu.agent import Agent, MockLLM
 from sbu.memory.retriever import HybridRetriever
 from sbu.memory.unlearner import MemoryUnlearner
 from sbu.memory.writer import MemoryWriter
+from tests.conftest import parents
 
 
 @pytest.fixture
@@ -21,7 +22,7 @@ def test_turn_records_retrieved_ids_as_provenance(parts, graph):
     writer.write_episodic("Patient A takes metformin", item_id="m_F01")
     out = agent.query("What does patient A take?")
     assert "m_F01" in out["retrieved_ids"]
-    assert set(graph.get_parents(out["memory_id"])) == set(out["retrieved_ids"])
+    assert parents(graph, out["memory_id"]) == set(out["retrieved_ids"])
 
 
 def test_forgetting_source_cascades_to_agent_turn(parts, store):
@@ -39,7 +40,7 @@ def test_turn_without_context_is_root(parts, graph):
     agent, *_ = parts
     out = agent.query("hello")
     assert out["retrieved_ids"] == []
-    assert graph.get_parents(out["memory_id"]) == []
+    assert parents(graph, out["memory_id"]) == set()
 
 
 def test_save_response_false_writes_nothing(parts, store):
@@ -92,4 +93,3 @@ def test_mock_llm_question_is_last_user_turn():
     llm = MockLLM({"pneumonia": "S. pneumoniae", "koilonychia": "iron"})
     prompt = _prompt("Cause of pneumonia?", ["User: koilonychia?\nAssistant: iron"])
     assert llm(prompt) == "S. pneumoniae"
-    assert llm.knows("pneumonia")

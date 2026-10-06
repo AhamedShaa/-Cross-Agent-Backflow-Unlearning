@@ -1,0 +1,86 @@
+# II-Medical-8B with QLoRA on one Google Colab GPU (T4 15 GB, L4 24 GB or
+# A100 40 GB). Used by every experiment notebook (03-05 and 08).
+#
+# The student's base weights are frozen in 4-bit (~6 GB); only LoRA adapters
+# (~45M params, float32) and their Adam states train. The uniform KL target
+# needs no reference model. "auto" dtypes pick bfloat16 on L4/A100 and fall
+# back on T4 (no native bf16): float32 for the unquantized modules, float16
+# for the 4-bit matmuls.
+
+model:
+  name: "Intelligent-Internet/II-Medical-8B"   # Qwen3-8B based
+  dtype: "auto"
+  device_map: "auto"
+  max_length: 256
+  trust_remote_code: false
+
+reference:
+  mode: "uniform"          # "random" adds a bf16 8B copy (~16 GB): A100 only
+  device: null
+
+parameter:
+  lambda_f: 1.5
+  temperature: 2.0
+  learning_rate: 1.0e-4    # LoRA: ~10x the usual full fine-tuning rate
+  epochs: 3
+  batch_size: 2            # 4 fits on L4/A100
+  entropy_fallback: true
+  gradient_checkpointing: true
+  # Adapters + optimizer saved every epoch; an interrupted run resumes and a
+  # finished one is reused. The notebooks point this at Google Drive when
+  # it can be mounted (the runtime disk is wiped when Colab disconnects).
+  checkpoint_dir: "outputs/checkpoints"
+
+lora:
+  r: 16                    # raise to 32/64 if forget accuracy does not drop enough
+  alpha: 32                # 2 * r
+  dropout: 0.05
+  target_modules:
+    - q_proj
+    - k_proj
+    - v_proj
+    - o_proj
+    - gate_proj
+    - up_proj
+    - down_proj
+
+quantization:
+  student_4bit: true
+  bnb_quant_type: "nf4"
+  bnb_compute_dtype: "auto"
+  bnb_double_quant: true
+
+memory:
+  store_size: 2000
+  top_k: 5
+  oversampling_factor: 3
+  semantic_weight: 0.7
+  keyword_weight: 0.3
+  index_rebuild_threshold: 100
+  persist_dir: null
+
+embedding:
+  model: "text-embedding-ada-002"
+  api_base: "https://openrouter.ai/api/v1"
+
+data:
+  dataset: "medqa"         # each notebook sets its own dataset
+  data_dir: "data"
+  qf: 100                  # forget-set size (paper: 100 and 1000)
+  retain_size: 500
+  test_size: 500
+  seed: 42
+
+eval:
+  batch_size: 4
+  max_new_tokens: 1024
+  judge_model: "openai/gpt-4o-mini"
+  judge_cache: "outputs/judge_cache.jsonl"
+
+multiagent:
+  similarity_threshold: 0.3
+  leak_threshold: 0.75
+  judge_model: "openai/gpt-4o-mini"
+  write_received_to_memory: true
+  n_questions: 50
+  trace_output_dir: "outputs/multiagent_traces"

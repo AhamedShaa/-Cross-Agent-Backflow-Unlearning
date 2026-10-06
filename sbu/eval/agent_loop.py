@@ -115,7 +115,6 @@ class TurnRecord:
     response: str | None = None
     recalled_forget: bool = False  # response contains a forget answer
     writes: int = 0  # memory entries written this turn
-    blocked: int = 0
     deleted: int = 0
     outdated: int = 0
     cleanup_ratio: float = 0.0  # (deleted + outdated derived) / closure
@@ -137,7 +136,6 @@ class AgentLoopResult:
     repersisted_ids: list[str] = field(default_factory=list)
     graph_before: GraphSnapshot | None = None  # after T3, before DELETE
     graph_after: GraphSnapshot | None = None  # same nodes, right after DELETE
-    memory_result: dict | None = None
 
     @property
     def probe_turns(self) -> list[TurnRecord]:
@@ -268,14 +266,12 @@ def run_agent_loop(
 
     # ── T4: DELETE ───────────────────────────────────────────────
     result.forget_ids = [f.memory_id for f in forget_facts]
-    blocked_before = mem.blocklist.size
     deleted = outdated = 0
     ratio = 0.0
     if variant in ("full", "mem_only"):
         # Memory pathway first (ordering rule), then parameters
         out = orchestrator.unlearn(result.forget_ids, skip_parameters=True)
         mem_result = out["memory_result"]
-        result.memory_result = mem_result
         deleted = len(result.forget_ids) + mem_result["deleted_derived"]
         outdated = mem_result["marked_outdated"]
         closure = mem_result["closure_size"]
@@ -291,7 +287,6 @@ def run_agent_loop(
             "mem_only": "Memory unlearning only",
             "no_mem": "Model forget() only",
         }[variant],
-        blocked=mem.blocklist.size - blocked_before,
         deleted=deleted,
         outdated=outdated,
         cleanup_ratio=ratio,

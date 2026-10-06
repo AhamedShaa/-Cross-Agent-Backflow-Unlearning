@@ -2,14 +2,15 @@
 Factories: build every component from an SBUConfig.
 
 Notebooks and scripts call these instead of hard-coding models, devices or
-hyperparameters, so switching between stage 1 (Colab T4, small model) and
-stage 2 (2x A100, II-Medical-8B) is a config change only.
+hyperparameters, so changing the model, GPU or any setting is a config
+change only.
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from pathlib import Path
 
 import numpy as np
@@ -27,6 +28,7 @@ from sbu.memory import (
     MemoryWriter,
 )
 from sbu.parameter.data import create_dataloader, prepare_data
+from sbu.parameter.lora_utils import default_lora_config
 from sbu.parameter.trainer import ParameterUnlearner
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -43,16 +45,19 @@ def resolve_device() -> str:
     return "cuda" if torch.cuda.is_available() else "cpu"
 
 
-def resolve_dtype(name: str) -> torch.dtype:
+def _has_native_bf16() -> bool:
+    """Compute capability >= 8.0 (A100, L4); not T4 or CPU."""
+    return torch.cuda.is_available() and torch.cuda.get_device_capability() >= (8, 0)
+
+
+def resolve_dtype(name: str, auto_fallback: torch.dtype = torch.float32) -> torch.dtype:
     """
-    "auto": bfloat16 on GPUs with native bf16 (compute capability >= 8.0,
-    e.g. A100), otherwise float32 (e.g. T4, CPU). Pure float16 is never
-    chosen automatically: AdamW on fp16 weights produces NaNs.
+    "auto": bfloat16 on GPUs with native bf16, otherwise auto_fallback
+    (float32 for stored weights; float16 for 4-bit compute, where float32
+    would only cost speed).
     """
     if name == "auto":
-        if torch.cuda.is_available() and torch.cuda.get_device_capability() >= (8, 0):
-            return torch.bfloat16
-        return torch.float32
+        return torch.bfloat16 if _has_native_bf16() else auto_fallback
     return {
         "float32": torch.float32,
         "bfloat16": torch.bfloat16,
@@ -62,7 +67,7 @@ def resolve_dtype(name: str) -> torch.dtype:
 
 def load_model_and_tokenizer(cfg: SBUConfig):
     """Load the pretrained student model and its tokenizer from the config."""
-    from transformers import AutoModelForCausalLM, AutoTokenizer
+    from transformers import AutoModelForCausalLM, AutoTokenizer, BitsAndBytesConfig
 
     tokenizer = AutoTokenizer.from_pretrained(
         cfg.model.name, trust_remote_code=cfg.model.trust_remote_code
@@ -70,22 +75,99 @@ def load_model_and_tokenizer(cfg: SBUConfig):
     if tokenizer.pad_token is None:
         tokenizer.pad_token = tokenizer.eos_token
 
+    device_map = cfg.model.device_map
+    quantization_config = None
+    if cfg.quantization.student_4bit:
+        # QLoRA: 4-bit base weights. bitsandbytes places the weights at load
+        # time, and a quantized model cannot be moved with .to() afterwards.
+        q = cfg.quantization
+        quantization_config = BitsAndBytesConfig(
+            load_in_4bit=True,
+            bnb_4bit_quant_type=q.bnb_quant_type,
+            bnb_4bit_compute_dtype=resolve_dtype(
+                q.bnb_compute_dtype, auto_fallback=torch.float16
+            ),
+            bnb_4bit_use_double_quant=q.bnb_double_quant,
+        )
+        device_map = device_map or "auto"
+
     model = AutoModelForCausalLM.from_pretrained(
         cfg.model.name,
         dtype=resolve_dtype(cfg.model.dtype),
-        device_map=cfg.model.device_map,
+        device_map=device_map,
+        quantization_config=quantization_config,
         trust_remote_code=cfg.model.trust_remote_code,
     )
-    if cfg.model.device_map is None:
+    if device_map is None:
         model.to(resolve_device())
     return model, tokenizer
 
 
+def _run_settings(cfg: SBUConfig) -> dict:
+    """Every setting that changes the trained adapters (not epochs)."""
+    parameter = asdict(cfg.parameter)
+    for key in ("epochs", "checkpoint_dir", "gradient_checkpointing"):
+        del parameter[key]
+    return {
+        "model": cfg.model.name,
+        "max_length": cfg.model.max_length,
+        "quantization": asdict(cfg.quantization),
+        "lora": asdict(cfg.lora),
+        "parameter": parameter,
+        "reference": cfg.reference.mode,
+        "dataset": cfg.data.dataset,
+        "qf": cfg.data.qf,
+        "retain_size": cfg.data.retain_size,
+        "seed": cfg.data.seed,
+        "store_size": cfg.memory.store_size,  # the pool forget/retain come from
+    }
+
+
+def checkpoint_dir(cfg: SBUConfig) -> Path | None:
+    """
+    This run's checkpoint folder: <parameter.checkpoint_dir>/<dataset>_<hash>,
+    where the hash covers every setting that changes the trained adapters
+    (model, quantization, LoRA, training hyperparameters, data split). A
+    changed setting therefore starts a fresh run instead of resuming the
+    wrong one; only parameter.epochs may change, to train an existing run
+    further.
+    """
+    if cfg.parameter.checkpoint_dir is None:
+        return None
+    root = Path(cfg.parameter.checkpoint_dir)
+    if not root.is_absolute():
+        root = PROJECT_ROOT / root
+    digest = hashlib.sha256(json.dumps(_run_settings(cfg), sort_keys=True).encode())
+    return root / f"{cfg.data.dataset}_{digest.hexdigest()[:10]}"
+
+
 def build_parameter_unlearner(cfg: SBUConfig, model) -> ParameterUnlearner:
-    """SBU parameter pathway (full fine-tuning) configured from cfg."""
+    """
+    SBU parameter pathway (LoRA adapters on the student) configured from cfg.
+    With checkpoints on, the run's settings are written to run.json in its
+    checkpoint folder, so each folder says which experiment it holds.
+    """
     p = cfg.parameter
+    run_dir = checkpoint_dir(cfg)
+    if run_dir is not None:
+        run_dir.mkdir(parents=True, exist_ok=True)
+        (run_dir / "run.json").write_text(
+            json.dumps(_run_settings(cfg), indent=2), encoding="utf-8"
+        )
+    if p.gradient_checkpointing:
+        # Non-reentrant checkpointing also works when the inputs to the
+        # checkpointed blocks do not require grad (frozen LoRA base).
+        model.gradient_checkpointing_enable(
+            gradient_checkpointing_kwargs={"use_reentrant": False}
+        )
     return ParameterUnlearner(
         student_model=model,
+        lora_config=default_lora_config(
+            r=cfg.lora.r,
+            target_modules=cfg.lora.target_modules,
+            alpha=cfg.lora.alpha,
+            dropout=cfg.lora.dropout,
+        ),
         reference_mode=cfg.reference.mode,
         lambda_f=p.lambda_f,
         temperature=p.temperature,
@@ -93,6 +175,7 @@ def build_parameter_unlearner(cfg: SBUConfig, model) -> ParameterUnlearner:
         entropy_fallback=p.entropy_fallback,
         device=resolve_device(),
         reference_device=cfg.reference.device,
+        checkpoint_dir=run_dir,
     )
 
 

@@ -13,7 +13,6 @@ dependencies = [
     "transformers>=4.56,<5",
     "accelerate>=1.0.1",
     "datasets==3.0.1",
-    "evaluate==0.4.3",
     "openai==1.51.2",
     "httpx<0.28",
     "chromadb==0.5.12",
@@ -27,6 +26,8 @@ dependencies = [
     "safetensors==0.4.5",
     "tqdm==4.66.5",
     "scikit-learn==1.5.2",  # MIA AUC (sbu/eval/mia.py)
+    "peft>=0.13.0",
+    "bitsandbytes>=0.43.0",
 ]
 
 [project.optional-dependencies]
@@ -35,7 +36,6 @@ notebooks = [
     "ipywidgets==8.1.5",
     "matplotlib==3.9.2",
     "networkx>=3.0",  # dependency-graph plots (sbu/viz.py)
-    "seaborn==0.13.2",
     "pandas==2.2.3",
 ]
 dev = [

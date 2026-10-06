@@ -12,7 +12,7 @@ either the retrieval pathway (memory to model) or the generation pathway (model 
 
 Two pathways work together:
 - **Memory pathway**: dependency-aware deletion with blocklist, reference counting, and audit trail
-- **Parameter pathway**: KL-to-random alignment that makes the model uncertain on forget queries
+- **Parameter pathway**: KL-to-random alignment that makes the model uncertain on forget queries, trained as LoRA adapters on a 4-bit base (QLoRA)
 
 ## Project structure
 
@@ -30,7 +30,8 @@ sbu-project/
 │   ├── parameter/              # Parameter unlearning pathway
 │   │   ├── losses.py           # KL-to-random + CE + entropy fallback
 │   │   ├── data.py             # Mixed-batch data loader
-│   │   └── trainer.py          # Training loop with frozen reference model
+│   │   ├── lora_utils.py       # LoRA adapter configuration
+│   │   └── trainer.py          # LoRA training loop with frozen reference
 │   ├── orchestrator.py         # Synchronized dual-pathway protocol
 │   └── agent.py                # Retrieve-generate-write agent loop
 ├── notebooks/                  # Experiments (one per dataset + extras)
@@ -40,12 +41,12 @@ sbu-project/
 │   ├── 04_medmcqa_experiments.ipynb
 │   ├── 05_medreason_experiments.ipynb
 │   ├── 06_agent_loop_eval.ipynb
-│   └── 07_ablation_studies.ipynb
+│   ├── 07_ablation_studies.ipynb
+│   └── 08_cross_agent_backflow.ipynb
 ├── scripts/
 │   └── download_data.py        # Download and prepare datasets
 ├── configs/
-│   ├── stage1_colab_t4.yaml    # Stage 1: Colab T4, Qwen2.5-0.5B
-│   └── stage2_a100.yaml        # Stage 2: 2x A100, II-Medical-8B
+│   └── colab_qlora.yaml        # II-Medical-8B, QLoRA, one Colab GPU
 ├── data/                       # Downloaded datasets (gitignored)
 ├── requirements.txt            # Pinned dependencies
 ├── pyproject.toml              # Package + tooling configuration
@@ -79,22 +80,15 @@ uv sync --extra dev
 
 ### 3. GPU setup
 
-This project requires a CUDA-capable GPU for parameter unlearning.
-Tested on: NVIDIA A100 (40GB), RTX 4090 (24GB), RTX 3090 (24GB).
+The experiments (notebooks 03-05, 08) unlearn II-Medical-8B with QLoRA and
+run on one Google Colab GPU (T4 15 GB is enough; L4 or A100 is faster).
 
-Check your GPU:
-```bash
-nvidia-smi
-uv run python -c "import torch; print(torch.cuda.is_available()); print(torch.cuda.get_device_name(0))"
-```
-
-If using Google Colab:
-- Runtime > Change runtime type > GPU (T4 or A100)
-- Install uv in the first cell: `!pip install uv && uv sync --extra dev`
-
-If using a cloud instance (Lambda, RunPod, Vast.ai):
-- Select an instance with at least 24GB VRAM
-- CUDA 12.1+ and PyTorch 2.x should be pre-installed
+With the VS Code Colab extension:
+1. Push your code to GitHub (the notebook setup cell clones / pulls it on the runtime)
+2. Open a notebook and pick a Colab GPU runtime as the kernel
+3. Run the cells: setup installs `requirements-colab.txt`, downloads the dataset and asks for the OpenRouter key if no Colab secret is set
+4. Run once with `SMOKE_TEST = True`, then set it to `False` for the full run
+5. LoRA checkpoints are saved every epoch (to Google Drive when it mounts): after a disconnect, re-run the notebook and training resumes; a finished run is reused
 
 ### 4. Set API key
 
@@ -129,7 +123,7 @@ This downloads MedQA, MedMCQA, and MedReason from HuggingFace.
 uv run jupyter lab
 ```
 
-Open notebooks in order (01 → 07). Each is self-contained with explanations.
+Open notebooks in order (01 → 08). Each is self-contained with explanations.
 
 ### 7. Run tests
 
@@ -151,7 +145,8 @@ Lint and format with `make lint` / `make format` (black + ruff). `uv run pre-com
 | tau | 100 | Blocklist threshold for index rebuild |
 | semantic_weight | 0.7 | Hybrid search: semantic component |
 | keyword_weight | 0.3 | Hybrid search: keyword component |
-| embedding_dim | 1536 | text-embedding-ada-002 dimension |
+| LoRA r / alpha | 16 / 32 | Adapter rank and scaling (alpha = 2r) |
+| learning_rate | 1e-4 | AdamW on the LoRA adapters |
 
 ## Baselines (planned, not implemented yet)
 

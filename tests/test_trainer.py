@@ -1,15 +1,35 @@
 import pytest
 import torch
-from transformers import GPT2Config, GPT2LMHeadModel
+from peft import PeftModel
+from transformers import Qwen2Config, Qwen2ForCausalLM
 
 from sbu.parameter.data import UnlearningDataset, create_dataloader, split_batch
+from sbu.parameter.lora_utils import default_lora_config
 from sbu.parameter.trainer import ParameterUnlearner
 
 
-def _tiny_gpt2(dtype=torch.float32):
+def tiny_qwen2(dtype=torch.float32):
+    """Tiny Qwen2: same module names (q_proj ... down_proj) as II-Medical-8B."""
     torch.manual_seed(0)
-    config = GPT2Config(n_layer=1, n_head=2, n_embd=16, vocab_size=50, n_positions=16)
-    return GPT2LMHeadModel(config).to(dtype)
+    config = Qwen2Config(
+        hidden_size=32,
+        intermediate_size=64,
+        num_hidden_layers=2,
+        num_attention_heads=2,
+        num_key_value_heads=2,
+        vocab_size=100,
+        max_position_embeddings=16,
+    )
+    return Qwen2ForCausalLM(config).to(dtype)
+
+
+def _unlearner(student=None, **kwargs):
+    return ParameterUnlearner(
+        student if student is not None else tiny_qwen2(),
+        default_lora_config(r=4),
+        device="cpu",
+        **kwargs,
+    )
 
 
 def _mixed_dataset():
@@ -28,67 +48,79 @@ def _loader():
     return create_dataloader(_mixed_dataset(), batch_size=4, shuffle=False)
 
 
-def test_reference_is_random_frozen_same_architecture():
-    student = _tiny_gpt2()
-    unlearner = ParameterUnlearner(student, reference_mode="random", device="cpu")
-    ref = unlearner.reference
-    assert type(ref) is type(student)
-    assert not ref.training
-    assert all(not p.requires_grad for p in ref.parameters())
-    # Random init, not a copy of the pretrained weights
-    assert not torch.equal(ref.transformer.wte.weight, student.transformer.wte.weight)
-
-
-def test_reference_matches_student_dtype():
-    student = _tiny_gpt2(torch.bfloat16)
-    unlearner = ParameterUnlearner(student, device="cpu")
-    assert next(unlearner.reference.parameters()).dtype == torch.bfloat16
-
-
-def test_uniform_mode_loads_no_reference():
-    student = _tiny_gpt2()
-    unlearner = ParameterUnlearner(student, reference_mode="uniform", device="cpu")
-    assert unlearner.reference is None
-    history = unlearner.unlearn(_loader(), epochs=1)
-    assert torch.isfinite(torch.tensor(history[0]["forget"]))
-
-
-def test_full_fine_tuning_updates_all_student_params_only():
-    student = _tiny_gpt2()
-    unlearner = ParameterUnlearner(student, learning_rate=1e-2, device="cpu")
-    # Optimizer covers every student parameter (no adapters, no freezing)
+def test_only_lora_adapters_are_trainable_and_optimized():
+    unlearner = _unlearner()
+    assert isinstance(unlearner.student, PeftModel)
+    named = dict(unlearner.student.named_parameters())
+    lora = {n for n in named if "lora_" in n}
+    assert lora  # adapters attached to the default target modules
+    for name, param in named.items():
+        assert param.requires_grad == (name in lora), name
     optimized = {id(p) for g in unlearner.optimizer.param_groups for p in g["params"]}
-    assert optimized == {id(p) for p in student.parameters()}
+    assert optimized == {id(named[n]) for n in lora}
 
-    ref_before = [p.clone() for p in unlearner.reference.parameters()]
-    student_before = [p.clone() for p in student.parameters()]
+
+def test_one_step_gives_gradients_to_adapters_only():
+    unlearner = _unlearner()
+    unlearner.optimizer.step = lambda: None  # inspect gradients, skip the update
+    unlearner.train_step(next(iter(_loader())))
+    for name, param in unlearner.student.named_parameters():
+        assert (param.grad is not None) == ("lora_" in name), name
+
+
+def test_training_moves_adapters_and_keeps_base_frozen():
+    student = tiny_qwen2()
+    # peft reuses the base Parameter objects, so track them directly
+    base = [(p, p.detach().clone()) for p in student.parameters()]
+    unlearner = _unlearner(student, reference_mode="uniform", learning_rate=1e-2)
+    assert unlearner.reference is None
+
     history = unlearner.unlearn(_loader(), epochs=2)
 
     assert len(history) == 2
     assert all(torch.isfinite(torch.tensor(h["total"])) for h in history)
-    assert any(
-        not torch.equal(a, b)
-        for a, b in zip(student_before, student.parameters(), strict=True)
+    assert all(not p.requires_grad and torch.equal(p, before) for p, before in base)
+    lora_b = [p for n, p in unlearner.student.named_parameters() if "lora_B" in n]
+    assert any(p.abs().sum() > 0 for p in lora_b)  # B starts at zero
+
+
+def test_random_reference_is_frozen_random_and_has_no_adapters():
+    student = tiny_qwen2()
+    unlearner = _unlearner(student, reference_mode="random", learning_rate=1e-2)
+    ref = unlearner.reference
+    assert type(ref) is Qwen2ForCausalLM
+    assert not ref.training
+    assert all(not p.requires_grad for p in ref.parameters())
+    assert not any("lora_" in n for n, _ in ref.named_parameters())
+    # Random init, not a copy of the pretrained weights
+    assert not torch.equal(
+        ref.model.embed_tokens.weight, student.model.embed_tokens.weight
     )
+
+    ref_before = [p.clone() for p in ref.parameters()]
+    unlearner.unlearn(_loader(), epochs=1)
     assert all(
-        torch.equal(a, b)
-        for a, b in zip(ref_before, unlearner.reference.parameters(), strict=True)
+        torch.equal(a, b) for a, b in zip(ref_before, ref.parameters(), strict=True)
     )
 
 
-def test_float16_training_is_rejected():
-    with pytest.raises(ValueError, match="float16"):
-        ParameterUnlearner(_tiny_gpt2(torch.float16), device="cpu")
+def test_reference_matches_student_dtype():
+    unlearner = _unlearner(tiny_qwen2(torch.bfloat16), reference_mode="random")
+    assert next(unlearner.reference.parameters()).dtype == torch.bfloat16
+
+
+def test_learning_rate_default_and_override():
+    assert _unlearner().optimizer.param_groups[0]["lr"] == 1e-4
+    assert _unlearner(learning_rate=1e-5).optimizer.param_groups[0]["lr"] == 1e-5
 
 
 def test_invalid_reference_mode_rejected():
     with pytest.raises(ValueError, match="reference_mode"):
-        ParameterUnlearner(_tiny_gpt2(), reference_mode="pretrained", device="cpu")
+        _unlearner(reference_mode="pretrained")
 
 
 def test_single_sided_batches_train():
-    student = _tiny_gpt2()
-    unlearner = ParameterUnlearner(student, device="cpu")
+    unlearner = _unlearner()
     retain, forget = split_batch(next(iter(_loader())))
     retain_only = {**retain, "is_forget": torch.zeros(2, dtype=torch.bool)}
     forget_only = {
@@ -98,3 +130,85 @@ def test_single_sided_batches_train():
     }
     assert unlearner.train_step(retain_only)["forget"] == 0.0
     assert unlearner.train_step(forget_only)["retain_ce"] == 0.0
+
+
+def test_get_student_model_returns_peft_model_in_eval_mode():
+    unlearner = _unlearner()
+    model = unlearner.get_student_model()
+    assert model is unlearner.student and not model.training
+
+
+# ─── Checkpoints ────────────────────────────────────────────────────
+
+
+def _adapters(unlearner):
+    return {
+        n: p.detach().clone()
+        for n, p in unlearner.student.named_parameters()
+        if "lora_" in n
+    }
+
+
+def _count_steps(unlearner):
+    calls = []
+    train_step = unlearner.train_step
+    unlearner.train_step = lambda batch: calls.append(1) or train_step(batch)
+    return calls
+
+
+def test_checkpoint_saved_every_epoch_and_resumed(tmp_path):
+    first = _unlearner(learning_rate=1e-2, checkpoint_dir=tmp_path)
+    first.unlearn(_loader(), epochs=1)
+    assert (tmp_path / "last" / "trainer_state.pt").exists()
+    assert (tmp_path / "last" / "adapter_model.safetensors").exists()
+    saved = _adapters(first)
+
+    # A fresh process: same settings, asked for 2 epochs -> trains only 1 more
+    second = _unlearner(learning_rate=1e-2, checkpoint_dir=tmp_path)
+    original_train_step = second.train_step
+    restored = {}
+
+    def check_restored_then_train(batch):
+        if not restored:
+            restored.update(_adapters(second))
+        return original_train_step(batch)
+
+    second.train_step = check_restored_then_train
+    history = second.unlearn(_loader(), epochs=2)
+
+    assert restored.keys() == saved.keys()
+    assert all(torch.equal(restored[n], saved[n]) for n in saved)
+    assert len(history) == 2  # 1 restored step + 1 new step
+    assert second.optimizer.state  # Adam moments restored, not reset
+
+
+def test_finished_run_is_reused_without_training(tmp_path):
+    first = _unlearner(learning_rate=1e-2, checkpoint_dir=tmp_path)
+    first_history = first.unlearn(_loader(), epochs=2)
+
+    second = _unlearner(learning_rate=1e-2, checkpoint_dir=tmp_path)
+    calls = _count_steps(second)
+    history = second.unlearn(_loader(), epochs=2)
+
+    assert calls == []
+    assert history == first_history
+    trained = _adapters(first)
+    assert all(torch.equal(p, trained[n]) for n, p in _adapters(second).items())
+
+
+def test_interrupted_save_falls_back_to_complete_temp_folder(tmp_path):
+    first = _unlearner(checkpoint_dir=tmp_path)
+    first.unlearn(_loader(), epochs=1)
+    # Crash between deleting "last" and renaming "last.tmp"
+    (tmp_path / "last").rename(tmp_path / "last.tmp")
+
+    second = _unlearner(checkpoint_dir=tmp_path)
+    calls = _count_steps(second)
+    second.unlearn(_loader(), epochs=1)
+    assert calls == []
+
+
+def test_no_checkpoint_dir_writes_nothing(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    _unlearner().unlearn(_loader(), epochs=1)
+    assert list(tmp_path.iterdir()) == []

@@ -207,7 +207,3 @@ class MockLLM:
         """
         for kw in keywords:
             self._knowledge.pop(kw, None)
-
-    def knows(self, keyword: str) -> bool:
-        """Whether the parametric knowledge still contains `keyword`."""
-        return keyword in self._knowledge

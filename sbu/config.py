@@ -6,7 +6,7 @@ Every tunable value lives in a YAML file under configs/. Switching model,
 hardware or any hyperparameter means editing (or choosing) a config file,
 never the source code:
 
-    cfg = load_config("configs/stage1_colab_t4.yaml")
+    cfg = load_config("configs/colab_qlora.yaml")
 
 The module-level constants below are the paper's values; they serve as
 the dataclass defaults and as defaults for components used without a config.
@@ -21,7 +21,6 @@ import yaml
 
 # --- Embedding ---
 EMBEDDING_MODEL = "text-embedding-ada-002"
-EMBEDDING_DIM = 1536
 EMBEDDING_API_BASE = "https://openrouter.ai/api/v1"
 
 # --- Retrieval ---
@@ -29,9 +28,6 @@ TOP_K = 5  # number of results to return
 OVERSAMPLING_FACTOR = 3  # retrieve k*r candidates, filter, return k
 SEMANTIC_WEIGHT = 0.7  # weight for cosine similarity in hybrid search
 KEYWORD_WEIGHT = 0.3  # weight for BM25 keyword matching
-
-# --- Memory ---
-MEMORY_TYPES = ["episodic", "semantic", "reflection", "kg"]
 
 # --- Blocklist ---
 INDEX_REBUILD_THRESHOLD = 100  # tau: rebuild vector index when |B| > tau
@@ -41,18 +37,43 @@ COLLECTION_NAME = "sbu_memory"
 
 DTYPES = ("auto", "float32", "bfloat16", "float16")
 REFERENCE_MODES = ("random", "uniform")
+BNB_QUANT_TYPES = ("nf4", "fp4")
+# Attention + MLP projections of Qwen2/Qwen3 (and most Llama-style models)
+LORA_TARGET_MODULES = (
+    "q_proj",
+    "k_proj",
+    "v_proj",
+    "o_proj",
+    "gate_proj",
+    "up_proj",
+    "down_proj",
+)
 DATASETS = ("medqa", "medmcqa", "medreason")
+
+# --- Multi-agent cross-agent backflow experiment ---
+DEFAULT_HEDGE_PHRASES = (
+    "i don't have enough information",
+    "i do not have enough information",
+    "i'm not sure",
+    "i am not sure",
+    "i do not know",
+    "i don't know",
+    "i cannot answer",
+    "i can't answer",
+    "unable to determine",
+    "cannot provide",
+    "no information available",
+)
 
 
 @dataclass
 class ModelConfig:
-    name: str = "Qwen/Qwen2.5-0.5B"
+    name: str = "Intelligent-Internet/II-Medical-8B"  # Qwen3-8B based
+    # dtype of the modules that stay unquantized (embeddings, norms, lm_head).
     # auto: bfloat16 on GPUs with native bf16 support, otherwise float32.
-    # float16 is accepted for inference only: pure-fp16 AdamW produces NaN
-    # weights, so the parameter unlearner refuses to train in float16.
     dtype: str = "auto"
-    device_map: str | None = None  # e.g. "auto" to shard across GPUs
-    max_length: int = 512
+    device_map: str | None = None  # None = one device ("auto" when 4-bit)
+    max_length: int = 256
     trust_remote_code: bool = False
 
 
@@ -61,7 +82,8 @@ class ReferenceConfig:
     # random:  frozen, randomly initialised model with the student's
     #          architecture (AutoModelForCausalLM.from_config)
     # uniform: KL target is a uniform distribution; no reference model loaded
-    mode: str = "random"
+    # random needs a full-precision copy of the model (~16 GB for 8B in bf16)
+    mode: str = "uniform"
     device: str | None = None  # None = the student's (first) device
 
 
@@ -69,10 +91,33 @@ class ReferenceConfig:
 class ParameterConfig:
     lambda_f: float = 1.5  # forgetting coefficient (paper Eq. 3)
     temperature: float = 2.0  # softmax temperature T
-    learning_rate: float = 1.0e-5
+    learning_rate: float = 1.0e-4  # LoRA rate (Biderman et al. 2024)
     epochs: int = 3
-    batch_size: int = 4
+    batch_size: int = 2
     entropy_fallback: bool = True  # use -H(p) when the KL is NaN/inf
+    gradient_checkpointing: bool = True  # trade compute for activation memory
+    # Root folder for per-run checkpoints (adapters + optimizer, every epoch);
+    # relative paths resolve against the project root. None = no checkpoints.
+    checkpoint_dir: str | None = None
+
+
+@dataclass
+class LoraSettings:
+    # Adapters on the student; the base weights stay frozen
+    r: int = 16
+    alpha: int | None = None  # None = 2 * r (Biderman et al. 2024)
+    dropout: float = 0.05
+    target_modules: list[str] = field(default_factory=lambda: list(LORA_TARGET_MODULES))
+
+
+@dataclass
+class QuantizationConfig:
+    # student_4bit: load the student's frozen base weights in 4-bit (QLoRA)
+    student_4bit: bool = True
+    bnb_quant_type: str = "nf4"
+    # auto: bfloat16 on GPUs with native bf16 support, otherwise float16
+    bnb_compute_dtype: str = "auto"
+    bnb_double_quant: bool = True
 
 
 @dataclass
@@ -90,7 +135,6 @@ class MemoryConfig:
 class EmbeddingConfig:
     model: str = EMBEDDING_MODEL
     api_base: str = EMBEDDING_API_BASE
-    dimension: int = EMBEDDING_DIM
 
 
 @dataclass
@@ -112,14 +156,30 @@ class EvalConfig:
 
 
 @dataclass
+class MultiAgentConfig:
+    hedge_phrases: list[str] = field(
+        default_factory=lambda: list(DEFAULT_HEDGE_PHRASES)
+    )
+    similarity_threshold: float = 0.3  # below this -> low confidence -> delegate
+    leak_threshold: float = 0.75  # FactLeakDetector embedding-match threshold
+    judge_model: str = "openai/gpt-4o-mini"
+    write_received_to_memory: bool = True  # enable/disable the C5 leak path
+    n_questions: int = 50  # per-dataset forget-set sample size
+    trace_output_dir: str = "outputs/multiagent_traces"
+
+
+@dataclass
 class SBUConfig:
     model: ModelConfig = field(default_factory=ModelConfig)
     reference: ReferenceConfig = field(default_factory=ReferenceConfig)
     parameter: ParameterConfig = field(default_factory=ParameterConfig)
+    lora: LoraSettings = field(default_factory=LoraSettings)
+    quantization: QuantizationConfig = field(default_factory=QuantizationConfig)
     memory: MemoryConfig = field(default_factory=MemoryConfig)
     embedding: EmbeddingConfig = field(default_factory=EmbeddingConfig)
     data: DataConfig = field(default_factory=DataConfig)
     eval: EvalConfig = field(default_factory=EvalConfig)
+    multiagent: MultiAgentConfig = field(default_factory=MultiAgentConfig)
 
     def validate(self) -> None:
         errors = []
@@ -127,6 +187,12 @@ class SBUConfig:
             errors.append(f"model.dtype must be one of {DTYPES}")
         if self.reference.mode not in REFERENCE_MODES:
             errors.append(f"reference.mode must be one of {REFERENCE_MODES}")
+        if self.quantization.bnb_quant_type not in BNB_QUANT_TYPES:
+            errors.append(
+                f"quantization.bnb_quant_type must be one of {BNB_QUANT_TYPES}"
+            )
+        if self.quantization.bnb_compute_dtype not in DTYPES:
+            errors.append(f"quantization.bnb_compute_dtype must be one of {DTYPES}")
         if self.data.dataset not in DATASETS:
             errors.append(f"data.dataset must be one of {DATASETS}")
         if self.parameter.temperature <= 0:
@@ -135,6 +201,12 @@ class SBUConfig:
             errors.append("parameter.lambda_f must be >= 0")
         if self.memory.semantic_weight < 0 or self.memory.keyword_weight < 0:
             errors.append("memory weights must be >= 0")
+        if not 0 <= self.multiagent.similarity_threshold <= 1:
+            errors.append("multiagent.similarity_threshold must be in [0, 1]")
+        if not 0 <= self.multiagent.leak_threshold <= 1:
+            errors.append("multiagent.leak_threshold must be in [0, 1]")
+        if self.multiagent.n_questions < 1:
+            errors.append("multiagent.n_questions must be >= 1")
         for name in (
             "model.max_length",
             "parameter.epochs",
@@ -142,6 +214,7 @@ class SBUConfig:
             "data.qf",
             "eval.batch_size",
             "memory.top_k",
+            "lora.r",
         ):
             section, key = name.split(".")
             if getattr(getattr(self, section), key) < 1:

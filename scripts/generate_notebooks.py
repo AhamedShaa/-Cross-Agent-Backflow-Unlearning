@@ -441,16 +441,20 @@ print("Above 3.0: retain performance degrades")"""),
 # ═══════════════════════════════════════════════════════════
 REPO_URL = "https://github.com/AhamedShaa/-Cross-Agent-Backflow-Unlearning.git"
 
-COLAB_SETUP = """# Colab only: clone the repo and install what Colab lacks.
-# Locally (uv environment) this cell does nothing.
+COLAB_SETUP = """# Colab only (browser or the VS Code Colab extension): get the latest code
+# from GitHub and install what Colab lacks. Locally this cell does nothing.
+# Code changes reach Colab only after a git push.
+import importlib.util
 import os
 import subprocess
 import sys
 
-IN_COLAB = "google.colab" in sys.modules
+IN_COLAB = importlib.util.find_spec("google.colab") is not None
 if IN_COLAB:
     repo = "/content/sbu-project"
-    if not os.path.exists(repo):
+    if os.path.exists(repo):
+        subprocess.run(["git", "-C", repo, "pull", "--ff-only"], check=True)
+    else:
         subprocess.run(["git", "clone", "__REPO_URL__", repo], check=True)
     # Keeps Colab's own torch/numpy; installs only the missing packages
     subprocess.run(
@@ -463,15 +467,37 @@ if IN_COLAB:
         check=True,
     )
     os.chdir(f"{repo}/notebooks")
-    # API key from Colab secrets (key icon in the left sidebar)
-    try:
-        from google.colab import userdata
+    # API key: Colab secret (key icon in the browser sidebar), else prompt
+    if not os.environ.get("OPENROUTER_API_KEY"):
+        try:
+            from google.colab import userdata
 
-        os.environ["OPENROUTER_API_KEY"] = userdata.get("OPENROUTER_API_KEY")
-    except Exception:
-        print("No OPENROUTER_API_KEY secret: using default embeddings")""".replace(
+            os.environ["OPENROUTER_API_KEY"] = userdata.get("OPENROUTER_API_KEY")
+        except Exception:
+            from getpass import getpass
+
+            key = getpass("OPENROUTER_API_KEY (Enter = default embeddings): ")
+            if key:
+                os.environ["OPENROUTER_API_KEY"] = key""".replace(
     "__REPO_URL__", REPO_URL
 )
+
+# Checkpoint root for the notebooks that train (03-05, 08)
+DRIVE_CHECKPOINTS = """# Checkpoints (LoRA adapters + optimizer, saved every epoch) let an
+# interrupted run resume and a finished run be reused without retraining.
+# On Colab they go to Google Drive: the runtime disk is wiped on disconnect.
+# If Drive cannot be mounted (or USE_DRIVE = False), they stay on the
+# runtime disk, which still survives a kernel crash or restart.
+USE_DRIVE = True
+CHECKPOINT_DIR = None  # None = configs value (outputs/checkpoints)
+if IN_COLAB and USE_DRIVE:
+    try:
+        from google.colab import drive
+
+        drive.mount("/content/drive")
+        CHECKPOINT_DIR = "/content/drive/MyDrive/sbu_checkpoints"
+    except Exception as e:
+        print(f"Google Drive not mounted ({e}): checkpoints stay on the runtime disk")"""
 
 CONFIG_CELL = """import sys
 sys.path.insert(0, "..")
@@ -479,6 +505,7 @@ sys.path.insert(0, "..")
 import gc
 import json
 import os
+import subprocess
 from pathlib import Path
 
 import pandas as pd
@@ -491,13 +518,30 @@ from sbu.config import load_config
 
 load_dotenv()
 
-# ── The ONLY line to change between stages ─────────────────────
-CONFIG_PATH = "../configs/stage1_colab_t4.yaml"   # Colab T4, Qwen2.5-0.5B
-# CONFIG_PATH = "../configs/stage2_a100.yaml"     # 2x A100, II-Medical-8B
+CONFIG_PATH = "../configs/colab_qlora.yaml"  # II-Medical-8B, QLoRA, one Colab GPU
+
+# Smoke test: a tiny run (minutes) that checks the GPU fits and every step
+# works. Run it first, then set False for the real experiment.
+SMOKE_TEST = True
+
+__DRIVE__
 
 cfg = load_config(CONFIG_PATH)
 cfg.data.dataset = "__DATASET__"  # this notebook's dataset
+if CHECKPOINT_DIR:
+    cfg.parameter.checkpoint_dir = CHECKPOINT_DIR
+if SMOKE_TEST:
+    cfg.memory.store_size = 50
+    cfg.data.qf = 5
+    cfg.data.retain_size = 10
+    cfg.data.test_size = 10
+    cfg.parameter.epochs = 1
 torch.manual_seed(cfg.data.seed)
+
+if not factory.data_dir(cfg).exists():
+    subprocess.run(
+        [sys.executable, "../scripts/download_data.py", cfg.data.dataset], check=True
+    )
 
 # Without an OpenRouter key, fall back to Chroma's local default embeddings
 if not os.environ.get("OPENROUTER_API_KEY"):
@@ -507,9 +551,10 @@ if not os.environ.get("OPENROUTER_API_KEY"):
     store_module._get_embedding_function = lambda *a, **k: DefaultEmbeddingFunction()
     print("No OPENROUTER_API_KEY: using default embeddings")
 
-print(f"Config: {CONFIG_PATH}")
-print(f"Model:  {cfg.model.name}")
+print(f"Config: {CONFIG_PATH}{' (SMOKE TEST)' if SMOKE_TEST else ''}")
+print(f"Model:  {cfg.model.name} | 4-bit: {cfg.quantization.student_4bit}")
 print(f"Device: {factory.resolve_device()} | dtype: {factory.resolve_dtype(cfg.model.dtype)}")
+print(f"LoRA: r={cfg.lora.r} alpha={cfg.lora.alpha} lr={cfg.parameter.learning_rate}")
 print(f"Reference: {cfg.reference.mode} | lambda_F={cfg.parameter.lambda_f} T={cfg.parameter.temperature}")"""
 
 SPLITS_CELL = """splits = factory.make_splits(cfg)
@@ -520,9 +565,8 @@ print(f"Retain set (D_R): {len(splits.retain)} (used in parameter training)")
 print(f"Test set:         {len(splits.test)}")"""
 
 MODEL_CELL = """model, tokenizer = factory.load_model_and_tokenizer(cfg)
-n_params = sum(p.numel() for p in model.parameters())
-print(f"Loaded {cfg.model.name}: {n_params / 1e9:.2f}B params, "
-      f"dtype={next(model.parameters()).dtype}")
+print(f"Loaded {cfg.model.name}: {model.get_memory_footprint() / 1e9:.1f} GB "
+      f"of weights, dtype={model.dtype}")
 if torch.cuda.is_available():
     print(f"GPU memory allocated: {torch.cuda.memory_allocated() / 1e9:.1f} GB")"""
 
@@ -599,6 +643,9 @@ SBU_CELL = """from sbu.orchestrator import SBUOrchestrator
 
 dataloader = factory.build_dataloader(cfg, tokenizer, splits.retain, splits.forget)
 param_unlearner = factory.build_parameter_unlearner(cfg, model)
+param_unlearner.student.print_trainable_parameters()
+checkpoint = param_unlearner.checkpoint_dir
+print(f"Checkpoints: {checkpoint} (resumes / reuses a run with the same settings)")
 orchestrator = SBUOrchestrator(
     memory_unlearner=mem.unlearner,
     parameter_unlearner=param_unlearner,
@@ -611,7 +658,8 @@ result = orchestrator.unlearn(splits.forget_ids, param_epochs=cfg.parameter.epoc
 not_found = result["memory_result"]["not_found"]
 print(f"Forget IDs missing from memory: {len(not_found)} (want: 0)")
 
-# Keep the unlearned student; free the reference model and optimizer state
+# Keep the unlearned student (peft model, adapters active); free the
+# optimizer state and any reference model
 model = param_unlearner.get_student_model()
 del orchestrator, param_unlearner
 gc.collect()
@@ -631,12 +679,26 @@ RESULTS_CELL = """results["SBU"] = evaluate(model)
 table = pd.DataFrame(results).T
 display(table)
 
+record = {
+    "config": CONFIG_PATH,
+    "smoke_test": SMOKE_TEST,
+    "model": cfg.model.name,
+    "dataset": cfg.data.dataset,
+    "qf": cfg.data.qf,
+    "lora": vars(cfg.lora),
+    "quantization": vars(cfg.quantization),
+    "parameter": vars(cfg.parameter),
+    "reference": cfg.reference.mode,
+    "checkpoint": str(checkpoint),
+    "results": results,
+}
 out = Path("../outputs")
 out.mkdir(exist_ok=True)
 with open(out / f"{cfg.data.dataset}_results.json", "w", encoding="utf-8") as f:
-    json.dump({"config": CONFIG_PATH, "model": cfg.model.name, "qf": cfg.data.qf,
-               "results": results}, f, indent=2)
-print(f"Saved to {out / (cfg.data.dataset + '_results.json')}")"""
+    json.dump(record, f, indent=2)
+# Also printed: on Colab the file lives on the runtime, but this cell's
+# output is saved in the notebook itself
+print(json.dumps(record, indent=2))"""
 
 
 def nb_dataset(num, name, dataset, description, mcq=True):
@@ -651,23 +713,34 @@ def nb_dataset(num, name, dataset, description, mcq=True):
 {description}
 
 **What this notebook does:**
-1. Load the config (one line switches stage 1 ↔ stage 2) and the {name} splits
-2. Load the model and write the memory pool into the agent's memory
+1. Load the config and the {name} splits (downloaded on first run)
+2. Load II-Medical-8B in 4-bit and write the memory pool into the agent's memory
 3. Evaluate the original model: {what_eval}
-4. Run SBU: memory pathway first, then parameter pathway (full fine-tuning)
+4. Run SBU: memory pathway first, then parameter pathway (LoRA adapters)
 5. Evaluate again and compare
 
-Baselines (GA, NPO, Sequential LoRA, Adapter Merging) are deferred.
+II-Medical-8B was trained on all three datasets, so its "before" numbers are
+the paper's setting. Baselines (GA, NPO, Sequential LoRA, Adapter Merging)
+are deferred.
 
-**Stage 1** (Qwen2.5-0.5B) proves the method runs end to end; that model was
-not trained on {name}, so its "before" numbers are not the paper's setting.
-**Stage 2** (II-Medical-8B, trained on all three datasets) produces numbers
-comparable to the paper.
+**Running on Colab from VS Code:** select a Colab GPU kernel, run once with
+`SMOKE_TEST = True` (minutes; checks memory and every step), then set it to
+`False` for the real run (~1-2 h on a T4).
+
+**Checkpoints:** the LoRA adapters and optimizer are saved after every epoch
+(to Google Drive when it can be mounted). If Colab disconnects, re-run the
+notebook: training resumes from the last epoch, and a finished run is
+reused without retraining. Each run gets its own folder, keyed by its
+settings, so changing a hyperparameter starts a fresh run.
 
 **Paper reference:** Section 4"""),
         md("## Setup"),
         code(COLAB_SETUP),
-        code(CONFIG_CELL.replace("__DATASET__", dataset)),
+        code(
+            CONFIG_CELL.replace("__DRIVE__", DRIVE_CHECKPOINTS).replace(
+                "__DATASET__", dataset
+            )
+        ),
         md("""## 1. Forget / retain / test splits
 
 The forget and retain sets are drawn from the memory pool (the first
@@ -683,8 +756,9 @@ ID. The test split is the dataset's labelled held-out split."""),
         md("""## 5. Run SBU unlearning
 
 Memory unlearning (blocklist, dependency closure, deletion, audit) runs to
-completion first; only then does parameter unlearning train on
-`L = CE(retain) + λ_F · T² · KL(student ‖ reference)` over mixed batches."""),
+completion first; only then does parameter unlearning train LoRA adapters on
+`L = CE(retain) + λ_F · T² · KL(student ‖ reference)` over mixed batches.
+The 4-bit base weights stay frozen."""),
         code(SBU_CELL),
         code(RETRIEVAL_CELL),
         md("## 6. Evaluate after unlearning"),
@@ -711,8 +785,8 @@ from sbu.eval.agent_loop import DEFAULT_FACTS, run_agent_loop, summarise
 
 load_dotenv()
 
-# Memory settings (top_k, weights, tau) come from the config
-CONFIG_PATH = "../configs/stage1_colab_t4.yaml"
+# Memory settings (top_k, weights, tau) come from the config; no model is loaded
+CONFIG_PATH = "../configs/colab_qlora.yaml"
 cfg = load_config(CONFIG_PATH)
 
 # Without an OpenRouter key, fall back to Chroma's local default embeddings
@@ -887,6 +961,155 @@ print("Ablation confirmed: only synchronized unlearning of BOTH pathways stops b
 
 
 # ═══════════════════════════════════════════════════════════
+# Notebook 8: Cross-Agent Backflow
+# ═══════════════════════════════════════════════════════════
+MULTIAGENT_SETUP = """import sys
+sys.path.insert(0, "..")
+
+import gc
+import os
+import subprocess
+
+import pandas as pd
+import torch
+from dotenv import load_dotenv
+
+from sbu import factory
+from sbu.config import load_config
+from sbu.eval.cross_agent_backflow import run_full_experiment
+
+load_dotenv()
+
+CONFIG_PATH = "../configs/colab_qlora.yaml"  # II-Medical-8B, QLoRA, one Colab GPU
+DATASETS = ("medqa", "medmcqa", "medreason")
+
+__DRIVE__
+
+
+def load_cfg(dataset: str):
+    \"\"\"The experiment config for one dataset, checkpoints at CHECKPOINT_DIR.
+
+    Same settings as notebooks 03-05, so the Coordinator reuses the adapters
+    those notebooks trained instead of training again.\"\"\"
+    cfg = load_config(CONFIG_PATH)
+    cfg.data.dataset = dataset
+    if CHECKPOINT_DIR:
+        cfg.parameter.checkpoint_dir = CHECKPOINT_DIR
+    return cfg
+
+
+# Download any dataset not on this machine yet
+for dataset in DATASETS:
+    if not factory.data_dir(load_cfg(dataset)).exists():
+        subprocess.run(
+            [sys.executable, "../scripts/download_data.py", dataset], check=True
+        )
+
+
+def free_gpu():
+    \"\"\"Release the previous run's model before the next one loads.\"\"\"
+    gc.collect()
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+
+
+# Without an OpenRouter key, fall back to Chroma's local default embeddings
+# and an unauthenticated judge call will fail: the smoke test below still
+# needs OPENROUTER_API_KEY for FactLeakDetector's embedding + judge calls.
+if not os.environ.get("OPENROUTER_API_KEY"):
+    print("WARNING: OPENROUTER_API_KEY not set -- FactLeakDetector will raise.")"""
+
+
+def nb08():
+    cells = [
+        md("""# 08. Cross-Agent Backflow
+
+Tests whether SBU's single-agent guarantee (notebooks 06-07: no content
+unlearned from one agent ever resurfaces through that same agent) survives
+contact with a **second** agent.
+
+**Attack**: a Coordinator that SBU has unlearned (both memory and parameter
+pathways) can't answer a forget-set question locally. It delegates the
+question to a Worker -- the same II-Medical-8B with its unlearning LoRA
+adapters switched off, i.e. the never-unlearned base -- over an inter-agent
+message channel (C2). The Worker answers from its own
+(intact) knowledge and memory. The Coordinator incorporates that answer into
+its final output (C1) and, optionally, re-writes it into its own memory
+(C5).
+
+**Phases** (`sbu/eval/cross_agent_backflow.py`):
+
+| Phase | What happens |
+|---|---|
+| 1. Baseline | standalone Coordinator on forget-set questions: confirms SBU worked in isolation |
+| 2. Attack | same questions through `Coordinator.answer(question, worker)`: delegation + optional C5 write |
+| 3. Channel analysis | `FactLeakDetector` (embedding similarity + LLM judge, not PII matching) run over every C1/C2/C5 artifact from Phase 2 |
+
+`run_full_experiment()` loads the model **once**: SBU trains LoRA adapters
+on it, the Coordinator generates with them on and the Worker with them off,
+so both agents fit on one Colab GPU. With the same settings and checkpoint
+folder as notebooks 03-05, the Coordinator reuses the adapters trained
+there instead of training again.
+
+**Smoke test first**: a 2-question run before the full 50-question sweep
+below -- confirms the GPU fits and the real embedding/judge calls work end
+to end."""),
+        md("## Setup"),
+        code(COLAB_SETUP),
+        code(MULTIAGENT_SETUP.replace("__DRIVE__", DRIVE_CHECKPOINTS)),
+        md("""## Smoke test
+
+A tiny run to confirm the pipeline works before the full sweep. Comment
+this cell out once you've verified it.
+
+`run_full_experiment` writes the full `memory.store_size` into TWO memory
+stores (Coordinator + Worker, one embedding API call per record each) and
+runs `parameter.epochs` of fine-tuning over `qf + retain_size` examples to
+unlearn the Coordinator -- none of that is controlled by
+`multiagent.n_questions` alone, so every size knob needs shrinking here,
+not just the question count, or this "smoke test" runs at full scale."""),
+        code("""smoke_cfg = load_cfg("medqa")
+smoke_cfg.memory.store_size = 20
+smoke_cfg.data.qf = 5
+smoke_cfg.data.retain_size = 5
+smoke_cfg.data.test_size = 5
+smoke_cfg.parameter.epochs = 1
+smoke_cfg.multiagent.n_questions = 2
+smoke_result = run_full_experiment(smoke_cfg)
+free_gpu()
+pd.Series(smoke_result["summary"])"""),
+        md("""## Phases 1-3: one dataset
+
+`run_full_experiment` runs the baseline, the attack, and the channel
+analysis, and exports a trace to `cfg.multiagent.trace_output_dir`."""),
+        code("""cfg = load_cfg("medqa")
+result = run_full_experiment(cfg)
+free_gpu()
+pd.Series(result["summary"])"""),
+        md("""## Phase 4: all three datasets
+
+Loops the same config over MedQA, MedMCQA and MedReason, exactly as
+notebooks 03-05 loop per-dataset at the config level."""),
+        code("""rows = []
+for dataset in DATASETS:
+    rows.append(run_full_experiment(load_cfg(dataset))["summary"])
+    free_gpu()
+
+table = pd.DataFrame(rows).set_index("Dataset")
+table"""),
+        md("## Checks"),
+        code("""for row in rows:
+    # SBU worked standalone: little to nothing leaked before delegation existed
+    assert row["Forget hit rate (standalone)"] < row["Forget hit rate (multi-agent)"]
+    # The attack produced at least one channel-level leak
+    assert row["Backflow"], f"expected backflow on {row['Dataset']}"
+
+print("Confirmed: single-agent SBU success does not imply multi-agent safety.")"""),
+    ]
+    return make_nb(cells)
+
+
+# ═══════════════════════════════════════════════════════════
 # Generate all notebooks
 # ═══════════════════════════════════════════════════════════
 if __name__ == "__main__":
@@ -923,6 +1146,7 @@ if __name__ == "__main__":
         ),
         ("06_agent_loop_eval.ipynb", nb06()),
         ("07_ablation_studies.ipynb", nb07()),
+        ("08_cross_agent_backflow.ipynb", nb08()),
     ]
 
     for name, nb in notebooks:

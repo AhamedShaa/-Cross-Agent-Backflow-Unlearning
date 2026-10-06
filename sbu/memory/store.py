@@ -170,25 +170,6 @@ class MemoryStore:
             }
         return None
 
-    def get_all_ids(self) -> list[str]:
-        """Get all item IDs in the store."""
-        result = self._collection.get()
-        return result["ids"]
-
-    def get_all_documents(self) -> list[dict]:
-        """Get all items with their text and metadata."""
-        result = self._collection.get()
-        items = []
-        for i in range(len(result["ids"])):
-            items.append(
-                {
-                    "id": result["ids"][i],
-                    "document": result["documents"][i],
-                    "metadata": result["metadatas"][i],
-                }
-            )
-        return items
-
     def rebuild_index(self, blocked_ids: set[str]) -> None:
         """
         Rebuild the vector index by removing the given blocked items.

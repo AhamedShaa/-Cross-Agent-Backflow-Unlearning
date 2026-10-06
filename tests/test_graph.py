@@ -1,13 +1,15 @@
+from tests.conftest import parents
+
+
 def test_add_root_node(graph):
     graph.add_node("m_001")
-    assert graph.get_children("m_001") == []
+    assert graph.edges() == []
 
 
 def test_add_derivation_edges(graph):
     graph.add_node("m_001")
     graph.add_derivation("m_001", "s_001")
-    assert "s_001" in graph.get_children("m_001")
-    assert "m_001" in graph.get_parents("s_001")
+    assert ("m_001", "s_001") in graph.edges()
     assert graph.get_ref_count("s_001") == 1
 
 
@@ -93,7 +95,7 @@ def test_outdated_node_keeps_only_live_parents(graph):
     graph.add_derivation("m_001", "s_001")
     graph.add_derivation("m_002", "s_001")
     graph.process_deletion(["m_001"])
-    assert graph.get_parents("s_001") == ["m_002"]
+    assert parents(graph, "s_001") == {"m_002"}
     assert graph.get_ref_count("s_001") == 1
 
 
@@ -101,7 +103,7 @@ def test_deleted_child_pruned_from_surviving_parent(graph):
     # Forgetting a derived node detaches it from its surviving parent
     graph.add_derivation("m_001", "s_001")
     graph.process_deletion(["s_001"])
-    assert "s_001" not in graph.get_children("m_001")
+    assert ("m_001", "s_001") not in graph.edges()
 
 
 def test_nodes_and_edges(graph):

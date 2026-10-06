@@ -183,14 +183,6 @@ class DependencyGraph:
         """Get current reference count for a derived node."""
         return self._ref_counts.get(node_id, 0)
 
-    def get_parents(self, node_id: str) -> list[str]:
-        """Get parent IDs of a derived node."""
-        return self._parents.get(node_id, [])
-
-    def get_children(self, node_id: str) -> list[str]:
-        """Get child IDs of a node."""
-        return self._children.get(node_id, [])
-
     def nodes(self) -> set[str]:
         """All node IDs currently in the graph."""
         return set(self._children) | set(self._parents)

@@ -42,24 +42,9 @@ class Blocklist:
         """Check if an ID is blocked. O(1)."""
         return memory_id in self._blocked
 
-    def filter_candidates(self, candidate_ids: list[str]) -> list[str]:
-        """
-        Given a list of candidate IDs from ANN search,
-        return only the ones NOT in the blocklist.
-
-        This is the retrieval filter described in the paper:
-        result(q) = first k elements of [ANN(q, k*r) minus B]
-        """
-        return [cid for cid in candidate_ids if cid not in self._blocked]
-
     @property
     def size(self) -> int:
         return len(self._blocked)
-
-    @property
-    def pending_size(self) -> int:
-        """Number of IDs blocked since the last index rebuild."""
-        return len(self._pending)
 
     def needs_index_rebuild(self, threshold: int) -> bool:
         """
@@ -68,10 +53,6 @@ class Blocklist:
         When True, the vector index should be rebuilt to remove tombstones.
         """
         return len(self._pending) > threshold
-
-    def get_all_blocked(self) -> set[str]:
-        """Return a copy of all blocked IDs."""
-        return self._blocked.copy()
 
     def get_pending(self) -> set[str]:
         """Return a copy of IDs blocked since the last rebuild."""

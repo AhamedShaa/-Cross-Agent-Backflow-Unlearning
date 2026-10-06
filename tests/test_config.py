@@ -2,30 +2,24 @@ import json
 
 import pytest
 import torch
-from transformers import GPT2Config, GPT2LMHeadModel
 
 from sbu import factory
 from sbu.config import SBUConfig, config_from_dict, load_config
 from tests.test_data import TinyTokenizer
+from tests.test_trainer import tiny_qwen2
 
-STAGE1 = factory.PROJECT_ROOT / "configs" / "stage1_colab_t4.yaml"
-STAGE2 = factory.PROJECT_ROOT / "configs" / "stage2_a100.yaml"
-
-
-def test_stage_configs_parse():
-    s1, s2 = load_config(STAGE1), load_config(STAGE2)
-    assert s1.model.name == "Qwen/Qwen2.5-0.5B"
-    assert s2.model.name == "Intelligent-Internet/II-Medical-8B"
-    assert s1.parameter.lambda_f == s2.parameter.lambda_f == 1.5
-    assert s1.parameter.temperature == s2.parameter.temperature == 2.0
+COLAB = factory.PROJECT_ROOT / "configs" / "colab_qlora.yaml"
 
 
-def test_stage_configs_share_one_schema():
-    # Switching stages is a one-file change: identical keys in every section
-    raw1 = load_config(STAGE1).__dict__
-    raw2 = load_config(STAGE2).__dict__
-    for section in raw1:
-        assert raw1[section].__dict__.keys() == raw2[section].__dict__.keys()
+def test_colab_config_is_8b_qlora():
+    cfg = load_config(COLAB)
+    assert cfg.model.name == "Intelligent-Internet/II-Medical-8B"
+    assert cfg.quantization.student_4bit and cfg.reference.mode == "uniform"
+    assert cfg.parameter.lambda_f == 1.5 and cfg.parameter.temperature == 2.0
+    assert cfg.parameter.learning_rate == 1.0e-4
+    assert cfg.lora.alpha == 2 * cfg.lora.r
+    assert cfg.multiagent.n_questions == 50
+    assert cfg.multiagent.hedge_phrases  # non-empty default list carried through
 
 
 def test_unknown_key_rejected():
@@ -46,6 +40,12 @@ def test_unknown_section_rejected():
         ({"data": {"dataset": "pubmedqa"}}, "data.dataset"),
         ({"parameter": {"temperature": 0}}, "temperature"),
         ({"parameter": {"batch_size": 0}}, "parameter.batch_size"),
+        ({"multiagent": {"similarity_threshold": 1.5}}, "similarity_threshold"),
+        ({"multiagent": {"leak_threshold": -0.1}}, "leak_threshold"),
+        ({"multiagent": {"n_questions": 0}}, "n_questions"),
+        ({"quantization": {"bnb_quant_type": "int4"}}, "bnb_quant_type"),
+        ({"quantization": {"bnb_compute_dtype": "int8"}}, "bnb_compute_dtype"),
+        ({"lora": {"r": 0}}, "lora.r"),
     ],
 )
 def test_invalid_values_rejected(raw, message):
@@ -69,8 +69,10 @@ def test_auto_dtype_by_gpu_capability(monkeypatch):
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda: (7, 5))  # T4
     assert factory.resolve_dtype("auto") == torch.float32
+    assert factory.resolve_dtype("auto", auto_fallback=torch.float16) == torch.float16
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda: (8, 0))  # A100
     assert factory.resolve_dtype("auto") == torch.bfloat16
+    assert factory.resolve_dtype("auto", auto_fallback=torch.float16) == torch.bfloat16
 
 
 def test_memory_system_uses_config_values(fake_embeddings):
@@ -86,14 +88,21 @@ def test_memory_system_uses_config_values(fake_embeddings):
 
 def test_parameter_unlearner_from_config():
     cfg = config_from_dict(
-        {"reference": {"mode": "uniform"}, "parameter": {"lambda_f": 0.5}}
+        {
+            "reference": {"mode": "uniform"},
+            "parameter": {"lambda_f": 0.5, "learning_rate": 3e-4},
+            "lora": {"r": 4, "target_modules": ["q_proj", "v_proj"]},
+        }
     )
-    model = GPT2LMHeadModel(
-        GPT2Config(n_layer=1, n_head=2, n_embd=16, vocab_size=50, n_positions=16)
-    )
+    model = tiny_qwen2()
     unlearner = factory.build_parameter_unlearner(cfg, model)
     assert unlearner.reference is None
     assert unlearner.lambda_f == 0.5
+    assert unlearner.optimizer.param_groups[0]["lr"] == 3e-4
+    assert model.is_gradient_checkpointing  # on by default
+    lora_config = unlearner.student.peft_config["default"]
+    assert lora_config.r == 4 and lora_config.lora_alpha == 8  # alpha = 2r
+    assert set(lora_config.target_modules) == {"q_proj", "v_proj"}
 
 
 def _write_dataset(root, name, splits):
@@ -159,3 +168,40 @@ def test_dataloader_from_config():
     batch = next(iter(loader))
     assert batch["input_ids"].shape == (3, 12)
     assert batch["is_forget"].sum() == 2
+
+
+def test_checkpoint_dir_per_run_settings(tmp_path):
+    def folder(**overrides):
+        raw = {"parameter": {"checkpoint_dir": str(tmp_path)}}
+        for section, values in overrides.items():
+            raw.setdefault(section, {}).update(values)
+        return factory.checkpoint_dir(config_from_dict(raw))
+
+    base = folder()
+    assert base.parent == tmp_path and base.name.startswith("medqa_")
+    # More epochs continue the same run; eval-only settings do not matter
+    assert folder(parameter={"epochs": 5}) == base
+    assert folder(data={"test_size": 10}) == base
+    # Anything that changes the trained adapters is a different run
+    assert folder(parameter={"lambda_f": 1.0}) != base
+    assert folder(lora={"r": 32}) != base
+    assert folder(data={"qf": 1000}) != base
+    assert folder(data={"dataset": "medmcqa"}).name.startswith("medmcqa_")
+
+
+def test_checkpoint_dir_relative_to_project_root():
+    cfg = config_from_dict({"parameter": {"checkpoint_dir": "outputs/checkpoints"}})
+    path = factory.checkpoint_dir(cfg)
+    assert path.parent == factory.PROJECT_ROOT / "outputs" / "checkpoints"
+    assert config_from_dict({}).parameter.checkpoint_dir is None
+    assert factory.checkpoint_dir(config_from_dict({})) is None
+
+
+def test_parameter_unlearner_records_run_settings(tmp_path):
+    cfg = config_from_dict(
+        {"parameter": {"checkpoint_dir": str(tmp_path)}, "lora": {"r": 4}}
+    )
+    unlearner = factory.build_parameter_unlearner(cfg, tiny_qwen2())
+    assert unlearner.checkpoint_dir == factory.checkpoint_dir(cfg)
+    run = json.loads((unlearner.checkpoint_dir / "run.json").read_text("utf-8"))
+    assert run["lora"]["r"] == 4 and run["dataset"] == "medqa"
