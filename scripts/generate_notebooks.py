@@ -444,18 +444,49 @@ REPO_URL = "https://github.com/AhamedShaa/-Cross-Agent-Backflow-Unlearning.git"
 COLAB_SETUP = """# Colab only (browser or the VS Code Colab extension): get the latest code
 # from GitHub and install what Colab lacks. Locally this cell does nothing.
 # Code changes reach Colab only after a git push.
+import base64
 import importlib.util
 import os
 import subprocess
 import sys
 
 IN_COLAB = importlib.util.find_spec("google.colab") is not None
+
+
+def secret(name, prompt):
+    \"\"\"Environment variable, else Colab secret (key icon in the browser
+    sidebar), else ask (VS Code shows an input box).\"\"\"
+    if not os.environ.get(name):
+        try:
+            from google.colab import userdata
+
+            os.environ[name] = userdata.get(name)
+        except Exception:
+            from getpass import getpass
+
+            os.environ[name] = getpass(prompt)
+    return os.environ[name]
+
+
+def git(*args):
+    \"\"\"Run git. The repo is private: if GitHub refuses, retry with a token
+    (fine-grained, this repo only, Contents: read-only). The token is passed
+    per command, never written to disk.\"\"\"
+    env = {**os.environ, "GIT_TERMINAL_PROMPT": "0"}  # fail instead of hanging
+    if subprocess.run(["git", *args], env=env).returncode == 0:
+        return
+    token = secret("GITHUB_TOKEN", "GitHub token (read access to the repo): ")
+    auth = base64.b64encode(f"x-access-token:{token}".encode()).decode()
+    header = f"http.extraHeader=Authorization: Basic {auth}"
+    subprocess.run(["git", "-c", header, *args], env=env, check=True)
+
+
 if IN_COLAB:
     repo = "/content/sbu-project"
     if os.path.exists(repo):
-        subprocess.run(["git", "-C", repo, "pull", "--ff-only"], check=True)
+        git("-C", repo, "pull", "--ff-only")
     else:
-        subprocess.run(["git", "clone", "__REPO_URL__", repo], check=True)
+        git("clone", "__REPO_URL__", repo)
     # Keeps Colab's own torch/numpy; installs only the missing packages
     subprocess.run(
         [sys.executable, "-m", "pip", "install", "-q", "-r",
@@ -467,18 +498,8 @@ if IN_COLAB:
         check=True,
     )
     os.chdir(f"{repo}/notebooks")
-    # API key: Colab secret (key icon in the browser sidebar), else prompt
-    if not os.environ.get("OPENROUTER_API_KEY"):
-        try:
-            from google.colab import userdata
-
-            os.environ["OPENROUTER_API_KEY"] = userdata.get("OPENROUTER_API_KEY")
-        except Exception:
-            from getpass import getpass
-
-            key = getpass("OPENROUTER_API_KEY (Enter = default embeddings): ")
-            if key:
-                os.environ["OPENROUTER_API_KEY"] = key""".replace(
+    # Empty answer = Chroma's local default embeddings (judge calls need a key)
+    secret("OPENROUTER_API_KEY", "OPENROUTER_API_KEY (Enter = default embeddings): ")""".replace(
     "__REPO_URL__", REPO_URL
 )
 
