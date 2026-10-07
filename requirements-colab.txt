@@ -10,7 +10,9 @@ chromadb==0.5.12
 posthog>=2.4,<6
 rank-bm25==0.2.2
 python-dotenv
-openai>=1.51.2
+# chromadb 0.5.x detects the client by version prefix "1."; openai 2.x
+# (Colab's default) sends it down the removed pre-1.0 API
+openai>=1.51.2,<2
 scikit-learn
 datasets
 networkx
