@@ -176,6 +176,7 @@ def build_parameter_unlearner(cfg: SBUConfig, model) -> ParameterUnlearner:
         device=resolve_device(),
         reference_device=cfg.reference.device,
         checkpoint_dir=run_dir,
+        gradient_accumulation_steps=p.gradient_accumulation_steps,
     )
 
 
@@ -189,7 +190,12 @@ def build_dataloader(
         [{"question": r["question"]} for r in forget],
         max_length=cfg.model.max_length,
     )
-    return create_dataloader(dataset, batch_size=cfg.parameter.batch_size)
+    return create_dataloader(
+        dataset,
+        batch_size=cfg.parameter.batch_size,
+        forget_per_batch=cfg.parameter.forget_per_batch,
+        seed=cfg.data.seed,
+    )
 
 
 # ─── Memory ─────────────────────────────────────────────────────────

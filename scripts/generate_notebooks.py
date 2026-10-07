@@ -783,8 +783,9 @@ ID. The test split is the dataset's labelled held-out split."""),
 
 Memory unlearning (blocklist, dependency closure, deletion, audit) runs to
 completion first; only then does parameter unlearning train LoRA adapters on
-`L = CE(retain) + λ_F · T² · KL(student ‖ reference)` over mixed batches.
-The 4-bit base weights stay frozen."""),
+`L = CE(retain) + λ_F · T² · KL(student ‖ reference)`. Every batch holds
+retain AND forget samples (1 + 1 on a T4); gradients are accumulated over
+4 batches per update. The 4-bit base weights stay frozen."""),
         code(SBU_CELL),
         code(RETRIEVAL_CELL),
         md("## 6. Evaluate after unlearning"),

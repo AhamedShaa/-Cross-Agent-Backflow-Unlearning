@@ -93,7 +93,9 @@ class ParameterConfig:
     temperature: float = 2.0  # softmax temperature T
     learning_rate: float = 1.0e-4  # LoRA rate (Biderman et al. 2024)
     epochs: int = 3
-    batch_size: int = 2
+    batch_size: int = 2  # sequences per forward pass (GPU memory)
+    forget_per_batch: int = 1  # forget samples in every batch; the rest retain
+    gradient_accumulation_steps: int = 4  # effective batch = batch_size x this
     entropy_fallback: bool = True  # use -H(p) when the KL is NaN/inf
     gradient_checkpointing: bool = True  # trade compute for activation memory
     # Root folder for per-run checkpoints (adapters + optimizer, every epoch);
@@ -197,6 +199,10 @@ class SBUConfig:
             errors.append(f"data.dataset must be one of {DATASETS}")
         if self.parameter.temperature <= 0:
             errors.append("parameter.temperature must be > 0")
+        if not 1 <= self.parameter.forget_per_batch < self.parameter.batch_size:
+            errors.append("parameter.forget_per_batch must be in [1, batch_size)")
+        if self.parameter.gradient_accumulation_steps < 1:
+            errors.append("parameter.gradient_accumulation_steps must be >= 1")
         if self.parameter.lambda_f < 0:
             errors.append("parameter.lambda_f must be >= 0")
         if self.memory.semantic_weight < 0 or self.memory.keyword_weight < 0:

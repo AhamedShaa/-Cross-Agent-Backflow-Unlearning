@@ -146,6 +146,7 @@ Lint and format with `make lint` / `make format` (black + ruff). `uv run pre-com
 | semantic_weight | 0.7 | Hybrid search: semantic component |
 | keyword_weight | 0.3 | Hybrid search: keyword component |
 | LoRA r / alpha | 16 / 32 | Adapter rank and scaling (alpha = 2r) |
+| batch / accumulation | 2 (1 retain + 1 forget) / 4 | Effective batch 8 |
 | learning_rate | 1e-4 | AdamW on the LoRA adapters |
 
 ## Baselines (planned, not implemented yet)

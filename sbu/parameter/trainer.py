@@ -86,6 +86,7 @@ class ParameterUnlearner:
         device: str = "cuda",
         reference_device: str | None = None,
         checkpoint_dir: str | Path | None = None,
+        gradient_accumulation_steps: int = 1,
     ):
         """
         Args:
@@ -110,15 +111,21 @@ class ParameterUnlearner:
                               (None = the student's first device)
             checkpoint_dir:   where to save a checkpoint after every epoch
                               and resume from (None = no checkpoints)
+            gradient_accumulation_steps: batches whose gradients are summed
+                              before each optimizer update (effective batch =
+                              batch size x this; memory stays one batch)
         """
         if reference_mode not in REFERENCE_MODES:
             raise ValueError(f"reference_mode must be one of {REFERENCE_MODES}")
+        if gradient_accumulation_steps < 1:
+            raise ValueError("gradient_accumulation_steps must be >= 1")
 
         self.lambda_f = lambda_f
         self.temperature = temperature
         self.entropy_fallback = entropy_fallback
         self.reference_mode = reference_mode
         self.checkpoint_dir = Path(checkpoint_dir) if checkpoint_dir else None
+        self.gradient_accumulation_steps = gradient_accumulation_steps
 
         # Student model (the one we are modifying). A model dispatched with
         # device_map (always the case for 4-bit) must not be moved with .to().
@@ -177,21 +184,20 @@ class ParameterUnlearner:
 
     def train_step(self, batch: dict) -> dict:
         """
-        One training step on a mixed batch.
+        Forward + backward on one mixed batch. Gradients ACCUMULATE: the
+        optimizer update happens in unlearn(), every
+        gradient_accumulation_steps batches.
 
         Steps:
           1. Split into retain and forget sub-batches
           2. Compute retain logits → CE loss
           3. Compute forget logits from student AND reference → KL loss
           4. Combine: L = L_CE + λ_F * L_KL
-          5. Backpropagate
-          6. Update student weights
+          5. Backpropagate L / gradient_accumulation_steps
 
         Returns:
-            loss_dict with breakdown for logging
+            loss_dict with breakdown for logging (the unscaled loss)
         """
-        self.optimizer.zero_grad()
-
         retain_batch, forget_batch = split_batch(batch)
 
         # --- Retain forward pass ---
@@ -225,11 +231,15 @@ class ParameterUnlearner:
             forget_attention_mask=forget_mask,
         )
 
-        # --- Backpropagate and update ---
-        total_loss.backward()
-        self.optimizer.step()
+        # --- Backpropagate (scaled: the update averages accumulated batches) ---
+        (total_loss / self.gradient_accumulation_steps).backward()
 
         return loss_dict
+
+    def _update(self) -> None:
+        """Apply the accumulated gradients and clear them."""
+        self.optimizer.step()
+        self.optimizer.zero_grad()
 
     def _save_checkpoint(self, epochs_done: int, history: list[dict]) -> None:
         """
@@ -305,8 +315,10 @@ class ParameterUnlearner:
         for epoch in range(start, epochs):
             epoch_losses = []
 
-            for batch in dataloader:
+            for i, batch in enumerate(dataloader, start=1):
                 loss_dict = self.train_step(batch)
+                if i % self.gradient_accumulation_steps == 0:
+                    self._update()
                 history.append(loss_dict)
                 epoch_losses.append(loss_dict["total"])
                 global_step += 1
@@ -324,6 +336,8 @@ class ParameterUnlearner:
                         f"Fallback: {fb}"
                     )
 
+            if len(epoch_losses) % self.gradient_accumulation_steps:
+                self._update()  # leftover batches: no gradient crosses an epoch
             avg_epoch_loss = sum(epoch_losses) / len(epoch_losses)
             print(f"Epoch {epoch+1}/{epochs} | " f"Avg Loss: {avg_epoch_loss:.4f}")
             if self.checkpoint_dir:

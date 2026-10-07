@@ -46,6 +46,9 @@ def test_unknown_section_rejected():
         ({"quantization": {"bnb_quant_type": "int4"}}, "bnb_quant_type"),
         ({"quantization": {"bnb_compute_dtype": "int8"}}, "bnb_compute_dtype"),
         ({"lora": {"r": 0}}, "lora.r"),
+        ({"parameter": {"forget_per_batch": 0}}, "forget_per_batch"),
+        ({"parameter": {"forget_per_batch": 2}}, "forget_per_batch"),
+        ({"parameter": {"gradient_accumulation_steps": 0}}, "accumulation"),
     ],
 )
 def test_invalid_values_rejected(raw, message):
@@ -160,7 +163,10 @@ def test_missing_data_explains_how_to_download(tmp_path):
 
 def test_dataloader_from_config():
     cfg = config_from_dict(
-        {"model": {"max_length": 12}, "parameter": {"batch_size": 3}}
+        {
+            "model": {"max_length": 12},
+            "parameter": {"batch_size": 3, "forget_per_batch": 2},
+        }
     )
     retain = [{"question": "what is x", "answer": "y"}]
     forget = [{"question": "forget me"}, {"question": "and me"}]

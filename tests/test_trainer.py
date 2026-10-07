@@ -45,7 +45,7 @@ def _mixed_dataset():
 
 
 def _loader():
-    return create_dataloader(_mixed_dataset(), batch_size=4, shuffle=False)
+    return create_dataloader(_mixed_dataset(), batch_size=4, forget_per_batch=2)
 
 
 def test_only_lora_adapters_are_trainable_and_optimized():
@@ -212,3 +212,53 @@ def test_no_checkpoint_dir_writes_nothing(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     _unlearner().unlearn(_loader(), epochs=1)
     assert list(tmp_path.iterdir()) == []
+
+
+# ─── Gradient accumulation ──────────────────────────────────────────
+
+
+def _repeat_loader(n_batches):
+    return [next(iter(_loader())) for _ in range(n_batches)]
+
+
+def _count_updates(unlearner):
+    updates = []
+    step = unlearner.optimizer.step
+    unlearner.optimizer.step = lambda: updates.append(1) or step()
+    return updates
+
+
+@pytest.mark.parametrize("n_batches, expected", [(4, 2), (3, 2), (1, 1)])
+def test_updates_every_accumulation_window_and_at_epoch_end(n_batches, expected):
+    unlearner = _unlearner(gradient_accumulation_steps=2)
+    updates = _count_updates(unlearner)
+    unlearner.unlearn(_repeat_loader(n_batches), epochs=1)
+    assert len(updates) == expected
+    # Nothing left over to leak into the next epoch or a checkpoint
+    assert all(
+        p.grad is None or not p.grad.any() for p in unlearner.student.parameters()
+    )
+
+
+def test_accumulated_gradient_is_the_average_over_batches():
+    def unlearner(**kwargs):
+        # No LoRA dropout: both runs must compute identical gradients
+        lora = default_lora_config(r=4, dropout=0.0)
+        return ParameterUnlearner(tiny_qwen2(), lora, device="cpu", **kwargs)
+
+    batch = next(iter(_loader()))
+    single = unlearner()
+    single.train_step(batch)
+    accumulated = unlearner(gradient_accumulation_steps=2)
+    accumulated.train_step(batch)
+    accumulated.train_step(batch)
+    for a, b in zip(
+        single.student.parameters(), accumulated.student.parameters(), strict=True
+    ):
+        if a.grad is not None:
+            torch.testing.assert_close(a.grad, b.grad)
+
+
+def test_invalid_accumulation_rejected():
+    with pytest.raises(ValueError, match="gradient_accumulation_steps"):
+        _unlearner(gradient_accumulation_steps=0)

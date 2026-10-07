@@ -21,8 +21,10 @@ Paper reference: Section 3.2.2
    with a factor flag."
 """
 
+import math
+
 import torch
-from torch.utils.data import DataLoader, Dataset
+from torch.utils.data import DataLoader, Dataset, Sampler
 
 
 def format_qa_text(question: str, answer: str) -> str:
@@ -146,13 +148,66 @@ def prepare_data(
     return UnlearningDataset(retain_enc, forget_enc)
 
 
+class MixedBatchSampler(Sampler[list[int]]):
+    """
+    Batches of UnlearningDataset indices that ALWAYS hold both kinds:
+    (batch_size - forget_per_batch) retain + forget_per_batch forget samples.
+
+    A plain shuffle cannot guarantee that: with 500 retain + 100 forget and
+    batch size 2, ~70% of random batches have no forget sample at all.
+
+    One epoch is one shuffled pass over the retain set. The forget set is
+    smaller, so it is cycled (reshuffled on every pass): at 500 retain and
+    100 forget with 1 + 1 per batch, each forget sample appears ~5x per epoch.
+    Every epoch draws a new order; the same seed gives the same orders.
+    """
+
+    def __init__(
+        self,
+        n_retain: int,
+        n_forget: int,
+        batch_size: int,
+        forget_per_batch: int,
+        seed: int = 0,
+    ):
+        if not 1 <= forget_per_batch < batch_size:
+            raise ValueError("need 1 <= forget_per_batch < batch_size")
+        if n_retain < 1 or n_forget < 1:
+            raise ValueError("need at least one retain and one forget sample")
+        self.n_retain = n_retain
+        self.n_forget = n_forget
+        self.forget_per_batch = forget_per_batch
+        self.retain_per_batch = batch_size - forget_per_batch
+        self.generator = torch.Generator().manual_seed(seed)
+
+    def __len__(self) -> int:
+        return math.ceil(self.n_retain / self.retain_per_batch)
+
+    def _forget_stream(self):
+        """Forget indices (offset by n_retain), reshuffled on every pass."""
+        while True:
+            for i in torch.randperm(self.n_forget, generator=self.generator):
+                yield self.n_retain + int(i)
+
+    def __iter__(self):
+        retain = torch.randperm(self.n_retain, generator=self.generator).tolist()
+        forget = self._forget_stream()
+        for start in range(0, self.n_retain, self.retain_per_batch):
+            batch = retain[start : start + self.retain_per_batch]
+            yield batch + [next(forget) for _ in range(self.forget_per_batch)]
+
+
 def create_dataloader(
     dataset: UnlearningDataset,
-    batch_size: int = 4,
-    shuffle: bool = True,
+    batch_size: int = 2,
+    forget_per_batch: int = 1,
+    seed: int = 0,
 ) -> DataLoader:
-    """Create a DataLoader from the UnlearningDataset."""
-    return DataLoader(dataset, batch_size=batch_size, shuffle=shuffle)
+    """DataLoader whose every batch mixes retain and forget samples."""
+    sampler = MixedBatchSampler(
+        dataset.n_retain, dataset.n_forget, batch_size, forget_per_batch, seed
+    )
+    return DataLoader(dataset, batch_sampler=sampler)
 
 
 def split_batch(batch: dict) -> tuple[dict, dict]:

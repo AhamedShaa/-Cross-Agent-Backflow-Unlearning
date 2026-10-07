@@ -23,7 +23,9 @@ parameter:
   temperature: 2.0
   learning_rate: 1.0e-4    # LoRA: ~10x the usual full fine-tuning rate
   epochs: 3
-  batch_size: 2            # 4 fits on L4/A100
+  batch_size: 2            # sequences per step: the T4 memory limit (4 fits on L4/A100)
+  forget_per_batch: 1      # every batch = 1 retain + 1 forget (paper: mixed batches)
+  gradient_accumulation_steps: 4   # update every 4 batches: effective batch 8
   entropy_fallback: true
   gradient_checkpointing: true
   # Adapters + optimizer saved every epoch; an interrupted run resumes and a

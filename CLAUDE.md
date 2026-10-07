@@ -38,7 +38,7 @@ sbu-project/
 │   │   └── fact_leak_detector.py  # Embedding + LLM-judge leak detection per channel
 │   └── parameter/
 │       ├── losses.py           # KL-to-random + CE + entropy fallback (paper Eq. 3)
-│       ├── data.py             # Mixed-batch dataset (retain + forget interleaved)
+│       ├── data.py             # Dataset + MixedBatchSampler (every batch: retain + forget)
 │       ├── lora_utils.py       # LoraConfig (all attention + MLP projections, alpha = 2r)
 │       └── trainer.py          # LoRA student vs. frozen random/uniform reference
 ├── notebooks/                  # 8 Jupyter notebooks (primary entry points)
@@ -88,6 +88,8 @@ Without a key, `MemoryStore` will raise at construction. The notebooks fall back
 | `keyword_weight` | 0.3 | Hybrid search: BM25 keyword component |
 | `lora.r` / `lora.alpha` | 16 / 32 | LoRA rank and scaling (alpha = 2r) |
 | `learning_rate` | 1e-4 | AdamW on the LoRA adapters |
+| `batch_size` / `forget_per_batch` | 2 / 1 | Each batch = 1 retain + 1 forget (T4 memory limit) |
+| `gradient_accumulation_steps` | 4 | Effective batch 8 per optimizer update |
 
 ## Setup commands (in order)
 
@@ -136,6 +138,7 @@ Every model, hardware and hyperparameter setting lives in one YAML file; source 
 - The parameter pathway is **QLoRA**: the student's base weights are loaded in 4-bit (`quantization`) and frozen; `get_peft_model` attaches LoRA adapters (`lora` section) and only they train. Full fine-tuning is not supported.
 - `reference.mode: uniform` (default) uses a uniform KL target and loads no reference model. `random` builds a frozen, randomly initialised model with `AutoModelForCausalLM.from_config` (never quantized, never given adapters): ~16 GB extra for 8B, so A100 only.
 - `model.dtype: auto` (the unquantized embeddings, norms and lm_head) resolves to bfloat16 on GPUs with native bf16 (L4, A100) and to float32 otherwise (T4, CPU); `quantization.bnb_compute_dtype: auto` resolves to bfloat16 or float16.
+- Batching: `MixedBatchSampler` puts `forget_per_batch` forget samples in EVERY batch (a plain shuffle of 500 retain + 100 forget left ~70% of size-2 batches without one). An epoch is one pass over the retain set; the forget set is cycled. Gradients accumulate over `gradient_accumulation_steps` batches, with a final update at each epoch end.
 - Checkpoints: `parameter.checkpoint_dir` (Colab config: `outputs/checkpoints`; notebooks switch to Google Drive when it mounts) holds one folder per run, `<dataset>_<hash of every training-relevant setting>` with a `run.json`. The trainer saves adapters + optimizer + loss history to `last/` after every epoch; `unlearn()` resumes from it, or skips training when the run already finished. Only `parameter.epochs` may change for a run to continue.
 - Multi-agent (notebook 08): the model is loaded once; the Coordinator generates with the unlearning adapters on, the Worker with them off (`peft` `disable_adapter()`), i.e. from the never-unlearned base.
 - Unknown config keys raise, so typos fail loudly.
