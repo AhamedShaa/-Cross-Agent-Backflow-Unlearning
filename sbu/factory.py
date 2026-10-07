@@ -66,6 +66,18 @@ def resolve_dtype(name: str, auto_fallback: torch.dtype = torch.float32) -> torc
     }[name]
 
 
+def student_dtype(cfg: SBUConfig) -> torch.dtype:
+    """
+    dtype of the modules that stay unquantized (embeddings, norms, lm_head).
+    With a 4-bit base, "auto" falls back to float16 rather than float32 on
+    GPUs without bf16 (T4): the 8B model's embeddings + lm_head take ~2.5 GB
+    instead of ~5 GB. Training stays stable: the LoRA adapters are float32
+    and the losses compute in float32.
+    """
+    fallback = torch.float16 if cfg.quantization.student_4bit else torch.float32
+    return resolve_dtype(cfg.model.dtype, auto_fallback=fallback)
+
+
 def load_model_and_tokenizer(cfg: SBUConfig):
     """Load the pretrained student model and its tokenizer from the config."""
     from transformers import AutoModelForCausalLM, AutoTokenizer, BitsAndBytesConfig
@@ -90,11 +102,13 @@ def load_model_and_tokenizer(cfg: SBUConfig):
             ),
             bnb_4bit_use_double_quant=q.bnb_double_quant,
         )
-        device_map = device_map or "auto"
+        # The whole model on the one GPU: a shortage then fails as a plain
+        # CUDA out-of-memory error, not as a CPU-offload error from "auto"
+        device_map = device_map or {"": 0}
 
     model = AutoModelForCausalLM.from_pretrained(
         cfg.model.name,
-        dtype=resolve_dtype(cfg.model.dtype),
+        dtype=student_dtype(cfg),
         device_map=device_map,
         quantization_config=quantization_config,
         trust_remote_code=cfg.model.trust_remote_code,

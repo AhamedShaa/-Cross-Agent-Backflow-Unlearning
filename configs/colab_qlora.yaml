@@ -1,16 +1,16 @@
 # II-Medical-8B with QLoRA on one Google Colab GPU (T4 15 GB, L4 24 GB or
 # A100 40 GB). Used by every experiment notebook (03-05 and 08).
 #
-# The student's base weights are frozen in 4-bit (~6 GB); only LoRA adapters
-# (~45M params, float32) and their Adam states train. The uniform KL target
-# needs no reference model. "auto" dtypes pick bfloat16 on L4/A100 and fall
-# back on T4 (no native bf16): float32 for the unquantized modules, float16
-# for the 4-bit matmuls.
+# The student's base weights are frozen in 4-bit; only LoRA adapters (~45M
+# params, float32) and their Adam states train. The uniform KL target needs
+# no reference model. "auto" dtypes pick bfloat16 on L4/A100 and float16 on
+# the T4 (no native bf16), for both the unquantized modules (embeddings,
+# norms, lm_head) and the 4-bit matmuls: ~7.5 GB of GPU memory once loaded.
 
 model:
   name: "Intelligent-Internet/II-Medical-8B"   # Qwen3-8B based
   dtype: "auto"
-  device_map: "auto"
+  device_map: null         # null = the whole 4-bit model on the one GPU
   max_length: 448          # chat-formatted MedQA: p95 408 tokens; longer ones lose their start
   trust_remote_code: false
 

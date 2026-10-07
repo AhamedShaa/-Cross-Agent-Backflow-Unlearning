@@ -81,6 +81,17 @@ def test_auto_dtype_by_gpu_capability(monkeypatch):
     assert factory.resolve_dtype("auto", auto_fallback=torch.float16) == torch.bfloat16
 
 
+def test_student_dtype_float16_for_4bit_on_t4(monkeypatch):
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda: (7, 5))  # T4
+    four_bit = config_from_dict({"quantization": {"student_4bit": True}})
+    full = config_from_dict({"quantization": {"student_4bit": False}})
+    assert factory.student_dtype(four_bit) == torch.float16
+    assert factory.student_dtype(full) == torch.float32
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda: (8, 0))  # A100
+    assert factory.student_dtype(four_bit) == torch.bfloat16
+
+
 def test_memory_system_uses_config_values(fake_embeddings):
     cfg = config_from_dict(
         {"memory": {"top_k": 2, "semantic_weight": 0.5, "index_rebuild_threshold": 7}}

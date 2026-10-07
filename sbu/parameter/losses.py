@@ -60,7 +60,8 @@ def retain_loss(
     by one before comparison.
     """
     vocab_size = logits.shape[-1]
-    shift_logits = logits[:, :-1, :].reshape(-1, vocab_size)
+    # float32: stable softmax over the full vocabulary with fp16 logits
+    shift_logits = logits[:, :-1, :].reshape(-1, vocab_size).float()
     shift_labels = labels[:, 1:].reshape(-1)
 
     return F.cross_entropy(shift_logits, shift_labels, ignore_index=-100)

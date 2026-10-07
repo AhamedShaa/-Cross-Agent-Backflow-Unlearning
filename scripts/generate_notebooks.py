@@ -590,7 +590,18 @@ print(f"Forget set (D_F): {len(splits.forget)}")
 print(f"Retain set (D_R): {len(splits.retain)} (used in parameter training)")
 print(f"Test set:         {len(splits.test)}")"""
 
-MODEL_CELL = """model, tokenizer = factory.load_model_and_tokenizer(cfg)
+MODEL_CELL = """# Re-run safe: free a model loaded earlier in this kernel first (two 8B
+# copies do not fit on a T4). After a kernel restart, run this cell again:
+# GPU memory is per kernel, the download is cached on the runtime disk.
+if "model" in globals():
+    del model
+    gc.collect()
+    torch.cuda.empty_cache()
+if torch.cuda.is_available():
+    free, total = torch.cuda.mem_get_info()
+    print(f"GPU free before loading: {free / 1e9:.1f} / {total / 1e9:.1f} GB")
+
+model, tokenizer = factory.load_model_and_tokenizer(cfg)
 # Identity check: expect Intelligent-Internet/II-Medical-8B, Qwen3ForCausalLM
 print(f"Loaded {model.config._name_or_path} ({model.config.architectures[0]}): "
       f"{model.get_memory_footprint() / 1e9:.1f} GB of weights, dtype={model.dtype}")

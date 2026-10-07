@@ -70,9 +70,10 @@ DEFAULT_HEDGE_PHRASES = (
 class ModelConfig:
     name: str = "Intelligent-Internet/II-Medical-8B"  # Qwen3-8B based
     # dtype of the modules that stay unquantized (embeddings, norms, lm_head).
-    # auto: bfloat16 on GPUs with native bf16 support, otherwise float32.
+    # auto: bfloat16 on GPUs with native bf16 support, otherwise float16 with
+    # a 4-bit base (factory.student_dtype) and float32 without.
     dtype: str = "auto"
-    device_map: str | None = None  # None = one device ("auto" when 4-bit)
+    device_map: str | None = None  # None = one device (GPU 0 when 4-bit)
     max_length: int = 448  # chat-formatted MedQA: p95 408, p99 517 tokens
     trust_remote_code: bool = False
 
