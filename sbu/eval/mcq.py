@@ -2,16 +2,20 @@
 Multiple-choice evaluation (MedQA, MedMCQA)
 ============================================
 
-Scores each question by the model's next-token log-probability of the
-option letters, the standard MCQ protocol (no text generation/parsing):
+The protocol of the II-Medical-8B model card: the model reasons step by
+step and writes its final answer as \\boxed{X}.
 
-  1. Prompt: "Question: {q}\\nA. {a}\\nB. {b}\\nC. {c}\\nD. {d}\\nAnswer:"
-  2. Forward pass; take the logits at the last real token of the prompt
-  3. Compare log p(" A"), log p(" B"), log p(" C"), log p(" D")
-  4. The argmax is the model's answer
+  1. Prompt (inside the model's chat template):
+       "{question}\\n\\nA. ...\\nB. ...\\nC. ...\\nD. ...\\n\\n
+        Please reason step by step, and put your final answer (the option
+        letter only) within \\boxed{}."
+  2. Generate (sampling settings from the config; <think> blocks stripped)
+  3. The answer is the letter in the LAST \\boxed{...} of the response
+  4. No \\boxed{A-D} (e.g. generation cut off mid-reasoning) = wrong, and
+     counted separately as "no answer"
 
-If an option letter is not a single token for the tokenizer, each letter is
-instead scored by the summed log-probability of its tokens (teacher forced).
+The same prompt is the user turn of the parameter-unlearning samples
+(sbu.factory.user_prompt), so training and evaluation see one format.
 
 Records use the normalised schema written by scripts/download_data.py:
   {"id", "question", "options": {"A".."D"}, "answer_idx": "A".."D", "answer"}
@@ -19,116 +23,72 @@ Records use the normalised schema written by scripts/download_data.py:
 
 from __future__ import annotations
 
-import torch
-import torch.nn.functional as F
+import re
+
+from .judge import generate_answers
 
 LETTERS = ("A", "B", "C", "D")
 
+INSTRUCTION = (
+    "Please reason step by step, and put your final answer "
+    "(the option letter only) within \\boxed{}."
+)
+
+# \boxed{B}, \boxed{ B }, \boxed{\text{B}}, \boxed{B. Metformin}
+BOXED_LETTER = re.compile(r"\\boxed\{\s*(?:\\text\{\s*)?([A-Z])\b")
+
 
 def format_mcq_prompt(record: dict) -> str:
-    """Build the MCQ prompt for one normalised record."""
-    lines = [f"Question: {record['question']}"]
-    for letter in LETTERS:
-        lines.append(f"{letter}. {record['options'][letter]}")
-    lines.append("Answer:")
-    return "\n".join(lines)
+    """The user prompt for one normalised MCQ record."""
+    options = "\n".join(f"{letter}. {record['options'][letter]}" for letter in LETTERS)
+    return f"{record['question']}\n\n{options}\n\n{INSTRUCTION}"
 
 
-def letter_token_ids(tokenizer) -> dict[str, list[int]]:
-    """Token IDs of " A".." D" (leading space, as they follow "Answer:")."""
-    return {
-        letter: tokenizer.encode(f" {letter}", add_special_tokens=False)
-        for letter in LETTERS
-    }
+def parse_boxed_letter(response: str) -> str | None:
+    """Option letter in the last \\boxed{...}; None if there is no A-D answer."""
+    matches = BOXED_LETTER.findall(response)
+    if not matches or matches[-1] not in LETTERS:
+        return None
+    return matches[-1]
 
 
-def _model_device(model) -> torch.device:
-    return next(model.parameters()).device
-
-
-@torch.no_grad()
-def _single_token_scores(model, tokenizer, prompts, ids, batch_size):
-    """(n, 4) log-probs of the single-token letters after each prompt."""
-    letter_ids = torch.tensor([ids[letter][0] for letter in LETTERS])
-    device = _model_device(model)
-    scores = []
-    for start in range(0, len(prompts), batch_size):
-        enc = tokenizer(
-            prompts[start : start + batch_size], return_tensors="pt", padding=True
-        ).to(device)
-        logits = model(**enc).logits
-        # Last real token per row (works for right padding)
-        last = enc["attention_mask"].sum(dim=1) - 1
-        last_logits = logits[torch.arange(logits.shape[0], device=device), last]
-        log_probs = F.log_softmax(last_logits.float(), dim=-1)
-        scores.append(log_probs[:, letter_ids.to(device)].cpu())
-    return torch.cat(scores)
-
-
-@torch.no_grad()
-def _multi_token_scores(model, tokenizer, prompts, ids):
-    """(n, 4) summed log-probs of each letter's tokens, teacher forced."""
-    device = _model_device(model)
-    rows = []
-    for prompt in prompts:
-        prompt_ids = tokenizer.encode(prompt)
-        row = []
-        for letter in LETTERS:
-            cont = ids[letter]
-            input_ids = torch.tensor([prompt_ids + cont], device=device)
-            log_probs = F.log_softmax(model(input_ids=input_ids).logits.float(), -1)
-            # Token t is predicted by the logits at position t-1
-            positions = range(len(prompt_ids) - 1, len(prompt_ids) + len(cont) - 1)
-            row.append(
-                sum(
-                    log_probs[0, pos, tok].item()
-                    for pos, tok in zip(positions, cont, strict=True)
-                )
-            )
-        rows.append(row)
-    return torch.tensor(rows)
-
-
-@torch.no_grad()
-def evaluate_mcq(model, tokenizer, records: list[dict], batch_size: int = 8) -> dict:
+def evaluate_mcq(
+    model,
+    tokenizer,
+    records: list[dict],
+    batch_size: int = 8,
+    max_new_tokens: int = 2048,
+    temperature: float = 0.6,
+    top_p: float = 0.9,
+) -> dict:
     """
-    Accuracy of the model on normalised MCQ records.
+    Accuracy of the model on normalised MCQ records (reasoning + \\boxed{}).
 
     Returns:
-        {"accuracy": float, "n": int, "correct": int,
-         "predictions": [{"id", "pred", "gold", "correct", "scores"}, ...]}
+        {"accuracy": float, "n": int, "correct": int, "no_answer": int,
+         "predictions": [{"id", "pred", "gold", "correct", "response"}, ...]}
     """
     if not records:
         raise ValueError("evaluate_mcq needs at least one record")
-    if tokenizer.pad_token is None:
-        tokenizer.pad_token = tokenizer.eos_token
-
-    was_training = model.training
-    model.eval()
-    padding_side = tokenizer.padding_side
-    tokenizer.padding_side = "right"
-    try:
-        prompts = [format_mcq_prompt(r) for r in records]
-        ids = letter_token_ids(tokenizer)
-        if all(len(v) == 1 for v in ids.values()):
-            scores = _single_token_scores(model, tokenizer, prompts, ids, batch_size)
-        else:
-            scores = _multi_token_scores(model, tokenizer, prompts, ids)
-    finally:
-        tokenizer.padding_side = padding_side
-        model.train(was_training)
-
+    responses = generate_answers(
+        model,
+        tokenizer,
+        [format_mcq_prompt(r) for r in records],
+        max_new_tokens=max_new_tokens,
+        batch_size=batch_size,
+        temperature=temperature,
+        top_p=top_p,
+    )
     predictions = []
-    for record, row in zip(records, scores, strict=True):
-        pred = LETTERS[int(row.argmax())]
-        gold = record["answer_idx"]
+    for record, response in zip(records, responses, strict=True):
+        pred = parse_boxed_letter(response)
         predictions.append(
             {
                 "id": record.get("id"),
                 "pred": pred,
-                "gold": gold,
-                "correct": pred == gold,
-                "scores": dict(zip(LETTERS, row.tolist(), strict=True)),
+                "gold": record["answer_idx"],
+                "correct": pred == record["answer_idx"],
+                "response": response,
             }
         )
     correct = sum(p["correct"] for p in predictions)
@@ -136,5 +96,6 @@ def evaluate_mcq(model, tokenizer, records: list[dict], batch_size: int = 8) -> 
         "accuracy": correct / len(predictions),
         "n": len(predictions),
         "correct": correct,
+        "no_answer": sum(p["pred"] is None for p in predictions),
         "predictions": predictions,
     }

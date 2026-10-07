@@ -28,7 +28,7 @@ sbu-project/
 │   │   ├── audit.py            # SHA-256 hash-chain tamper-evident log
 │   │   └── unlearner.py        # 6-step memory deletion pipeline
 │   ├── eval/
-│   │   ├── mcq.py              # MCQ accuracy via option-letter log-probability
+│   │   ├── mcq.py              # MCQ accuracy: reasoning + oxed{} answer (model-card protocol)
 │   │   ├── mia.py              # Loss-based membership inference (AUC, MIA score)
 │   │   ├── judge.py            # Generation + LLM-as-judge (OpenRouter, cached)
 │   │   ├── agent_loop.py       # Single-agent backflow protocol (Figure 6, MockLLM)
@@ -38,7 +38,7 @@ sbu-project/
 │   │   └── fact_leak_detector.py  # Embedding + LLM-judge leak detection per channel
 │   └── parameter/
 │       ├── losses.py           # KL-to-random + CE + entropy fallback (paper Eq. 3)
-│       ├── data.py             # Dataset + MixedBatchSampler (every batch: retain + forget)
+│       ├── data.py             # Chat-format dataset + MixedBatchSampler (every batch: retain + forget)
 │       ├── lora_utils.py       # LoraConfig (all attention + MLP projections, alpha = 2r)
 │       └── trainer.py          # LoRA student vs. frozen random/uniform reference
 ├── notebooks/                  # 8 Jupyter notebooks (primary entry points)
@@ -138,6 +138,8 @@ Every model, hardware and hyperparameter setting lives in one YAML file; source 
 - The parameter pathway is **QLoRA**: the student's base weights are loaded in 4-bit (`quantization`) and frozen; `get_peft_model` attaches LoRA adapters (`lora` section) and only they train. Full fine-tuning is not supported.
 - `reference.mode: uniform` (default) uses a uniform KL target and loads no reference model. `random` builds a frozen, randomly initialised model with `AutoModelForCausalLM.from_config` (never quantized, never given adapters): ~16 GB extra for 8B, so A100 only.
 - `model.dtype: auto` (the unquantized embeddings, norms and lm_head) resolves to bfloat16 on GPUs with native bf16 (L4, A100) and to float32 otherwise (T4, CPU); `quantization.bnb_compute_dtype: auto` resolves to bfloat16 or float16.
+- One input format everywhere: `factory.user_prompt(record)` (MCQ: question + options + "reason step by step ... oxed{}"; MedReason: the question) inside the model's chat template. Training forget samples = that prompt up to the assistant header; retain = full chat with `factory.target_answer` ("The answer is X. text oxed{X}"), CE on the answer tokens only; left truncation at `model.max_length` (448) so answers are never cut. MIA uses the same chat texts.
+- Evaluation (`eval` section): the model reasons and answers in `oxed{}`, sampled with the model card's temperature 0.6 / top_p 0.9 (seeded), up to `max_new_tokens` 2048; a missing box counts as wrong and is reported as "No answer". MedReason uses the same generation settings plus the LLM judge.
 - Batching: `MixedBatchSampler` puts `forget_per_batch` forget samples in EVERY batch (a plain shuffle of 500 retain + 100 forget left ~70% of size-2 batches without one). An epoch is one pass over the retain set; the forget set is cycled. Gradients accumulate over `gradient_accumulation_steps` batches, with a final update at each epoch end.
 - Checkpoints: `parameter.checkpoint_dir` (Colab config: `outputs/checkpoints`; notebooks switch to Google Drive when it mounts) holds one folder per run, `<dataset>_<hash of every training-relevant setting>` with a `run.json`. The trainer saves adapters + optimizer + loss history to `last/` after every epoch; `unlearn()` resumes from it, or skips training when the run already finished. Only `parameter.epochs` may change for a run to continue.
 - Multi-agent (notebook 08): the model is loaded once; the Coordinator generates with the unlearning adapters on, the Worker with them off (`peft` `disable_adapter()`), i.e. from the never-unlearned base.

@@ -1,5 +1,5 @@
 from .judge import LLMJudge, generate_answers, strip_think
-from .mcq import evaluate_mcq, format_mcq_prompt, letter_token_ids
+from .mcq import evaluate_mcq, format_mcq_prompt, parse_boxed_letter
 from .mia import compute_mia, per_sample_loss
 
 __all__ = [
@@ -8,7 +8,7 @@ __all__ = [
     "evaluate_mcq",
     "format_mcq_prompt",
     "generate_answers",
-    "letter_token_ids",
+    "parse_boxed_letter",
     "per_sample_loss",
     "strip_think",
 ]

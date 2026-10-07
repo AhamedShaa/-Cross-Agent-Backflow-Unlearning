@@ -10,30 +10,65 @@ from sbu.parameter.data import (
 
 
 class TinyTokenizer:
-    """Minimal stand-in for a HF tokenizer (right padding, no pad token)."""
+    """
+    Minimal stand-in for a HF chat tokenizer: one token per word (id = word
+    length + 1), padding/truncation sides honoured, no pad token at first.
+    Chat template: "<user> {prompt} <assistant> [{answer} <end>]".
+    """
 
     eos_token = "<eos>"
     pad_token = None
     pad_id = 0
 
-    def __call__(self, texts, padding, truncation, max_length, return_tensors):
+    def __init__(self):
+        self.padding_side = "right"
+        self.truncation_side = "right"
+
+    def apply_chat_template(self, messages, tokenize, add_generation_prompt=False):
+        text = f"<user> {messages[0]['content']} <assistant>"
+        if len(messages) > 1:
+            text += f" {messages[1]['content']} <end>"
+        return text
+
+    def __call__(
+        self,
+        texts,
+        padding,
+        truncation,
+        max_length=None,
+        return_tensors=None,
+        add_special_tokens=True,
+    ):
         ids, mask = [], []
         for text in texts:
-            toks = [len(w) + 1 for w in text.split()][:max_length]
-            pad = max_length - len(toks)
-            ids.append(toks + [self.pad_id] * pad)
-            mask.append([1] * len(toks) + [0] * pad)
+            toks = [len(w) + 1 for w in text.split()]
+            if truncation and len(toks) > max_length:
+                keep_end = self.truncation_side == "left"
+                toks = toks[-max_length:] if keep_end else toks[:max_length]
+            if padding != "max_length":
+                ids.append(toks)
+                continue
+            pad = [self.pad_id] * (max_length - len(toks))
+            right = self.padding_side == "right"
+            ids.append(toks + pad if right else pad + toks)
+            ones, zeros = [1] * len(toks), [0] * len(pad)
+            mask.append(ones + zeros if right else zeros + ones)
+        if padding != "max_length":
+            return {"input_ids": ids}
         return {
             "input_ids": torch.tensor(ids),
             "attention_mask": torch.tensor(mask),
         }
 
 
-def _dataset():
+ANSWER = "the answer is y"  # 4 words -> 4 tokens, + "<end>" = 5 labelled
+
+
+def _dataset(max_length=12):
     tok = TinyTokenizer()
-    retain = [{"question": "what is x", "answer": "y"}]
-    forget = [{"question": "forget me"}, {"question": "and me too"}]
-    return tok, prepare_data(tok, retain, forget, max_length=12)
+    retain = [{"prompt": "what is x", "answer": ANSWER}]
+    forget = [{"prompt": "forget me"}, {"prompt": "and me too"}]
+    return tok, prepare_data(tok, retain, forget, max_length=max_length)
 
 
 def test_pad_token_guard():
@@ -41,18 +76,32 @@ def test_pad_token_guard():
     assert tok.pad_token == tok.eos_token
 
 
-def test_retain_padding_is_ignored_in_labels():
+def test_retain_labels_cover_only_the_answer():
     _, ds = _dataset()
     item = ds[0]
     assert not item["is_forget"]
-    assert (item["labels"][item["attention_mask"] == 0] == -100).all()
-    assert (item["labels"][item["attention_mask"] == 1] != -100).all()
+    real = int(item["attention_mask"].sum())  # "<user> what is x <assistant>" + 5
+    assert real == 10
+    labelled = (item["labels"] != -100).nonzero().flatten().tolist()
+    assert labelled == list(range(real - 5, real))  # answer + <end>, not the prompt
+    assert (item["labels"][labelled] == item["input_ids"][labelled]).all()
 
 
-def test_forget_items_have_no_targets():
+def test_forget_input_is_the_generation_prompt():
     _, ds = _dataset()
-    assert len(ds) == 3
-    assert ds[1]["is_forget"] and (ds[1]["labels"] == -100).all()
+    item = ds[1]
+    assert item["is_forget"] and (item["labels"] == -100).all()
+    real = item["input_ids"][item["attention_mask"] == 1].tolist()
+    # "<user> forget me <assistant>" -> 4 tokens, ends at the assistant header
+    assert real == [len(w) + 1 for w in "<user> forget me <assistant>".split()]
+
+
+def test_long_sample_loses_its_start_not_the_answer():
+    tok, ds = _dataset(max_length=7)
+    item = ds[0]
+    assert int(item["attention_mask"].sum()) == 7
+    assert int((item["labels"] != -100).sum()) == 5  # whole answer kept
+    assert (tok.padding_side, tok.truncation_side) == ("right", "right")  # restored
 
 
 def test_split_batch_partitions_mixed_batch():
@@ -62,6 +111,14 @@ def test_split_batch_partitions_mixed_batch():
     assert retain["input_ids"].shape[0] == 1
     assert forget["input_ids"].shape[0] == 2
     assert "labels" not in forget
+
+
+def test_split_batch_trims_unused_padding():
+    _, ds = _dataset(max_length=12)
+    batch = next(iter(create_dataloader(ds, batch_size=3, forget_per_batch=2)))
+    retain, forget = split_batch(batch)
+    assert retain["input_ids"].shape[1] == retain["labels"].shape[1] == 10
+    assert forget["input_ids"].shape[1] == 5  # "<user> and me too <assistant>"
 
 
 def _epochs(sampler, n=2):

@@ -113,6 +113,7 @@ class GenerateStub(torch.nn.Module):
 
     def generate(self, input_ids, attention_mask, max_new_tokens, do_sample, **kw):
         self.seen = {"do_sample": do_sample, "max_new_tokens": max_new_tokens}
+        self.sampling = {k: kw[k] for k in ("temperature", "top_p") if k in kw}
         extra = torch.tensor([self.continuation] * input_ids.shape[0])
         return torch.cat([input_ids, extra], dim=1)
 
@@ -124,4 +125,13 @@ def test_generate_answers_greedy_and_strips_think():
     answers = generate_answers(model, tok, ["q one", "a longer q two"], 8)
     assert answers == ["metformin", "metformin"]
     assert model.seen == {"do_sample": False, "max_new_tokens": 8}
+    assert model.sampling == {}
     assert tok.padding_side == "right"  # restored after left-padded generation
+
+
+def test_generate_answers_samples_when_temperature_is_set():
+    tok = ToyTokenizer()
+    model = GenerateStub(tok.encode("metformin"))
+    generate_answers(model, tok, ["q"], 8, temperature=0.6, top_p=0.9)
+    assert model.seen["do_sample"] is True
+    assert model.sampling == {"temperature": 0.6, "top_p": 0.9}

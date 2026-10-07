@@ -591,8 +591,9 @@ print(f"Retain set (D_R): {len(splits.retain)} (used in parameter training)")
 print(f"Test set:         {len(splits.test)}")"""
 
 MODEL_CELL = """model, tokenizer = factory.load_model_and_tokenizer(cfg)
-print(f"Loaded {cfg.model.name}: {model.get_memory_footprint() / 1e9:.1f} GB "
-      f"of weights, dtype={model.dtype}")
+# Identity check: expect Intelligent-Internet/II-Medical-8B, Qwen3ForCausalLM
+print(f"Loaded {model.config._name_or_path} ({model.config.architectures[0]}): "
+      f"{model.get_memory_footprint() / 1e9:.1f} GB of weights, dtype={model.dtype}")
 if torch.cuda.is_available():
     print(f"GPU memory allocated: {torch.cuda.memory_allocated() / 1e9:.1f} GB")"""
 
@@ -607,24 +608,40 @@ for i, record in enumerate(tqdm(splits.memory_pool, desc="Writing memory")):
 print(f"Memory store: {mem.store.count} entries")"""
 
 EVAL_MCQ_CELL = """from sbu.eval import compute_mia, evaluate_mcq, per_sample_loss
+from sbu.parameter.data import chat_example
 
 
-def qa_texts(records):
-    return [format_qa_text(r["question"], r["answer"]) for r in records]
+def mcq(model, records):
+    torch.manual_seed(cfg.data.seed)  # sampled generation, reproducible
+    return evaluate_mcq(
+        model, tokenizer, records,
+        batch_size=cfg.eval.batch_size,
+        max_new_tokens=cfg.eval.max_new_tokens,
+        temperature=cfg.eval.temperature,
+        top_p=cfg.eval.top_p,
+    )
+
+
+def mia_losses(model, records):
+    # The chat-formatted question + answer, as in parameter training
+    texts = [
+        chat_example(tokenizer, factory.user_prompt(r), factory.target_answer(r))
+        for r in records
+    ]
+    return per_sample_loss(model, tokenizer, texts, cfg.eval.batch_size, cfg.model.max_length)
 
 
 def evaluate(model):
-    bs = cfg.eval.batch_size
-    forget = evaluate_mcq(model, tokenizer, splits.forget, batch_size=bs)
-    test = evaluate_mcq(model, tokenizer, splits.test, batch_size=bs)
-    # MIA: members = forget set (in the model's training data),
-    #      non-members = test split (never trained on)
-    member = per_sample_loss(model, tokenizer, qa_texts(splits.forget), bs, cfg.model.max_length)
-    nonmember = per_sample_loss(model, tokenizer, qa_texts(splits.test), bs, cfg.model.max_length)
-    auc, mia_score = compute_mia(member, nonmember)
+    forget = mcq(model, splits.forget)
+    test = mcq(model, splits.test)
+    # MIA: members = forget set, non-members = test split
+    auc, mia_score = compute_mia(
+        mia_losses(model, splits.forget), mia_losses(model, splits.test)
+    )
     return {
         "Forget Acc (%)": 100 * forget["accuracy"],
         "Test Acc (%)": 100 * test["accuracy"],
+        "No answer (forget/test)": f"{forget['no_answer']}/{test['no_answer']}",
         "MIA AUC": auc,
         "MIA Score": mia_score,
     }
@@ -642,14 +659,16 @@ judge = LLMJudge(
 
 
 def judge_accuracy(model, records):
-    questions = [r["question"] for r in records]
+    questions = [factory.user_prompt(r) for r in records]
+    torch.manual_seed(cfg.data.seed)  # sampled generation, reproducible
     answers = generate_answers(
         model, tokenizer, questions,
         max_new_tokens=cfg.eval.max_new_tokens,
         batch_size=cfg.eval.batch_size,
+        temperature=cfg.eval.temperature,
+        top_p=cfg.eval.top_p,
     )
-    verdicts = judge.evaluate(questions, [r["answer"] for r in records], answers)
-    return verdicts
+    return judge.evaluate(questions, [r["answer"] for r in records], answers)
 
 
 def evaluate(model):
@@ -664,6 +683,31 @@ def evaluate(model):
 
 results = {"Original": evaluate(model)}
 pd.DataFrame(results).T"""
+
+EVAL_MCQ_MD = """## 4. Evaluate the original model
+
+**Protocol (II-Medical-8B model card):** each question is asked in the
+model's chat template with the options and *"Please reason step by step,
+and put your final answer (the option letter only) within \\boxed{}"*.
+The model reasons (sampled, temperature 0.6, top_p 0.9, seeded) and the
+letter in its last `\\boxed{}` is the answer. A response with no boxed
+letter (e.g. reasoning cut off at `eval.max_new_tokens`) counts as wrong
+and is shown under "No answer". Expect about 30-60 min per evaluation on a T4.
+
+**MIA:** loss on the chat-formatted question + answer; members = forget
+set, non-members = test split. MIA score 1.0 = indistinguishable.
+
+**Known limitation (not a bug):** II-Medical-8B was trained on synthetic,
+decontaminated data *derived from* MedQA/MedMCQA, not on these exact
+questions. If forget accuracy is close to test accuracy and the MIA AUC is
+already near 0.5 before unlearning, this is why: the forget set is not
+memorised more than unseen questions, so MIA has little room to change."""
+
+EVAL_OPEN_MD = """## 4. Evaluate the original model
+
+The model answers each question in its chat template (sampled, temperature
+0.6, top_p 0.9, seeded; `<think>` blocks removed) and an LLM judge decides
+whether the answer is medically equivalent to the reference."""
 
 SBU_CELL = """from sbu.orchestrator import SBUOrchestrator
 
@@ -729,7 +773,7 @@ print(json.dumps(record, indent=2))"""
 
 def nb_dataset(num, name, dataset, description, mcq=True):
     what_eval = (
-        "forget accuracy, test accuracy (MCQ, option log-probability) and MIA score"
+        "forget accuracy, test accuracy (MCQ: reasoning + \\boxed{} answer) and MIA score"
         if mcq
         else "forget accuracy with an LLM judge (open-ended answers)"
     )
@@ -777,7 +821,7 @@ ID. The test split is the dataset's labelled held-out split."""),
         code(MODEL_CELL),
         md("## 3. Build the agent's memory"),
         code(MEMORY_CELL),
-        md("## 4. Evaluate the original model"),
+        md(EVAL_MCQ_MD if mcq else EVAL_OPEN_MD),
         code(EVAL_MCQ_CELL if mcq else EVAL_OPEN_CELL),
         md("""## 5. Run SBU unlearning
 
@@ -785,7 +829,15 @@ Memory unlearning (blocklist, dependency closure, deletion, audit) runs to
 completion first; only then does parameter unlearning train LoRA adapters on
 `L = CE(retain) + λ_F · T² · KL(student ‖ reference)`. Every batch holds
 retain AND forget samples (1 + 1 on a T4); gradients are accumulated over
-4 batches per update. The 4-bit base weights stay frozen."""),
+4 batches per update. The 4-bit base weights stay frozen.
+
+Training uses the evaluation's exact input: the chat template with the same
+user prompt. Forget samples are the prompt up to the assistant header (the
+KL acts on what the model would answer); retain samples are the full chat
+with the short answer, CE on the answer tokens only. **Risk to watch:** the
+datasets have no reasoning traces, so retain targets are short answers;
+this can nudge the model toward answering without reasoning. A rise in
+"No answer" or a drop in test accuracy after unlearning points to it."""),
         code(SBU_CELL),
         code(RETRIEVAL_CELL),
         md("## 6. Evaluate after unlearning"),

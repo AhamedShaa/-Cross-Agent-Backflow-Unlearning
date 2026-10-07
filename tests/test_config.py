@@ -49,6 +49,9 @@ def test_unknown_section_rejected():
         ({"parameter": {"forget_per_batch": 0}}, "forget_per_batch"),
         ({"parameter": {"forget_per_batch": 2}}, "forget_per_batch"),
         ({"parameter": {"gradient_accumulation_steps": 0}}, "accumulation"),
+        ({"eval": {"temperature": -0.1}}, "eval.temperature"),
+        ({"eval": {"top_p": 0}}, "eval.top_p"),
+        ({"eval": {"top_p": 1.5}}, "eval.top_p"),
     ],
 )
 def test_invalid_values_rejected(raw, message):
@@ -211,3 +214,20 @@ def test_parameter_unlearner_records_run_settings(tmp_path):
     assert unlearner.checkpoint_dir == factory.checkpoint_dir(cfg)
     run = json.loads((unlearner.checkpoint_dir / "run.json").read_text("utf-8"))
     assert run["lora"]["r"] == 4 and run["dataset"] == "medqa"
+
+
+MCQ_RECORD = {
+    "question": "Q?",
+    "options": {"A": "a", "B": "b", "C": "c", "D": "d"},
+    "answer_idx": "B",
+    "answer": "b",
+}
+
+
+def test_user_prompt_and_target_answer():
+    prompt = factory.user_prompt(MCQ_RECORD)
+    assert prompt.startswith("Q?\n\nA. a\nB. b") and "\\boxed{}" in prompt
+    assert factory.target_answer(MCQ_RECORD) == "The answer is B. b\n\n\\boxed{B}"
+    open_ended = {"question": "Why?", "answer": "Because", "options": "A. x B. y"}
+    assert factory.user_prompt(open_ended) == "Why?"
+    assert factory.target_answer(open_ended) == "Because"

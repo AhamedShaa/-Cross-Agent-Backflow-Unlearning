@@ -18,6 +18,7 @@ import torch
 from torch.utils.data import DataLoader
 
 from sbu.config import SBUConfig
+from sbu.eval.mcq import format_mcq_prompt
 from sbu.memory import (
     AuditLog,
     Blocklist,
@@ -180,14 +181,33 @@ def build_parameter_unlearner(cfg: SBUConfig, model) -> ParameterUnlearner:
     )
 
 
+def user_prompt(record: dict) -> str:
+    """
+    The user turn for a record: the MCQ prompt with options and the
+    \\boxed{} instruction (MedQA, MedMCQA), else the bare question
+    (MedReason). The one source for training, MIA and evaluation inputs.
+    """
+    if isinstance(record.get("options"), dict):
+        return format_mcq_prompt(record)
+    return record["question"]
+
+
+def target_answer(record: dict) -> str:
+    """The assistant answer a retain sample is trained on."""
+    if isinstance(record.get("options"), dict):
+        letter = record["answer_idx"]
+        return f"The answer is {letter}. {record['answer']}\n\n\\boxed{{{letter}}}"
+    return record["answer"]
+
+
 def build_dataloader(
     cfg: SBUConfig, tokenizer, retain: list[dict], forget: list[dict]
 ) -> DataLoader:
     """Mixed retain/forget DataLoader for the parameter pathway."""
     dataset = prepare_data(
         tokenizer,
-        [{"question": r["question"], "answer": r["answer"]} for r in retain],
-        [{"question": r["question"]} for r in forget],
+        [{"prompt": user_prompt(r), "answer": target_answer(r)} for r in retain],
+        [{"prompt": user_prompt(r)} for r in forget],
         max_length=cfg.model.max_length,
     )
     return create_dataloader(

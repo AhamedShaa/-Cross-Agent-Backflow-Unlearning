@@ -29,7 +29,7 @@ sbu-project/
 │   │   └── unlearner.py        # Full memory deletion pipeline
 │   ├── parameter/              # Parameter unlearning pathway
 │   │   ├── losses.py           # KL-to-random + CE + entropy fallback
-│   │   ├── data.py             # Mixed-batch data loader
+│   │   ├── data.py             # Chat-format mixed-batch data loader
 │   │   ├── lora_utils.py       # LoRA adapter configuration
 │   │   └── trainer.py          # LoRA training loop with frozen reference
 │   ├── orchestrator.py         # Synchronized dual-pathway protocol

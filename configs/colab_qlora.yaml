@@ -11,7 +11,7 @@ model:
   name: "Intelligent-Internet/II-Medical-8B"   # Qwen3-8B based
   dtype: "auto"
   device_map: "auto"
-  max_length: 256
+  max_length: 448          # chat-formatted MedQA: p95 408 tokens; longer ones lose their start
   trust_remote_code: false
 
 reference:
@@ -70,12 +70,15 @@ data:
   data_dir: "data"
   qf: 100                  # forget-set size (paper: 100 and 1000)
   retain_size: 500
-  test_size: 500
+  test_size: 200           # reasoning evaluation is slow: ~300 questions per evaluation
   seed: 42
 
 eval:
-  batch_size: 4
-  max_new_tokens: 1024
+  # Model-card protocol: reason step by step, answer in \boxed{}; sampled
+  batch_size: 8
+  max_new_tokens: 2048     # cut-off reasoning = "no answer"
+  temperature: 0.6
+  top_p: 0.9
   judge_model: "openai/gpt-4o-mini"
   judge_cache: "outputs/judge_cache.jsonl"
 

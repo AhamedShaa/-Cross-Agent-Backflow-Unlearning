@@ -2,8 +2,9 @@
 Open-ended evaluation (MedReason) with an LLM judge
 ====================================================
 
-1. generate_answers: greedy decoding from the model under evaluation;
-   Qwen3-style <think>...</think> reasoning blocks are stripped.
+1. generate_answers: decoding from the model under evaluation (greedy, or
+   sampling with temperature/top_p); Qwen3-style <think>...</think>
+   reasoning blocks are stripped.
 2. LLMJudge: asks a judge model (via OpenRouter) whether each candidate
    answer is medically equivalent to the reference answer.
 
@@ -69,14 +70,23 @@ def generate_answers(
     max_new_tokens: int = 512,
     batch_size: int = 4,
     use_chat_template: bool = True,
+    temperature: float = 0.0,
+    top_p: float = 1.0,
 ) -> list[str]:
     """
-    Greedy answers for each question, with <think> blocks stripped.
+    Answers for each question, with <think> blocks stripped.
 
     use_chat_template: wrap the question in the tokenizer's chat template
     when it has one (instruction/chat models); otherwise use a plain
     "Question: ...\\nAnswer:" prompt.
+    temperature: 0 = greedy; > 0 = sampling with top_p. Reasoning models
+    (Qwen3) can loop under greedy decoding; seed torch for reproducibility.
     """
+    sampling = (
+        {"do_sample": True, "temperature": temperature, "top_p": top_p}
+        if temperature > 0
+        else {"do_sample": False}
+    )
     if tokenizer.pad_token is None:
         tokenizer.pad_token = tokenizer.eos_token
 
@@ -102,8 +112,8 @@ def generate_answers(
             out = model.generate(
                 **enc,
                 max_new_tokens=max_new_tokens,
-                do_sample=False,
                 pad_token_id=tokenizer.pad_token_id,
+                **sampling,
             )
             new_tokens = out[:, enc["input_ids"].shape[1] :]
             for seq in new_tokens:

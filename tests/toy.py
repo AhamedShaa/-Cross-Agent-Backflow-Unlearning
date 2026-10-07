@@ -5,21 +5,15 @@ from transformers import BatchEncoding
 
 
 class ToyTokenizer:
-    """
-    Word-level tokenizer with a growing vocabulary.
-
-    multi_token_letters=True makes " A".." D" encode to two tokens each, to
-    exercise the multi-token MCQ scoring path.
-    """
+    """Word-level tokenizer with a growing vocabulary."""
 
     pad_token = "<pad>"
     eos_token = "<eos>"
     pad_token_id = 0
     chat_template = None
 
-    def __init__(self, multi_token_letters: bool = False, vocab_limit: int = 50):
+    def __init__(self, vocab_limit: int = 50):
         self.vocab = {"<pad>": 0, "<eos>": 1}
-        self.multi = multi_token_letters
         self.vocab_limit = vocab_limit
         self.padding_side = "right"
 
@@ -29,10 +23,7 @@ class ToyTokenizer:
         return self.vocab[word]
 
     def encode(self, text: str, add_special_tokens: bool = True) -> list[int]:
-        words = text.split()
-        if self.multi and len(words) == 1 and words[0] in "ABCD":
-            return [self._id(words[0]), self._id(words[0] + "_tail")]
-        return [self._id(w) for w in words]
+        return [self._id(w) for w in text.split()]
 
     def decode(self, ids, skip_special_tokens: bool = True) -> str:
         inverse = {v: k for k, v in self.vocab.items()}

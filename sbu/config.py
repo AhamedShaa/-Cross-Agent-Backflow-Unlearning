@@ -73,7 +73,7 @@ class ModelConfig:
     # auto: bfloat16 on GPUs with native bf16 support, otherwise float32.
     dtype: str = "auto"
     device_map: str | None = None  # None = one device ("auto" when 4-bit)
-    max_length: int = 256
+    max_length: int = 448  # chat-formatted MedQA: p95 408, p99 517 tokens
     trust_remote_code: bool = False
 
 
@@ -145,14 +145,18 @@ class DataConfig:
     data_dir: str = "data"  # relative to the project root
     qf: int = 100  # forget-set size (paper: 100 and 1000)
     retain_size: int = 500  # retain samples used in parameter training
-    test_size: int = 500  # test / non-member samples used in evaluation
+    test_size: int = 200  # test / non-member samples used in evaluation
     seed: int = 42
 
 
 @dataclass
 class EvalConfig:
-    batch_size: int = 8
-    max_new_tokens: int = 512
+    batch_size: int = 8  # sequences generated together
+    # Reasoning traces are long; a cut-off answer counts as "no answer"
+    max_new_tokens: int = 2048
+    # Sampling settings of the II-Medical-8B model card (0 = greedy)
+    temperature: float = 0.6
+    top_p: float = 0.9
     judge_model: str = "openai/gpt-4o-mini"
     judge_cache: str = "outputs/judge_cache.jsonl"
 
@@ -203,6 +207,10 @@ class SBUConfig:
             errors.append("parameter.forget_per_batch must be in [1, batch_size)")
         if self.parameter.gradient_accumulation_steps < 1:
             errors.append("parameter.gradient_accumulation_steps must be >= 1")
+        if self.eval.temperature < 0:
+            errors.append("eval.temperature must be >= 0")
+        if not 0 < self.eval.top_p <= 1:
+            errors.append("eval.top_p must be in (0, 1]")
         if self.parameter.lambda_f < 0:
             errors.append("parameter.lambda_f must be >= 0")
         if self.memory.semantic_weight < 0 or self.memory.keyword_weight < 0:
