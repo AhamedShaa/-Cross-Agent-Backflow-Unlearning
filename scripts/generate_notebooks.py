@@ -449,22 +449,17 @@ import importlib.util
 import os
 import subprocess
 import sys
+from getpass import getpass
 
 IN_COLAB = importlib.util.find_spec("google.colab") is not None
 
 
 def secret(name, prompt):
-    \"\"\"Environment variable, else Colab secret (key icon in the browser
-    sidebar), else ask (VS Code shows an input box).\"\"\"
+    \"\"\"Environment variable, else ask (VS Code shows an input box at the top
+    of the window). Colab's secrets panel is not used: its access popup
+    exists only in the browser, so from VS Code it would wait forever.\"\"\"
     if not os.environ.get(name):
-        try:
-            from google.colab import userdata
-
-            os.environ[name] = userdata.get(name)
-        except Exception:
-            from getpass import getpass
-
-            os.environ[name] = getpass(prompt)
+        os.environ[name] = getpass(prompt)
     return os.environ[name]
 
 
@@ -473,21 +468,28 @@ def git(*args):
     (fine-grained, this repo only, Contents: read-only). The token is passed
     per command, never written to disk.\"\"\"
     env = {**os.environ, "GIT_TERMINAL_PROMPT": "0"}  # fail instead of hanging
-    if subprocess.run(["git", *args], env=env).returncode == 0:
+    run = dict(env=env, capture_output=True, text=True, timeout=300)
+    if subprocess.run(["git", *args], **run).returncode == 0:
         return
     token = secret("GITHUB_TOKEN", "GitHub token (read access to the repo): ")
     auth = base64.b64encode(f"x-access-token:{token}".encode()).decode()
     header = f"http.extraHeader=Authorization: Basic {auth}"
-    subprocess.run(["git", "-c", header, *args], env=env, check=True)
+    result = subprocess.run(["git", "-c", header, *args], **run)
+    if result.returncode != 0:
+        os.environ.pop("GITHUB_TOKEN")  # wrong token: ask again on re-run
+        raise RuntimeError(f"git {args[0]} failed:\\n{result.stderr}")
 
 
 if IN_COLAB:
     repo = "/content/sbu-project"
-    if os.path.exists(repo):
+    if os.path.exists(f"{repo}/.git"):
+        print("Updating the code (git pull)...", flush=True)
         git("-C", repo, "pull", "--ff-only")
     else:
+        print("Cloning the repo...", flush=True)
         git("clone", "__REPO_URL__", repo)
     # Keeps Colab's own torch/numpy; installs only the missing packages
+    print("Installing packages (1-3 min on a fresh runtime)...", flush=True)
     subprocess.run(
         [sys.executable, "-m", "pip", "install", "-q", "-r",
          f"{repo}/requirements-colab.txt"],
@@ -499,7 +501,8 @@ if IN_COLAB:
     )
     os.chdir(f"{repo}/notebooks")
     # Empty answer = Chroma's local default embeddings (judge calls need a key)
-    secret("OPENROUTER_API_KEY", "OPENROUTER_API_KEY (Enter = default embeddings): ")""".replace(
+    secret("OPENROUTER_API_KEY", "OPENROUTER_API_KEY (Enter = default embeddings): ")
+    print("Setup done.")""".replace(
     "__REPO_URL__", REPO_URL
 )
 
@@ -515,7 +518,9 @@ if IN_COLAB and USE_DRIVE:
     try:
         from google.colab import drive
 
-        drive.mount("/content/drive")
+        # The login popup may not appear from VS Code: give up after 60 s
+        print("Mounting Google Drive (approve the login if a window opens)...")
+        drive.mount("/content/drive", timeout_ms=60_000)
         CHECKPOINT_DIR = "/content/drive/MyDrive/sbu_checkpoints"
     except Exception as e:
         print(f"Google Drive not mounted ({e}): checkpoints stay on the runtime disk")"""
