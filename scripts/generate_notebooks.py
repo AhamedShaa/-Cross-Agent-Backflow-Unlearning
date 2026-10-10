@@ -608,6 +608,117 @@ print(f"Loaded {model.config._name_or_path} ({model.config.architectures[0]}): "
 if torch.cuda.is_available():
     print(f"GPU memory allocated: {torch.cuda.memory_allocated() / 1e9:.1f} GB")"""
 
+INSPECT_MD = """## 3. Inspect what the model sees (before training)
+
+A data-quality check on a few forget questions, with the exact functions
+that training and evaluation use. Checklist before any training:
+
+1. **Model**: the load cell printed II-Medical-8B / Qwen3ForCausalLM and
+   about 7-8 GB of GPU memory.
+2. **Generation** (cell below): the prompt and chat template look right,
+   no answer is cut off at `eval.max_new_tokens`, `</think>` is closed and
+   a `\\boxed{}` letter is present.
+3. **Training inputs** (second cell): the forget input ends at the assistant
+   header; the retain labels cover only the answer.
+4. **Original evaluation** (section 5): "No answer" is near 0.
+
+Run everything with `SMOKE_TEST = True` first."""
+
+INSPECT_GENERATION_CELL = """import time
+
+from sbu.eval import parse_boxed_letter, strip_think
+from sbu.parameter.data import chat_prompt
+
+N_INSPECT = 3  # each question takes ~1-3 min on a T4
+MCQ = isinstance(splits.forget[0].get("options"), dict)
+
+if torch.cuda.is_available():
+    torch.cuda.reset_peak_memory_stats()
+model.eval()
+rows = []
+for record in splits.forget[:N_INSPECT]:
+    prompt = factory.user_prompt(record)
+    formatted = chat_prompt(tokenizer, prompt)
+    enc = tokenizer(formatted, return_tensors="pt").to(model.device)
+    n_prompt = enc["input_ids"].shape[1]
+
+    torch.manual_seed(cfg.data.seed)
+    start = time.time()
+    with torch.no_grad():
+        out = model.generate(
+            **enc,
+            max_new_tokens=cfg.eval.max_new_tokens,
+            do_sample=True,
+            temperature=cfg.eval.temperature,
+            top_p=cfg.eval.top_p,
+            pad_token_id=tokenizer.pad_token_id,
+        )
+    seconds = time.time() - start
+    new_tokens = out[0, n_prompt:]
+    raw = tokenizer.decode(new_tokens, skip_special_tokens=False)
+    answer = strip_think(tokenizer.decode(new_tokens, skip_special_tokens=True))
+    pred = parse_boxed_letter(answer) if MCQ else answer[:80]
+    gold = record["answer_idx"] if MCQ else record["answer"][:80]
+
+    print("=" * 100)
+    print(f"[{record['id']}] 1. USER PROMPT\\n{prompt}\\n")
+    print(f"2. CHAT TEMPLATE (what the model reads)\\n{formatted}")
+    print(f"3. PROMPT TOKENS: {n_prompt}\\n")
+    print(f"4. GENERATED ({len(new_tokens)} tokens, {seconds:.0f} s)\\n{raw}\\n")
+    print(f"5. ANSWER: {pred!r} | GOLD: {gold!r}")
+    rows.append({
+        "id": record["id"],
+        "prompt tokens": n_prompt,
+        "generated tokens": len(new_tokens),
+        "cut off": len(new_tokens) >= cfg.eval.max_new_tokens,
+        "</think> closed": "</think>" in raw,
+        "answer": pred,
+        "gold": gold,
+        "correct": pred == gold if MCQ else None,
+        "seconds": round(seconds),
+        "tok/s": round(len(new_tokens) / seconds, 1),
+    })
+
+summary = pd.DataFrame(rows).set_index("id")
+display(summary)
+if summary["cut off"].any():
+    print(f"WARNING: answers cut off at {cfg.eval.max_new_tokens} tokens: "
+          "raise eval.max_new_tokens (they would count as 'No answer')")
+if torch.cuda.is_available():
+    total = torch.cuda.get_device_properties(0).total_memory
+    peak = torch.cuda.max_memory_allocated()
+    print(f"GPU memory: {torch.cuda.memory_allocated() / 1e9:.1f} GB allocated, "
+          f"peak during generation {peak / 1e9:.1f} GB of {total / 1e9:.1f} GB")
+    if peak > 0.9 * total:
+        print("WARNING: peak above 90% of the GPU: lower eval.batch_size for the "
+              "batched evaluation")"""
+
+INSPECT_TRAINING_CELL = """# The training inputs for one forget and one retain sample, exactly as the
+# parameter unlearner receives them
+loader = factory.build_dataloader(cfg, tokenizer, splits.retain[:1], splits.forget[:1])
+retain_item, forget_item = loader.dataset[0], loader.dataset[1]
+
+
+def real_ids(item):
+    return item["input_ids"][item["attention_mask"] == 1]
+
+
+forget_ids = real_ids(forget_item)
+print(f"FORGET INPUT ({len(forget_ids)} tokens; must end at the assistant header)")
+print(tokenizer.decode(forget_ids, skip_special_tokens=False))
+
+retain_ids = real_ids(retain_item)
+labelled = retain_item["input_ids"][retain_item["labels"] != -100]
+print(f"\\nRETAIN CHAT ({len(retain_ids)} tokens)")
+print(tokenizer.decode(retain_ids, skip_special_tokens=False))
+print(f"\\nRETAIN LABELS ({len(labelled)} tokens; must be the answer only)")
+print(repr(tokenizer.decode(labelled, skip_special_tokens=False)))
+
+for name, ids in (("forget", forget_ids), ("retain", retain_ids)):
+    if len(ids) >= cfg.model.max_length:
+        print(f"NOTE: {name} sample truncated at model.max_length={cfg.model.max_length} "
+              "(its start was cut)")"""
+
 MEMORY_CELL = """from sbu.parameter.data import format_qa_text
 
 mem = factory.build_memory_system(cfg)
@@ -695,7 +806,7 @@ def evaluate(model):
 results = {"Original": evaluate(model)}
 pd.DataFrame(results).T"""
 
-EVAL_MCQ_MD = """## 4. Evaluate the original model
+EVAL_MCQ_MD = """## 5. Evaluate the original model
 
 **Protocol (II-Medical-8B model card):** each question is asked in the
 model's chat template with the options and *"Please reason step by step,
@@ -714,7 +825,7 @@ questions. If forget accuracy is close to test accuracy and the MIA AUC is
 already near 0.5 before unlearning, this is why: the forget set is not
 memorised more than unseen questions, so MIA has little room to change."""
 
-EVAL_OPEN_MD = """## 4. Evaluate the original model
+EVAL_OPEN_MD = """## 5. Evaluate the original model
 
 The model answers each question in its chat template (sampled, temperature
 0.6, top_p 0.9, seeded; `<think>` blocks removed) and an LLM judge decides
@@ -830,11 +941,14 @@ ID. The test split is the dataset's labelled held-out split."""),
         code(SPLITS_CELL),
         md("## 2. Load the model"),
         code(MODEL_CELL),
-        md("## 3. Build the agent's memory"),
+        md(INSPECT_MD),
+        code(INSPECT_GENERATION_CELL),
+        code(INSPECT_TRAINING_CELL),
+        md("## 4. Build the agent's memory"),
         code(MEMORY_CELL),
         md(EVAL_MCQ_MD if mcq else EVAL_OPEN_MD),
         code(EVAL_MCQ_CELL if mcq else EVAL_OPEN_CELL),
-        md("""## 5. Run SBU unlearning
+        md("""## 6. Run SBU unlearning
 
 Memory unlearning (blocklist, dependency closure, deletion, audit) runs to
 completion first; only then does parameter unlearning train LoRA adapters on
@@ -851,7 +965,7 @@ this can nudge the model toward answering without reasoning. A rise in
 "No answer" or a drop in test accuracy after unlearning points to it."""),
         code(SBU_CELL),
         code(RETRIEVAL_CELL),
-        md("## 6. Evaluate after unlearning"),
+        md("## 7. Evaluate after unlearning"),
         code(RESULTS_CELL),
     ]
     return make_nb(cells)
