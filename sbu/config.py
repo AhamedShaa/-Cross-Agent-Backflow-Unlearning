@@ -165,6 +165,10 @@ class EvalConfig:
     top_p: float = 0.9
     judge_model: str = "openai/gpt-4o-mini"
     judge_cache: str = "outputs/judge_cache.jsonl"
+    # Root for evaluation results (generations, metrics, MIA, summary) saved
+    # as they are computed; relative paths resolve against the project root.
+    # The notebooks point it at Google Drive.
+    results_dir: str = "outputs/results"
 
 
 @dataclass

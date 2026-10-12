@@ -138,6 +138,60 @@ def _run_settings(cfg: SBUConfig) -> dict:
     }
 
 
+def _digest(settings: dict) -> str:
+    return hashlib.sha256(json.dumps(settings, sort_keys=True).encode()).hexdigest()[
+        :10
+    ]
+
+
+def _project_path(path: str) -> Path:
+    """Relative paths resolve against the project root."""
+    p = Path(path)
+    return p if p.is_absolute() else PROJECT_ROOT / p
+
+
+def _eval_settings(cfg: SBUConfig) -> dict:
+    """Every setting that changes what the ORIGINAL model is evaluated on."""
+    return {
+        "model": cfg.model.name,
+        "dtype": cfg.model.dtype,
+        "max_length": cfg.model.max_length,
+        "quantization": asdict(cfg.quantization),
+        "max_new_tokens": cfg.eval.max_new_tokens,
+        "temperature": cfg.eval.temperature,
+        "top_p": cfg.eval.top_p,
+        "dataset": cfg.data.dataset,
+        "qf": cfg.data.qf,
+        "test_size": cfg.data.test_size,
+        "seed": cfg.data.seed,
+        "store_size": cfg.memory.store_size,
+    }
+
+
+def results_dir(cfg: SBUConfig, stage: str) -> Path:
+    """
+    Where a stage's evaluation results go (no I/O):
+
+        <eval.results_dir>/<dataset>_<eval hash>/original
+        <eval.results_dir>/<dataset>_<eval hash>/sbu_<training run>_e<epochs>
+
+    The eval hash covers the model and every setting that changes the
+    evaluation, so new training settings reuse the Original evaluation and
+    changed eval settings never mix with old generations. The training run
+    is the same id as the checkpoint folder; epochs are part of the name
+    because more epochs give a different model.
+    """
+    if stage not in ("original", "sbu"):
+        raise ValueError("stage must be 'original' or 'sbu'")
+    folder = _project_path(cfg.eval.results_dir) / (
+        f"{cfg.data.dataset}_{_digest(_eval_settings(cfg))}"
+    )
+    if stage == "original":
+        return folder / "original"
+    run = f"{cfg.data.dataset}_{_digest(_run_settings(cfg))}"
+    return folder / f"sbu_{run}_e{cfg.parameter.epochs}"
+
+
 def checkpoint_dir(cfg: SBUConfig) -> Path | None:
     """
     This run's checkpoint folder: <parameter.checkpoint_dir>/<dataset>_<hash>,
@@ -149,11 +203,8 @@ def checkpoint_dir(cfg: SBUConfig) -> Path | None:
     """
     if cfg.parameter.checkpoint_dir is None:
         return None
-    root = Path(cfg.parameter.checkpoint_dir)
-    if not root.is_absolute():
-        root = PROJECT_ROOT / root
-    digest = hashlib.sha256(json.dumps(_run_settings(cfg), sort_keys=True).encode())
-    return root / f"{cfg.data.dataset}_{digest.hexdigest()[:10]}"
+    root = _project_path(cfg.parameter.checkpoint_dir)
+    return root / f"{cfg.data.dataset}_{_digest(_run_settings(cfg))}"
 
 
 def build_parameter_unlearner(cfg: SBUConfig, model) -> ParameterUnlearner:

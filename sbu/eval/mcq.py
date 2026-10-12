@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import logging
 import re
+from pathlib import Path
 
 from .judge import generate_answers
 
@@ -85,9 +86,12 @@ def evaluate_mcq(
     max_new_tokens: int = 2048,
     temperature: float = 0.6,
     top_p: float = 0.9,
+    cache_path: str | Path | None = None,
 ) -> dict:
     """
     Accuracy of the model on normalised MCQ records (reasoning + \\boxed{}).
+    cache_path: resumable generations jsonl (see generate_answers); parsing
+    always runs on the stored full text, so it reflects the current parser.
 
     Returns:
         {"accuracy": float, "n": int, "correct": int, "no_answer": int,
@@ -105,6 +109,8 @@ def evaluate_mcq(
         batch_size=batch_size,
         temperature=temperature,
         top_p=top_p,
+        ids=[r["id"] for r in records],
+        cache_path=cache_path,
     )
     predictions = []
     for record, response in zip(records, responses, strict=True):

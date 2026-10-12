@@ -80,7 +80,10 @@ eval:
   temperature: 0.6
   top_p: 0.9
   judge_model: "openai/gpt-4o-mini"
-  judge_cache: "outputs/judge_cache.jsonl"
+  judge_cache: "outputs/judge_cache.jsonl"   # notebooks: on Google Drive
+  # Generations, metrics and MIA saved as computed, so a disconnected
+  # evaluation resumes. The notebooks point this at Google Drive.
+  results_dir: "outputs/results"
 
 multiagent:
   similarity_threshold: 0.3

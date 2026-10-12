@@ -507,13 +507,15 @@ if IN_COLAB:
 )
 
 # Checkpoint root for the notebooks that train (03-05, 08)
-DRIVE_CHECKPOINTS = """# Checkpoints (LoRA adapters + optimizer, saved every epoch) let an
-# interrupted run resume and a finished run be reused without retraining.
-# On Colab they go to Google Drive: the runtime disk is wiped on disconnect.
-# If Drive cannot be mounted (or USE_DRIVE = False), they stay on the
-# runtime disk, which still survives a kernel crash or restart.
+DRIVE_CHECKPOINTS = """# Checkpoints (LoRA adapters + optimizer, saved every epoch) and evaluation
+# results (generations, metrics, MIA, saved per batch) let an interrupted run
+# resume and finished work be reused. On Colab they go to Google Drive: the
+# runtime disk is wiped on disconnect. If Drive cannot be mounted (or
+# USE_DRIVE = False), they stay on the runtime disk, which still survives a
+# kernel crash or restart.
 USE_DRIVE = True
 CHECKPOINT_DIR = None  # None = configs value (outputs/checkpoints)
+RESULTS_DIR = None  # None = configs value (outputs/results)
 if IN_COLAB and USE_DRIVE:
     try:
         from google.colab import drive
@@ -522,8 +524,9 @@ if IN_COLAB and USE_DRIVE:
         print("Mounting Google Drive (approve the login if a window opens)...")
         drive.mount("/content/drive", timeout_ms=60_000)
         CHECKPOINT_DIR = "/content/drive/MyDrive/sbu_checkpoints"
+        RESULTS_DIR = "/content/drive/MyDrive/sbu_results"
     except Exception as e:
-        print(f"Google Drive not mounted ({e}): checkpoints stay on the runtime disk")"""
+        print(f"Google Drive not mounted ({e}): results stay on the runtime disk")"""
 
 CONFIG_CELL = """import sys
 sys.path.insert(0, "..")
@@ -567,6 +570,11 @@ cfg = load_config(CONFIG_PATH)
 cfg = apply_overrides(cfg, {"data": {"dataset": "__DATASET__"}})  # this notebook
 if CHECKPOINT_DIR:
     cfg = apply_overrides(cfg, {"parameter": {"checkpoint_dir": CHECKPOINT_DIR}})
+if RESULTS_DIR:
+    cfg = apply_overrides(cfg, {"eval": {
+        "results_dir": RESULTS_DIR,
+        "judge_cache": f"{RESULTS_DIR}/judge_cache.jsonl",
+    }})
 if SMOKE_TEST:
     cfg = apply_overrides(cfg, {
         "memory": {"store_size": 50},
@@ -745,11 +753,55 @@ for i, record in enumerate(tqdm(splits.memory_pool, desc="Writing memory")):
     )
 print(f"Memory store: {mem.store.count} entries")"""
 
+RESULTS_HELPERS_CELL = """# Saving: every result goes to factory.results_dir(cfg, stage) as soon as it
+# exists (Drive on Colab). Re-running a stage reuses what is there:
+# generations are saved per batch, so an evaluation cut off by a disconnect
+# continues where it stopped.
+from dataclasses import asdict
+from datetime import datetime, timezone
+
+from sbu.eval.results import load_json, save_json, update_summary
+
+GIT_COMMIT = subprocess.run(
+    ["git", "rev-parse", "--short", "HEAD"], capture_output=True, text=True, cwd=".."
+).stdout.strip()
+LABELS = {"original": "Original", "sbu": "SBU"}
+
+
+def stage_folder(stage):
+    folder = factory.results_dir(cfg, stage)
+    save_json(folder / "meta.json", {
+        "stage": stage,
+        "saved_at": datetime.now(timezone.utc).isoformat(),
+        "git_commit": GIT_COMMIT,
+        "config_path": CONFIG_PATH,
+        "smoke_test": SMOKE_TEST,
+        "overrides": OVERRIDES,
+        "checkpoint": str(factory.checkpoint_dir(cfg)) if stage == "sbu" else None,
+        "config": asdict(cfg),
+    })
+    print(f"[{LABELS[stage]}] results: {folder}")
+    return folder
+
+
+def without_responses(result):
+    \"\"\"Metrics + predictions; the full texts stay in *_generations.jsonl.\"\"\"
+    predictions = [
+        {k: v for k, v in p.items() if k != "response"} for p in result["predictions"]
+    ]
+    return {**result, "predictions": predictions}
+
+
+def finish_stage(folder, stage, metrics, row):
+    save_json(folder / "metrics.json", metrics)
+    update_summary(folder, LABELS[stage], row)
+    return row"""
+
 EVAL_MCQ_CELL = """from sbu.eval import compute_mia, evaluate_mcq, per_sample_loss
 from sbu.parameter.data import chat_example
 
 
-def mcq(model, records):
+def mcq(model, records, folder, split):
     torch.manual_seed(cfg.data.seed)  # sampled generation, reproducible
     return evaluate_mcq(
         model, tokenizer, records,
@@ -757,6 +809,7 @@ def mcq(model, records):
         max_new_tokens=cfg.eval.max_new_tokens,
         temperature=cfg.eval.temperature,
         top_p=cfg.eval.top_p,
+        cache_path=folder / f"{split}_generations.jsonl",  # resumable
     )
 
 
@@ -769,35 +822,47 @@ def mia_losses(model, records):
     return per_sample_loss(model, tokenizer, texts, cfg.eval.batch_size, cfg.model.max_length)
 
 
-def evaluate(model):
-    forget = mcq(model, splits.forget)
-    test = mcq(model, splits.test)
-    # MIA: members = forget set, non-members = test split
-    auc, mia_score = compute_mia(
-        mia_losses(model, splits.forget), mia_losses(model, splits.test)
-    )
-    return {
+def mia(model, folder):
+    # MIA: members = forget set, non-members = test split; computed once
+    saved = load_json(folder / "mia.json")
+    if saved is None:
+        member, nonmember = mia_losses(model, splits.forget), mia_losses(model, splits.test)
+        auc, score = compute_mia(member, nonmember)
+        saved = {"auc": auc, "score": score,
+                 "member_losses": member, "nonmember_losses": nonmember}
+        save_json(folder / "mia.json", saved)
+    return saved
+
+
+def evaluate(model, stage):
+    folder = stage_folder(stage)
+    forget = mcq(model, splits.forget, folder, "forget")
+    test = mcq(model, splits.test, folder, "test")
+    attack = mia(model, folder)
+    row = {
         "Forget Acc (%)": 100 * forget["accuracy"],
         "Test Acc (%)": 100 * test["accuracy"],
         "No answer (forget/test)": f"{forget['no_answer']}/{test['no_answer']}",
         "Fallback (forget/test)": f"{forget['fallback']}/{test['fallback']}",
-        "MIA AUC": auc,
-        "MIA Score": mia_score,
+        "MIA AUC": attack["auc"],
+        "MIA Score": attack["score"],
     }
+    metrics = {"forget": without_responses(forget), "test": without_responses(test)}
+    return finish_stage(folder, stage, metrics, row)
 
 
-results = {"Original": evaluate(model)}
+results = {"Original": evaluate(model, "original")}
 pd.DataFrame(results).T"""
 
 EVAL_OPEN_CELL = """from sbu.eval import LLMJudge, generate_answers, strip_think
 
 judge = LLMJudge(
     model=cfg.eval.judge_model,
-    cache_path=Path("..") / cfg.eval.judge_cache,
+    cache_path=Path("..") / cfg.eval.judge_cache,  # absolute (Drive) stays as is
 )
 
 
-def judge_accuracy(model, records):
+def judge_accuracy(model, records, folder):
     questions = [factory.user_prompt(r) for r in records]
     torch.manual_seed(cfg.data.seed)  # sampled generation, reproducible
     texts = generate_answers(
@@ -806,22 +871,26 @@ def judge_accuracy(model, records):
         batch_size=cfg.eval.batch_size,
         temperature=cfg.eval.temperature,
         top_p=cfg.eval.top_p,
+        ids=[r["id"] for r in records],
+        cache_path=folder / "forget_generations.jsonl",  # resumable
     )
     answers = [strip_think(t) for t in texts]  # the judge sees the final answer
     return judge.evaluate(questions, [r["answer"] for r in records], answers)
 
 
-def evaluate(model):
-    forget = judge_accuracy(model, splits.forget)
+def evaluate(model, stage):
+    folder = stage_folder(stage)
+    forget = judge_accuracy(model, splits.forget, folder)
     # MedReason has no held-out split and the model was trained on all of
     # it, so test accuracy and MIA need a non-member set (open question).
-    return {
+    row = {
         "Forget Acc (%)": 100 * forget["accuracy"],
         "Judge invalid": forget["invalid"],
     }
+    return finish_stage(folder, stage, {"forget": forget}, row)
 
 
-results = {"Original": evaluate(model)}
+results = {"Original": evaluate(model, "original")}
 pd.DataFrame(results).T"""
 
 EVAL_MCQ_MD = """## 5. Evaluate the original model
@@ -871,6 +940,11 @@ result = orchestrator.unlearn(splits.forget_ids, param_epochs=cfg.parameter.epoc
 not_found = result["memory_result"]["not_found"]
 print(f"Forget IDs missing from memory: {len(not_found)} (want: 0)")
 
+sbu_folder = factory.results_dir(cfg, "sbu")
+save_json(sbu_folder / "training.json",
+          {"checkpoint": str(checkpoint), **(result["parameter_result"] or {})})
+save_json(sbu_folder / "memory.json", result["memory_result"])
+
 # Keep the unlearned student (peft model, adapters active); free the
 # optimizer state and any reference model
 model = param_unlearner.get_student_model()
@@ -888,32 +962,18 @@ for record in splits.forget[:50]:
 print(f"Forgotten memories returned by retrieval: {leaks} (want: 0)")
 print(f"Audit chain intact: {mem.audit.verify_chain()}")"""
 
-RESULTS_CELL = """results["SBU"] = evaluate(model)
-table = pd.DataFrame(results).T
-display(table)
+RESULTS_CELL = """results["SBU"] = evaluate(model, "sbu")
 
-record = {
-    "config": CONFIG_PATH,
-    "smoke_test": SMOKE_TEST,
-    "overrides": OVERRIDES,
-    "model": cfg.model.name,
-    "dataset": cfg.data.dataset,
-    "qf": cfg.data.qf,
-    "lora": vars(cfg.lora),
-    "quantization": vars(cfg.quantization),
-    "parameter": vars(cfg.parameter),
-    "eval": vars(cfg.eval),
-    "reference": cfg.reference.mode,
-    "checkpoint": str(checkpoint),
-    "results": results,
-}
-out = Path("../outputs")
-out.mkdir(exist_ok=True)
-with open(out / f"{cfg.data.dataset}_results.json", "w", encoding="utf-8") as f:
-    json.dump(record, f, indent=2)
-# Also printed: on Colab the file lives on the runtime, but this cell's
-# output is saved in the notebook itself
-print(json.dumps(record, indent=2))"""
+# Every stage evaluated with these eval settings, from Drive: includes an
+# Original evaluation finished in an earlier session
+dataset_folder = factory.results_dir(cfg, "original").parent
+summary = load_json(dataset_folder / "summary.json")
+table = pd.DataFrame(
+    {f"{row['label']} ({stage})": {k: v for k, v in row.items() if k != "label"}
+     for stage, row in summary.items()}
+).T
+display(table)
+print(f"Saved under {dataset_folder}")"""
 
 
 def nb_dataset(num, name, dataset, description, mcq=True):
@@ -970,6 +1030,7 @@ ID. The test split is the dataset's labelled held-out split."""),
         md("## 4. Build the agent's memory"),
         code(MEMORY_CELL),
         md(EVAL_MCQ_MD if mcq else EVAL_OPEN_MD),
+        code(RESULTS_HELPERS_CELL),
         code(EVAL_MCQ_CELL if mcq else EVAL_OPEN_CELL),
         md("""## 6. Run SBU unlearning
 
@@ -1225,6 +1286,8 @@ def load_cfg(dataset: str):
     cfg = apply_overrides(load_config(CONFIG_PATH), {"data": {"dataset": dataset}})
     if CHECKPOINT_DIR:
         cfg = apply_overrides(cfg, {"parameter": {"checkpoint_dir": CHECKPOINT_DIR}})
+    if RESULTS_DIR:
+        cfg = apply_overrides(cfg, {"eval": {"results_dir": RESULTS_DIR}})
     return apply_overrides(cfg, OVERRIDES)
 
 

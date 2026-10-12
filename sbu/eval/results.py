@@ -1,0 +1,53 @@
+"""
+Evaluation results on disk
+==========================
+
+Small JSON helpers for the per-stage results folders that
+sbu.factory.results_dir lays out. Writes are atomic (temporary file, then
+rename), so a disconnect mid-write never leaves a corrupt file behind.
+
+    <dataset>_<eval hash>/
+        summary.json            one row per stage, written after each stage
+        original/ ...           metrics.json, mia.json, meta.json, *_generations.jsonl
+        sbu_<run id>_e<N>/ ...  the same plus training.json, memory.json
+"""
+
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+
+
+def save_json(path: str | Path, obj) -> None:
+    """Write obj as JSON, atomically."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(obj, f, indent=2, default=str)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
+
+
+def load_json(path: str | Path):
+    """The parsed file, or None if it does not exist."""
+    path = Path(path)
+    if not path.exists():
+        return None
+    with open(path, encoding="utf-8") as f:
+        return json.load(f)
+
+
+def update_summary(stage_dir: str | Path, label: str, row: dict) -> dict:
+    """
+    Add or replace this stage's row in <stage_dir>/../summary.json and
+    return the whole summary {stage folder: {"label": ..., **row}}.
+    """
+    stage_dir = Path(stage_dir)
+    path = stage_dir.parent / "summary.json"
+    summary = load_json(path) or {}
+    summary[stage_dir.name] = {"label": label, **row}
+    save_json(path, summary)
+    return summary

@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 import re
 from pathlib import Path
@@ -28,6 +29,8 @@ from pathlib import Path
 import torch
 
 from sbu.config import EMBEDDING_API_BASE
+
+logger = logging.getLogger(__name__)
 
 THINK_BLOCK = re.compile(r"<think>.*?</think>", re.DOTALL)
 
@@ -63,6 +66,25 @@ def strip_think(text: str) -> str:
     return text.strip()
 
 
+def _prompt_sha(prompt: str) -> str:
+    return hashlib.sha256(prompt.encode("utf-8")).hexdigest()[:16]
+
+
+def _load_generations(path: Path) -> dict[str, dict]:
+    """{id: {"prompt_sha", "response"}} from a generations jsonl (last wins).
+    A line cut short by a disconnect mid-write is skipped."""
+    cached: dict[str, dict] = {}
+    if path.exists():
+        with open(path, encoding="utf-8") as f:
+            for line in f:
+                try:
+                    entry = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                cached[entry["id"]] = entry
+    return cached
+
+
 @torch.no_grad()
 def generate_answers(
     model,
@@ -73,6 +95,8 @@ def generate_answers(
     use_chat_template: bool = True,
     temperature: float = 0.0,
     top_p: float = 1.0,
+    ids: list[str] | None = None,
+    cache_path: str | Path | None = None,
 ) -> list[str]:
     """
     The full generated text for each question, <think> reasoning included
@@ -83,7 +107,13 @@ def generate_answers(
     "Question: ...\\nAnswer:" prompt.
     temperature: 0 = greedy; > 0 = sampling with top_p. Reasoning models
     (Qwen3) can loop under greedy decoding; seed torch for reproducibility.
+    cache_path + ids: resumable generation. Responses already in the jsonl
+    for the same id AND the same prompt are reused; the rest are generated
+    and appended after every batch, so an interruption loses at most one
+    batch. Without a cache, everything is generated.
     """
+    if cache_path is not None and (ids is None or len(ids) != len(questions)):
+        raise ValueError("cache_path needs one id per question")
     sampling = (
         {"do_sample": True, "temperature": temperature, "top_p": top_p}
         if temperature > 0
@@ -101,16 +131,33 @@ def generate_answers(
             )
         return f"Question: {question}\nAnswer:"
 
-    device = next(model.parameters()).device
-    was_training = model.training
-    model.eval()
+    prompts = [build_prompt(q) for q in questions]
+    shas = [_prompt_sha(p) for p in prompts]
+    answers: list[str | None] = [None] * len(prompts)
+    cache = Path(cache_path) if cache_path is not None else None
+    if cache is not None:
+        cached = _load_generations(cache)
+        for i, (qid, sha) in enumerate(zip(ids, shas, strict=True)):
+            if qid in cached and cached[qid]["prompt_sha"] == sha:
+                answers[i] = cached[qid]["response"]
+        done = sum(a is not None for a in answers)
+        logger.info("%s: %d/%d already generated", cache.name, done, len(prompts))
+        cache.parent.mkdir(parents=True, exist_ok=True)
+    todo = [i for i, a in enumerate(answers) if a is None]
+
+    device = next(model.parameters()).device if todo else None
+    was_training = model.training if todo else False
+    if todo:
+        model.eval()
     padding_side = tokenizer.padding_side
     tokenizer.padding_side = "left"  # generation continues from the right
-    answers: list[str] = []
     try:
-        for start in range(0, len(questions), batch_size):
-            prompts = [build_prompt(q) for q in questions[start : start + batch_size]]
-            enc = tokenizer(prompts, return_tensors="pt", padding=True).to(device)
+        for start in range(0, len(todo), batch_size):
+            batch = todo[start : start + batch_size]
+            enc = tokenizer(
+                [prompts[i] for i in batch], return_tensors="pt", padding=True
+            )
+            enc = enc.to(device)
             out = model.generate(
                 **enc,
                 max_new_tokens=max_new_tokens,
@@ -118,12 +165,24 @@ def generate_answers(
                 **sampling,
             )
             new_tokens = out[:, enc["input_ids"].shape[1] :]
-            answers.extend(
+            texts = [
                 tokenizer.decode(seq, skip_special_tokens=True) for seq in new_tokens
-            )
+            ]
+            for i, text in zip(batch, texts, strict=True):
+                answers[i] = text
+            if cache is not None:
+                with open(cache, "a", encoding="utf-8") as f:
+                    for i, text in zip(batch, texts, strict=True):
+                        entry = {"id": ids[i], "prompt_sha": shas[i], "response": text}
+                        f.write(json.dumps(entry) + "\n")
+                    f.flush()
+                    os.fsync(f.fileno())
+                done = sum(a is not None for a in answers)
+                logger.info("%s: %d/%d generated", cache.name, done, len(prompts))
     finally:
         tokenizer.padding_side = padding_side
-        model.train(was_training)
+        if todo:
+            model.train(was_training)
     return answers
 
 
