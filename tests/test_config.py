@@ -4,7 +4,7 @@ import pytest
 import torch
 
 from sbu import factory
-from sbu.config import SBUConfig, config_from_dict, load_config
+from sbu.config import SBUConfig, apply_overrides, config_from_dict, load_config
 from tests.test_data import TinyTokenizer
 from tests.test_trainer import tiny_qwen2
 
@@ -242,3 +242,26 @@ def test_user_prompt_and_target_answer():
     open_ended = {"question": "Why?", "answer": "Because", "options": "A. x B. y"}
     assert factory.user_prompt(open_ended) == "Why?"
     assert factory.target_answer(open_ended) == "Because"
+
+
+def test_apply_overrides_replaces_only_given_keys():
+    cfg = load_config(COLAB)
+    new = apply_overrides(cfg, {"eval": {"max_new_tokens": 1234, "top_p": 0.5}})
+    assert (new.eval.max_new_tokens, new.eval.top_p) == (1234, 0.5)
+    assert new.eval.temperature == cfg.eval.temperature  # rest of the section kept
+    assert new.lora == cfg.lora  # other sections untouched
+    assert cfg.eval.max_new_tokens != 1234  # the input is not modified
+    assert apply_overrides(cfg, {}) == cfg
+
+
+@pytest.mark.parametrize(
+    "overrides, message",
+    [
+        ({"evaluation": {"top_p": 0.5}}, "evaluation"),  # unknown section
+        ({"eval": {"max_tokens": 10}}, "max_tokens"),  # unknown key
+        ({"eval": {"top_p": 2}}, "eval.top_p"),  # invalid value
+    ],
+)
+def test_apply_overrides_validates_like_the_file(overrides, message):
+    with pytest.raises(ValueError, match=message):
+        apply_overrides(config_from_dict({}), overrides)

@@ -8,13 +8,18 @@ never the source code:
 
     cfg = load_config("configs/colab_qlora.yaml")
 
+Per-run changes (a smoke test, a quick tweak) are applied on top of the file
+with apply_overrides, validated exactly like the file:
+
+    cfg = apply_overrides(cfg, {"eval": {"max_new_tokens": 4096}})
+
 The module-level constants below are the paper's values; they serve as
 the dataclass defaults and as defaults for components used without a config.
 """
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field, fields
+from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
 
 import yaml
@@ -272,3 +277,19 @@ def load_config(path: str | Path) -> SBUConfig:
     """Load a YAML config file. Unknown keys raise, so typos fail loudly."""
     with open(path, encoding="utf-8") as f:
         return config_from_dict(yaml.safe_load(f))
+
+
+def apply_overrides(cfg: SBUConfig, overrides: dict) -> SBUConfig:
+    """
+    A new config with {"section": {"key": value}} replaced. Validated like a
+    config file: unknown sections/keys and invalid values raise. The given
+    config is not modified.
+    """
+    raw = asdict(cfg)
+    for section, values in overrides.items():
+        if section not in raw:
+            raise ValueError(
+                f"Unknown config section: {section!r}. Allowed: {sorted(raw)}"
+            )
+        raw[section].update(values)
+    return config_from_dict(raw)

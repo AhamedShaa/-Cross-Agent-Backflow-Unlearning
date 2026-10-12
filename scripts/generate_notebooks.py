@@ -540,28 +540,36 @@ from dotenv import load_dotenv
 from tqdm import tqdm
 
 from sbu import factory
-from sbu.config import load_config
+from sbu.config import apply_overrides, load_config
 
 load_dotenv()
 
+# The experiment's defaults. On Colab this is the copy pulled from GitHub:
+# edits to the file need commit + push, then re-run setup and this cell.
 CONFIG_PATH = "../configs/colab_qlora.yaml"  # II-Medical-8B, QLoRA, one Colab GPU
 
 # Smoke test: a tiny run (minutes) that checks the GPU fits and every step
 # works. Run it first, then set False for the real experiment.
 SMOKE_TEST = True
 
+# Per-run changes without editing + pushing the config file. Validated like
+# the file (typos raise), applied last, and saved with the results. E.g.
+# OVERRIDES = {"eval": {"max_new_tokens": 4096, "batch_size": 4}}
+OVERRIDES = {}
+
 __DRIVE__
 
 cfg = load_config(CONFIG_PATH)
-cfg.data.dataset = "__DATASET__"  # this notebook's dataset
+cfg = apply_overrides(cfg, {"data": {"dataset": "__DATASET__"}})  # this notebook
 if CHECKPOINT_DIR:
-    cfg.parameter.checkpoint_dir = CHECKPOINT_DIR
+    cfg = apply_overrides(cfg, {"parameter": {"checkpoint_dir": CHECKPOINT_DIR}})
 if SMOKE_TEST:
-    cfg.memory.store_size = 50
-    cfg.data.qf = 5
-    cfg.data.retain_size = 10
-    cfg.data.test_size = 10
-    cfg.parameter.epochs = 1
+    cfg = apply_overrides(cfg, {
+        "memory": {"store_size": 50},
+        "data": {"qf": 5, "retain_size": 10, "test_size": 10},
+        "parameter": {"epochs": 1},
+    })
+cfg = apply_overrides(cfg, OVERRIDES)
 torch.manual_seed(cfg.data.seed)
 
 if not factory.data_dir(cfg).exists():
@@ -579,9 +587,12 @@ if not os.environ.get("OPENROUTER_API_KEY"):
 
 print(f"Config: {CONFIG_PATH}{' (SMOKE TEST)' if SMOKE_TEST else ''}")
 print(f"Model:  {cfg.model.name} | 4-bit: {cfg.quantization.student_4bit}")
-print(f"Device: {factory.resolve_device()} | dtype: {factory.resolve_dtype(cfg.model.dtype)}")
-print(f"LoRA: r={cfg.lora.r} alpha={cfg.lora.alpha} lr={cfg.parameter.learning_rate}")
-print(f"Reference: {cfg.reference.mode} | lambda_F={cfg.parameter.lambda_f} T={cfg.parameter.temperature}")"""
+print(f"Device: {factory.resolve_device()} | dtype: {factory.student_dtype(cfg)}")
+print(f"Overrides: {OVERRIDES or 'none'}")
+print(f"LoRA:      {vars(cfg.lora)}")
+print(f"Training:  {vars(cfg.parameter)}")
+print(f"Reference: {cfg.reference.mode}")
+print(f"Eval:      {vars(cfg.eval)}")"""
 
 SPLITS_CELL = """splits = factory.make_splits(cfg)
 
@@ -874,12 +885,14 @@ display(table)
 record = {
     "config": CONFIG_PATH,
     "smoke_test": SMOKE_TEST,
+    "overrides": OVERRIDES,
     "model": cfg.model.name,
     "dataset": cfg.data.dataset,
     "qf": cfg.data.qf,
     "lora": vars(cfg.lora),
     "quantization": vars(cfg.quantization),
     "parameter": vars(cfg.parameter),
+    "eval": vars(cfg.eval),
     "reference": cfg.reference.mode,
     "checkpoint": str(checkpoint),
     "results": results,
@@ -1179,13 +1192,17 @@ import torch
 from dotenv import load_dotenv
 
 from sbu import factory
-from sbu.config import load_config
+from sbu.config import apply_overrides, load_config
 from sbu.eval.cross_agent_backflow import run_full_experiment
 
 load_dotenv()
 
 CONFIG_PATH = "../configs/colab_qlora.yaml"  # II-Medical-8B, QLoRA, one Colab GPU
 DATASETS = ("medqa", "medmcqa", "medreason")
+
+# Per-run changes without editing + pushing the config file (validated, see
+# notebooks 03-05). Keep them equal to 03-05 to reuse their trained adapters.
+OVERRIDES = {}
 
 __DRIVE__
 
@@ -1195,11 +1212,10 @@ def load_cfg(dataset: str):
 
     Same settings as notebooks 03-05, so the Coordinator reuses the adapters
     those notebooks trained instead of training again.\"\"\"
-    cfg = load_config(CONFIG_PATH)
-    cfg.data.dataset = dataset
+    cfg = apply_overrides(load_config(CONFIG_PATH), {"data": {"dataset": dataset}})
     if CHECKPOINT_DIR:
-        cfg.parameter.checkpoint_dir = CHECKPOINT_DIR
-    return cfg
+        cfg = apply_overrides(cfg, {"parameter": {"checkpoint_dir": CHECKPOINT_DIR}})
+    return apply_overrides(cfg, OVERRIDES)
 
 
 # Download any dataset not on this machine yet
@@ -1272,13 +1288,12 @@ runs `parameter.epochs` of fine-tuning over `qf + retain_size` examples to
 unlearn the Coordinator -- none of that is controlled by
 `multiagent.n_questions` alone, so every size knob needs shrinking here,
 not just the question count, or this "smoke test" runs at full scale."""),
-        code("""smoke_cfg = load_cfg("medqa")
-smoke_cfg.memory.store_size = 20
-smoke_cfg.data.qf = 5
-smoke_cfg.data.retain_size = 5
-smoke_cfg.data.test_size = 5
-smoke_cfg.parameter.epochs = 1
-smoke_cfg.multiagent.n_questions = 2
+        code("""smoke_cfg = apply_overrides(load_cfg("medqa"), {
+    "memory": {"store_size": 20},
+    "data": {"qf": 5, "retain_size": 5, "test_size": 5},
+    "parameter": {"epochs": 1},
+    "multiagent": {"n_questions": 2},
+})
 smoke_result = run_full_experiment(smoke_cfg)
 free_gpu()
 pd.Series(smoke_result["summary"])"""),

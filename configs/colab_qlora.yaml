@@ -75,8 +75,8 @@ data:
 
 eval:
   # Model-card protocol: reason step by step, answer in \boxed{}; sampled
-  batch_size: 8
-  max_new_tokens: 2048     # cut-off reasoning = "no answer"
+  batch_size: 4            # KV cache grows with batch x tokens: 4 x ~4.5k fits a T4
+  max_new_tokens: 4096     # cut-off reasoning = "no answer"
   temperature: 0.6
   top_p: 0.9
   judge_model: "openai/gpt-4o-mini"
