@@ -118,12 +118,14 @@ class GenerateStub(torch.nn.Module):
         return torch.cat([input_ids, extra], dim=1)
 
 
-def test_generate_answers_greedy_and_strips_think():
+def test_generate_answers_greedy_and_keeps_reasoning():
     tok = ToyTokenizer()
     continuation = tok.encode("<think> hmm </think> metformin")
     model = GenerateStub(continuation)
     answers = generate_answers(model, tok, ["q one", "a longer q two"], 8)
-    assert answers == ["metformin", "metformin"]
+    # The full text: callers decide (judge: strip_think; MCQ: parse all of it)
+    assert answers == ["<think> hmm </think> metformin"] * 2
+    assert [strip_think(a) for a in answers] == ["metformin", "metformin"]
     assert model.seen == {"do_sample": False, "max_new_tokens": 8}
     assert model.sampling == {}
     assert tok.padding_side == "right"  # restored after left-padded generation

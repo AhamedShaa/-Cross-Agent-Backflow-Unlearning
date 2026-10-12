@@ -3,8 +3,9 @@ Open-ended evaluation (MedReason) with an LLM judge
 ====================================================
 
 1. generate_answers: decoding from the model under evaluation (greedy, or
-   sampling with temperature/top_p); Qwen3-style <think>...</think>
-   reasoning blocks are stripped.
+   sampling with temperature/top_p). It returns the FULL text, reasoning
+   included; callers post-process it: the judge sees strip_think(text) (the
+   final answer only), MCQ parsing searches all of it (sbu.eval.mcq).
 2. LLMJudge: asks a judge model (via OpenRouter) whether each candidate
    answer is medically equivalent to the reference answer.
 
@@ -74,7 +75,8 @@ def generate_answers(
     top_p: float = 1.0,
 ) -> list[str]:
     """
-    Answers for each question, with <think> blocks stripped.
+    The full generated text for each question, <think> reasoning included
+    (an answer cut off mid-reasoning keeps everything it wrote).
 
     use_chat_template: wrap the question in the tokenizer's chat template
     when it has one (instruction/chat models); otherwise use a plain
@@ -116,10 +118,9 @@ def generate_answers(
                 **sampling,
             )
             new_tokens = out[:, enc["input_ids"].shape[1] :]
-            for seq in new_tokens:
-                answers.append(
-                    strip_think(tokenizer.decode(seq, skip_special_tokens=True))
-                )
+            answers.extend(
+                tokenizer.decode(seq, skip_special_tokens=True) for seq in new_tokens
+            )
     finally:
         tokenizer.padding_side = padding_side
         model.train(was_training)

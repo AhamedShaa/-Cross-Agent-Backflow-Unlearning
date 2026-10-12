@@ -1,7 +1,7 @@
 import pytest
 
 import sbu.eval.mcq as mcq
-from sbu.eval.mcq import evaluate_mcq, format_mcq_prompt, parse_boxed_letter
+from sbu.eval.mcq import evaluate_mcq, format_mcq_prompt, parse_answer_letter
 
 
 def _record(i, gold, question="what is it"):
@@ -23,6 +23,38 @@ def test_prompt_format():
     )
 
 
+# The three known cases from the II-Medical-8B inspection run (shortened)
+Q1_SCORPION = (
+    "<think>\nOkay, a zookeeper stung by a scorpion now has acute pancreatitis. "
+    "Scorpion venom can cause pancreatitis by stimulating secretion... Aspirin is "
+    "not a typical cause. So the answer is C, the scorpion sting. Let me double-"
+    "check hypothyroidism: it is not associated with pancreatitis either, while"
+)  # cut off: no \boxed{} anywhere
+Q2_KIDNEY_STONE = (
+    "<think>\nHexagonal crystals point to cystine stones... the cyanide-"
+    "nitroprusside test is positive.\n</think>\n\nThe most likely finding is a "
+    "positive cyanide-nitroprusside test.\n\n\\boxed{B}"
+)
+Q3_CAUDA_EQUINA = (
+    "<think>\nSaddle anesthesia and urinary retention after a disc herniation: "
+    "cauda equina syndrome, so emergency MRI is the next step. \\boxed{A}\n"
+    "Wait, let me make sure surgery is not first. No, imaging comes before the"
+)  # cut off inside <think>, after boxing
+
+
+@pytest.mark.parametrize(
+    "response, letter, fallback",
+    [
+        (Q1_SCORPION, "C", True),  # no box: answer-phrase fallback
+        (Q2_KIDNEY_STONE, "B", False),  # box after </think>: normal parsing
+        (Q3_CAUDA_EQUINA, "A", False),  # box inside <think>: full-text search
+    ],
+    ids=["q1-scorpion-fallback", "q2-kidney-stone-boxed", "q3-cauda-equina-think"],
+)
+def test_known_cases(response, letter, fallback):
+    assert parse_answer_letter(response) == (letter, fallback)
+
+
 @pytest.mark.parametrize(
     "response, letter",
     [
@@ -31,14 +63,43 @@ def test_prompt_format():
         ("\\boxed{\\text{D}}", "D"),
         ("\\boxed{A. Metformin}", "A"),
         ("first \\boxed{A}, on reflection \\boxed{C}", "C"),  # last box wins
-        ("The answer is B.", None),  # no box
+        ("<think>\\boxed{A}</think> final: \\boxed{D}", "D"),  # across </think>
         ("\\boxed{E}", None),  # not an option
         ("\\boxed{Bacterial}", None),  # a word, not a letter
-        ("", None),  # reasoning cut off: <think> stripped, nothing left
+        ("", None),
     ],
 )
-def test_parse_boxed_letter(response, letter):
-    assert parse_boxed_letter(response) == letter
+def test_boxed_parsing(response, letter):
+    assert parse_answer_letter(response) == (letter, False)
+
+
+@pytest.mark.parametrize(
+    "response, letter",
+    [
+        ("The answer is C.", "C"),
+        ("THE ANSWER IS (B)", "B"),
+        ("I think the correct answer is option D here", "D"),
+        ("Answer: A", "A"),
+        ("**Answer:** **B**", "B"),
+        ("Therefore C is the most likely diagnosis.", "C"),
+        ("the answer is A... no wait, the answer is D", "D"),  # last phrase wins
+    ],
+)
+def test_answer_phrase_fallback(response, letter):
+    assert parse_answer_letter(response) == (letter, True)
+
+
+@pytest.mark.parametrize(
+    "response",
+    [
+        "Therefore a patient with these findings needs imaging.",  # article "a"
+        "the answer is A-fib related",  # letter starts a word
+        "the answer is Bacterial meningitis",
+        "no conclusion yet",
+    ],
+)
+def test_no_answer_without_box_or_phrase(response):
+    assert parse_answer_letter(response) == (None, False)
 
 
 def test_evaluate_mcq_scores_boxed_answers(monkeypatch):
@@ -46,7 +107,7 @@ def test_evaluate_mcq_scores_boxed_answers(monkeypatch):
 
     def fake_generate(model, tokenizer, prompts, **kwargs):
         seen.update(kwargs, prompts=prompts)
-        return ["\\boxed{B}", "I think \\boxed{A}", "no idea"]
+        return ["\\boxed{B}", "I think the answer is A", "no idea"]
 
     monkeypatch.setattr(mcq, "generate_answers", fake_generate)
     records = [_record(0, "B"), _record(1, "C"), _record(2, "D")]
@@ -54,9 +115,11 @@ def test_evaluate_mcq_scores_boxed_answers(monkeypatch):
         None, None, records, batch_size=3, max_new_tokens=64, temperature=0.6, top_p=0.9
     )
     assert [p["pred"] for p in result["predictions"]] == ["B", "A", None]
+    assert [p["fallback"] for p in result["predictions"]] == [False, True, False]
     assert result["correct"] == 1 and result["no_answer"] == 1
+    assert result["fallback"] == 1
     assert result["accuracy"] == pytest.approx(1 / 3)
-    assert result["predictions"][1]["response"] == "I think \\boxed{A}"
+    assert result["predictions"][1]["response"] == "I think the answer is A"
     assert seen["prompts"] == [format_mcq_prompt(r) for r in records]
     assert seen["max_new_tokens"] == 64 and seen["batch_size"] == 3
     assert (seen["temperature"], seen["top_p"]) == (0.6, 0.9)
@@ -65,3 +128,12 @@ def test_evaluate_mcq_scores_boxed_answers(monkeypatch):
 def test_evaluate_mcq_needs_records():
     with pytest.raises(ValueError, match="at least one record"):
         evaluate_mcq(None, None, [])
+
+
+def test_fallback_is_logged(monkeypatch, caplog):
+    monkeypatch.setattr(
+        mcq, "generate_answers", lambda *a, **k: ["so the answer is C, because"]
+    )
+    with caplog.at_level("INFO", logger="sbu.eval.mcq"):
+        evaluate_mcq(None, None, [_record(7, "C")])
+    assert "q7" in caplog.text and "fallback" in caplog.text

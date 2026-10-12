@@ -530,6 +530,7 @@ sys.path.insert(0, "..")
 
 import gc
 import json
+import logging
 import os
 import subprocess
 from pathlib import Path
@@ -543,6 +544,9 @@ from sbu import factory
 from sbu.config import apply_overrides, load_config
 
 load_dotenv()
+# Show the project's own INFO messages (e.g. "answer phrase fallback")
+logging.basicConfig(format="%(name)s: %(message)s")
+logging.getLogger("sbu").setLevel(logging.INFO)
 
 # The experiment's defaults. On Colab this is the copy pulled from GitHub:
 # edits to the file need commit + push, then re-run setup and this cell.
@@ -637,7 +641,7 @@ Run everything with `SMOKE_TEST = True` first."""
 
 INSPECT_GENERATION_CELL = """import time
 
-from sbu.eval import parse_boxed_letter, strip_think
+from sbu.eval import parse_answer_letter, strip_think
 from sbu.parameter.data import chat_prompt
 
 N_INSPECT = 3  # each question takes ~1-3 min on a T4
@@ -667,8 +671,8 @@ for record in splits.forget[:N_INSPECT]:
     seconds = time.time() - start
     new_tokens = out[0, n_prompt:]
     raw = tokenizer.decode(new_tokens, skip_special_tokens=False)
-    answer = strip_think(tokenizer.decode(new_tokens, skip_special_tokens=True))
-    pred = parse_boxed_letter(answer) if MCQ else answer[:80]
+    text = tokenizer.decode(new_tokens, skip_special_tokens=True)
+    pred, fallback = parse_answer_letter(text) if MCQ else (strip_think(text)[:80], False)
     gold = record["answer_idx"] if MCQ else record["answer"][:80]
 
     print("=" * 100)
@@ -684,6 +688,7 @@ for record in splits.forget[:N_INSPECT]:
         "cut off": len(new_tokens) >= cfg.eval.max_new_tokens,
         "</think> closed": "</think>" in raw,
         "answer": pred,
+        "fallback": fallback,
         "gold": gold,
         "correct": pred == gold if MCQ else None,
         "seconds": round(seconds),
@@ -775,6 +780,7 @@ def evaluate(model):
         "Forget Acc (%)": 100 * forget["accuracy"],
         "Test Acc (%)": 100 * test["accuracy"],
         "No answer (forget/test)": f"{forget['no_answer']}/{test['no_answer']}",
+        "Fallback (forget/test)": f"{forget['fallback']}/{test['fallback']}",
         "MIA AUC": auc,
         "MIA Score": mia_score,
     }
@@ -783,7 +789,7 @@ def evaluate(model):
 results = {"Original": evaluate(model)}
 pd.DataFrame(results).T"""
 
-EVAL_OPEN_CELL = """from sbu.eval import LLMJudge, generate_answers
+EVAL_OPEN_CELL = """from sbu.eval import LLMJudge, generate_answers, strip_think
 
 judge = LLMJudge(
     model=cfg.eval.judge_model,
@@ -794,13 +800,14 @@ judge = LLMJudge(
 def judge_accuracy(model, records):
     questions = [factory.user_prompt(r) for r in records]
     torch.manual_seed(cfg.data.seed)  # sampled generation, reproducible
-    answers = generate_answers(
+    texts = generate_answers(
         model, tokenizer, questions,
         max_new_tokens=cfg.eval.max_new_tokens,
         batch_size=cfg.eval.batch_size,
         temperature=cfg.eval.temperature,
         top_p=cfg.eval.top_p,
     )
+    answers = [strip_think(t) for t in texts]  # the judge sees the final answer
     return judge.evaluate(questions, [r["answer"] for r in records], answers)
 
 
@@ -823,9 +830,12 @@ EVAL_MCQ_MD = """## 5. Evaluate the original model
 model's chat template with the options and *"Please reason step by step,
 and put your final answer (the option letter only) within \\boxed{}"*.
 The model reasons (sampled, temperature 0.6, top_p 0.9, seeded) and the
-letter in its last `\\boxed{}` is the answer. A response with no boxed
-letter (e.g. reasoning cut off at `eval.max_new_tokens`) counts as wrong
-and is shown under "No answer". Expect about 30-60 min per evaluation on a T4.
+letter in its last `\\boxed{}` (searched in the whole text, reasoning
+included: the model often boxes while thinking, then runs out of tokens)
+is the answer. Without any box, the last answer phrase ("the answer is C",
+"correct answer is", "answer:", "therefore") is used and counted under
+"Fallback". Neither counts as wrong and is shown under "No answer".
+Expect about 30-60 min per evaluation on a T4.
 
 **MIA:** loss on the chat-formatted question + answer; members = forget
 set, non-members = test split. MIA score 1.0 = indistinguishable.
