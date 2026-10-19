@@ -32,6 +32,7 @@ parameter:
   # finished one is reused. The notebooks point this at Google Drive when
   # it can be mounted (the runtime disk is wiped when Colab disconnects).
   checkpoint_dir: "outputs/checkpoints"
+  checkpoint_every: 25     # also save every 25 optimizer updates (~10 min)
 
 lora:
   r: 16                    # raise to 32/64 if forget accuracy does not drop enough

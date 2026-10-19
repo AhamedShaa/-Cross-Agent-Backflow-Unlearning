@@ -506,6 +506,26 @@ if IN_COLAB:
     "__REPO_URL__", REPO_URL
 )
 
+# Environment: Colab (one GPU) or a local multi-GPU machine (03-05, 08)
+ENV_CELL = """import torch
+
+# The config follows the environment; set CONFIG_PATH by hand to override.
+CONFIG_PATH = (
+    "../configs/colab_qlora.yaml"   # one Colab GPU, uniform reference, Drive
+    if IN_COLAB
+    else "../configs/local_4gpu.yaml"  # local GPUs, random reference, ./checkpoints
+)
+
+assert torch.cuda.is_available(), (
+    "No CUDA GPU found: this notebook loads an 8B model. On Colab pick a GPU "
+    "runtime; locally check the NVIDIA driver and the CUDA build of torch."
+)
+print(f"Environment: {'Colab' if IN_COLAB else 'local'} | config: {CONFIG_PATH}")
+for i in range(torch.cuda.device_count()):
+    free, total = torch.cuda.mem_get_info(i)
+    print(f"  cuda:{i} {torch.cuda.get_device_name(i)}: "
+          f"{free / 1e9:.1f} / {total / 1e9:.1f} GB free")"""
+
 # Checkpoint root for the notebooks that train (03-05, 08)
 DRIVE_CHECKPOINTS = """# Checkpoints (LoRA adapters + optimizer, saved every epoch) and evaluation
 # results (generations, metrics, MIA, saved per batch) let an interrupted run
@@ -551,9 +571,9 @@ load_dotenv()
 logging.basicConfig(format="%(name)s: %(message)s")
 logging.getLogger("sbu").setLevel(logging.INFO)
 
-# The experiment's defaults. On Colab this is the copy pulled from GitHub:
-# edits to the file need commit + push, then re-run setup and this cell.
-CONFIG_PATH = "../configs/colab_qlora.yaml"  # II-Medical-8B, QLoRA, one Colab GPU
+# CONFIG_PATH (set by the environment cell) holds the experiment's defaults.
+# On Colab the file is the copy pulled from GitHub: edits need commit + push,
+# then re-run setup and this cell.
 
 # Smoke test: a tiny run (minutes) that checks the GPU fits and every step
 # works. Run it first, then set False for the real experiment.
@@ -620,16 +640,18 @@ if "model" in globals():
     del model
     gc.collect()
     torch.cuda.empty_cache()
-if torch.cuda.is_available():
-    free, total = torch.cuda.mem_get_info()
-    print(f"GPU free before loading: {free / 1e9:.1f} / {total / 1e9:.1f} GB")
+free = sum(torch.cuda.mem_get_info(i)[0] for i in range(torch.cuda.device_count()))
+print(f"GPU free before loading: {free / 1e9:.1f} GB on {torch.cuda.device_count()} GPU(s)")
 
 model, tokenizer = factory.load_model_and_tokenizer(cfg)
 # Identity check: expect Intelligent-Internet/II-Medical-8B, Qwen3ForCausalLM
 print(f"Loaded {model.config._name_or_path} ({model.config.architectures[0]}): "
       f"{model.get_memory_footprint() / 1e9:.1f} GB of weights, dtype={model.dtype}")
-if torch.cuda.is_available():
-    print(f"GPU memory allocated: {torch.cuda.memory_allocated() / 1e9:.1f} GB")"""
+# Placement: with device_map "auto" the layers are split across the GPUs
+placement = pd.Series(model.hf_device_map).astype(str).value_counts().sort_index()
+print("Modules per device:", placement.to_dict())
+for i in range(torch.cuda.device_count()):
+    print(f"  cuda:{i}: {torch.cuda.memory_allocated(i) / 1e9:.1f} GB allocated")"""
 
 INSPECT_MD = """## 3. Inspect what the model sees (before training)
 
@@ -1011,6 +1033,7 @@ settings, so changing a hyperparameter starts a fresh run.
 **Paper reference:** Section 4"""),
         md("## Setup"),
         code(COLAB_SETUP),
+        code(ENV_CELL),
         code(
             CONFIG_CELL.replace("__DRIVE__", DRIVE_CHECKPOINTS).replace(
                 "__DATASET__", dataset
@@ -1268,8 +1291,7 @@ from sbu.eval.cross_agent_backflow import run_full_experiment
 
 load_dotenv()
 
-CONFIG_PATH = "../configs/colab_qlora.yaml"  # II-Medical-8B, QLoRA, one Colab GPU
-DATASETS = ("medqa", "medmcqa", "medreason")
+DATASETS = ("medqa", "medmcqa", "medreason")  # CONFIG_PATH: environment cell
 
 # Per-run changes without editing + pushing the config file (validated, see
 # notebooks 03-05). Keep them equal to 03-05 to reuse their trained adapters.
@@ -1349,6 +1371,7 @@ below -- confirms the GPU fits and the real embedding/judge calls work end
 to end."""),
         md("## Setup"),
         code(COLAB_SETUP),
+        code(ENV_CELL),
         code(MULTIAGENT_SETUP.replace("__DRIVE__", DRIVE_CHECKPOINTS)),
         md("""## Smoke test
 

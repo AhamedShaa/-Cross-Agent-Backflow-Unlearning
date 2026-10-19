@@ -34,14 +34,17 @@ QLoRA is the same loop with a student the caller loaded in 4-bit
 (sbu.factory.load_model_and_tokenizer); the trainer does not need to know.
 
 Checkpoints: with a checkpoint_dir, the adapters, optimizer state and loss
-history are saved after every epoch. unlearn() resumes from the last saved
-epoch, and returns at once if the run already finished, so a Colab
-disconnect costs at most one epoch and a trained run is never retrained.
+history are saved every checkpoint_every optimizer updates and at the end of
+every epoch. unlearn() resumes from the exact batch it stopped at (the
+sampler's per-epoch order is reproducible), and returns at once if the run
+already finished, so a disconnect, crash or power loss costs at most
+checkpoint_every updates and a trained run is never retrained.
 
 Paper reference: Section 3.2.2, Algorithm 1 Step B
 """
 
 import shutil
+from collections import Counter
 from pathlib import Path
 
 import torch
@@ -87,6 +90,7 @@ class ParameterUnlearner:
         reference_device: str | None = None,
         checkpoint_dir: str | Path | None = None,
         gradient_accumulation_steps: int = 1,
+        checkpoint_every: int = 0,
     ):
         """
         Args:
@@ -108,17 +112,23 @@ class ParameterUnlearner:
                               student was loaded with device_map (accelerate
                               already placed it); inputs follow the student.
             reference_device: where to put the reference model
-                              (None = the student's first device)
-            checkpoint_dir:   where to save a checkpoint after every epoch
-                              and resume from (None = no checkpoints)
+                              (None = the student's first device; "auto" =
+                              split across all GPUs by accelerate, for a
+                              reference larger than one GPU)
+            checkpoint_dir:   where to save checkpoints and resume from
+                              (None = no checkpoints)
             gradient_accumulation_steps: batches whose gradients are summed
                               before each optimizer update (effective batch =
                               batch size x this; memory stays one batch)
+            checkpoint_every: also save every N optimizer updates within an
+                              epoch (0 = only at epoch ends)
         """
         if reference_mode not in REFERENCE_MODES:
             raise ValueError(f"reference_mode must be one of {REFERENCE_MODES}")
         if gradient_accumulation_steps < 1:
             raise ValueError("gradient_accumulation_steps must be >= 1")
+        if checkpoint_every < 0:
+            raise ValueError("checkpoint_every must be >= 0")
 
         self.lambda_f = lambda_f
         self.temperature = temperature
@@ -126,6 +136,7 @@ class ParameterUnlearner:
         self.reference_mode = reference_mode
         self.checkpoint_dir = Path(checkpoint_dir) if checkpoint_dir else None
         self.gradient_accumulation_steps = gradient_accumulation_steps
+        self.checkpoint_every = checkpoint_every
 
         # Student model (the one we are modifying). A model dispatched with
         # device_map (always the case for 4-bit) must not be moved with .to().
@@ -144,8 +155,12 @@ class ParameterUnlearner:
             reference = AutoModelForCausalLM.from_config(
                 student_model.config, dtype=student_model.dtype
             )
-            self.reference_device = reference_device or self.device
-            self.reference = reference.to(self.reference_device)
+            if reference_device == "auto":
+                self.reference = _dispatch_across_gpus(reference, student_model.dtype)
+                self.reference_device = str(next(self.reference.parameters()).device)
+            else:
+                self.reference_device = reference_device or self.device
+                self.reference = reference.to(self.reference_device)
             self.reference.eval()  # inference mode only
 
             # Freeze reference model: no gradients, no updates, ever
@@ -241,11 +256,14 @@ class ParameterUnlearner:
         self.optimizer.step()
         self.optimizer.zero_grad()
 
-    def _save_checkpoint(self, epochs_done: int, history: list[dict]) -> None:
+    def _save_checkpoint(
+        self, epochs_done: int, batches_done: int, history: list[dict]
+    ) -> None:
         """
-        Save adapters + optimizer + history to checkpoint_dir/last. Written to
-        a temporary folder first, so an interrupted save never corrupts the
-        previous checkpoint.
+        Save adapters + optimizer + history to checkpoint_dir/last, after
+        `epochs_done` full epochs and `batches_done` batches of the next one.
+        Written to a temporary folder first, so an interrupted save never
+        corrupts the previous checkpoint.
         """
         last = self.checkpoint_dir / "last"
         tmp = self.checkpoint_dir / "last.tmp"
@@ -254,6 +272,7 @@ class ParameterUnlearner:
         torch.save(
             {
                 "epochs_done": epochs_done,
+                "batches_done": batches_done,
                 "optimizer": self.optimizer.state_dict(),
                 "history": history,
             },
@@ -262,21 +281,28 @@ class ParameterUnlearner:
         shutil.rmtree(last, ignore_errors=True)
         tmp.rename(last)
 
-    def _load_checkpoint(self) -> tuple[int, list[dict]]:
-        """Restore the newest complete checkpoint; (0, []) if there is none."""
+    def _load_checkpoint(self) -> tuple[int, int, list[dict]]:
+        """
+        Restore the newest complete checkpoint:
+        (epochs_done, batches_done, history); (0, 0, []) if there is none.
+        """
         for folder in (self.checkpoint_dir / "last", self.checkpoint_dir / "last.tmp"):
             if (folder / TRAINER_STATE).exists():
                 break
         else:
-            return 0, []
+            return 0, 0, []
         weights = load_peft_weights(str(folder), device=self.device)
         set_peft_model_state_dict(self.student, weights)
         state = torch.load(
             folder / TRAINER_STATE, map_location=self.device, weights_only=True
         )
         self.optimizer.load_state_dict(state["optimizer"])
-        print(f"Loaded checkpoint {folder}: {state['epochs_done']} epoch(s) done")
-        return state["epochs_done"], state["history"]
+        batches_done = state.get("batches_done", 0)  # older checkpoints: epoch ends
+        print(
+            f"Loaded checkpoint {folder}: {state['epochs_done']} epoch(s) "
+            f"+ {batches_done} batch(es) done"
+        )
+        return state["epochs_done"], batches_done, state["history"]
 
     def unlearn(
         self,
@@ -294,11 +320,12 @@ class ParameterUnlearner:
               Compute L_KL on forget samples
               Update θ ← θ - η·∇θ(L_CE + λ_F·T²·L_KL)
 
-        With a checkpoint_dir, training starts after the last saved epoch
-        and a checkpoint is saved at the end of every epoch.
+        With a checkpoint_dir, training resumes at the batch after the last
+        checkpoint (every checkpoint_every updates, and every epoch end).
 
         Args:
-            dataloader: DataLoader yielding mixed batches
+            dataloader: DataLoader yielding mixed batches (its batch sampler's
+                        set_epoch, if any, fixes each epoch's order)
             epochs: total number of training epochs (paper uses ~3-5)
             log_every: print loss every N steps
 
@@ -306,22 +333,33 @@ class ParameterUnlearner:
             history: list of loss dicts for analysis (all epochs, including
                      those restored from a checkpoint)
         """
-        start, history = self._load_checkpoint() if self.checkpoint_dir else (0, [])
-        if start >= epochs:
-            print(f"Already trained for {start} epoch(s): skipping training")
+        start_epoch, skip, history = (
+            self._load_checkpoint() if self.checkpoint_dir else (0, 0, [])
+        )
+        if start_epoch >= epochs:
+            print(f"Already trained for {start_epoch} epoch(s): skipping training")
             return history
         global_step = len(history)
+        save_every = self.checkpoint_every * self.gradient_accumulation_steps
+        sampler = getattr(dataloader, "batch_sampler", None)
 
-        for epoch in range(start, epochs):
-            epoch_losses = []
+        for epoch in range(start_epoch, epochs):
+            if hasattr(sampler, "set_epoch"):
+                sampler.set_epoch(epoch)  # same order as before an interruption
+            done = skip if epoch == start_epoch else 0
+            epoch_losses = [h["total"] for h in history[len(history) - done :]]
 
             for i, batch in enumerate(dataloader, start=1):
+                if i <= done:
+                    continue  # trained before the interruption
                 loss_dict = self.train_step(batch)
-                if i % self.gradient_accumulation_steps == 0:
-                    self._update()
                 history.append(loss_dict)
                 epoch_losses.append(loss_dict["total"])
                 global_step += 1
+                if i % self.gradient_accumulation_steps == 0:
+                    self._update()
+                    if self.checkpoint_dir and save_every and i % save_every == 0:
+                        self._save_checkpoint(epoch, i, history)
 
                 if global_step % log_every == 0:
                     avg_loss = sum(epoch_losses[-log_every:]) / min(
@@ -341,7 +379,7 @@ class ParameterUnlearner:
             avg_epoch_loss = sum(epoch_losses) / len(epoch_losses)
             print(f"Epoch {epoch+1}/{epochs} | " f"Avg Loss: {avg_epoch_loss:.4f}")
             if self.checkpoint_dir:
-                self._save_checkpoint(epoch + 1, history)
+                self._save_checkpoint(epoch + 1, 0, history)
 
         return history
 
@@ -349,3 +387,22 @@ class ParameterUnlearner:
         """Return the unlearned student (the peft model, adapters active)."""
         self.student.eval()
         return self.student
+
+
+def _dispatch_across_gpus(
+    model: torch.nn.Module, dtype: torch.dtype
+) -> torch.nn.Module:
+    """
+    Split a model over the GPUs' free memory (accelerate). Used for a random
+    reference larger than one GPU (8B fp16 = ~16 GB on 11 GB cards).
+    """
+    from accelerate import dispatch_model, infer_auto_device_map
+
+    device_map = infer_auto_device_map(
+        model, no_split_module_classes=model._no_split_modules, dtype=dtype
+    )
+    placed = Counter(str(d) for d in device_map.values())
+    print(f"Reference split (modules per device): {dict(placed)}")
+    if any(d in ("cpu", "disk") for d in placed) and torch.cuda.is_available():
+        print("WARNING: part of the reference is on the CPU/disk (slow): GPUs are full")
+    return dispatch_model(model, device_map=device_map)

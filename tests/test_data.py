@@ -159,3 +159,13 @@ def test_new_order_each_epoch_reproducible_by_seed():
 def test_batch_must_hold_both_kinds(forget_per_batch):
     with pytest.raises(ValueError, match="forget_per_batch"):
         MixedBatchSampler(10, 5, batch_size=2, forget_per_batch=forget_per_batch)
+
+
+def test_set_epoch_reproduces_an_epoch_order():
+    sampler = MixedBatchSampler(50, 10, 2, 1, seed=3)
+    epochs = _epochs(sampler, n=3)
+    again = MixedBatchSampler(50, 10, 2, 1, seed=3)
+    again.set_epoch(2)
+    assert list(again) == epochs[2]  # resume straight into epoch 2
+    again.set_epoch(0)
+    assert list(again) == epochs[0]

@@ -6,6 +6,7 @@ data/
 # Model checkpoints
 checkpoints/
 outputs/
+results/
 wandb/
 
 # Python

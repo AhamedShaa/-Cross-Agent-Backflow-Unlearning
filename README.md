@@ -46,7 +46,8 @@ sbu-project/
 ├── scripts/
 │   └── download_data.py        # Download and prepare datasets
 ├── configs/
-│   └── colab_qlora.yaml        # II-Medical-8B, QLoRA, one Colab GPU
+│   ├── colab_qlora.yaml        # II-Medical-8B, QLoRA, one Colab GPU
+│   └── local_4gpu.yaml         # the same on a local 4 x 11 GB GPU machine
 ├── data/                       # Downloaded datasets (gitignored)
 ├── requirements.txt            # Pinned dependencies
 ├── pyproject.toml              # Package + tooling configuration
@@ -82,6 +83,12 @@ uv sync --extra dev
 
 The experiments (notebooks 03-05, 08) unlearn II-Medical-8B with QLoRA and
 run on one Google Colab GPU (T4 15 GB is enough; L4 or A100 is faster).
+
+**Locally (multi-GPU):** `uv sync --extra dev`, put `OPENROUTER_API_KEY` in
+`.env`, select the "SBU Project" kernel and run the notebook. It detects that
+it is not on Colab, checks CUDA, prints the GPUs and uses
+`configs/local_4gpu.yaml` (checkpoints in `./checkpoints`, results in
+`./results`, saved during training/evaluation so a crash resumes).
 
 With the VS Code Colab extension:
 1. Push your code to GitHub (the notebook setup cell clones / pulls it on the runtime)

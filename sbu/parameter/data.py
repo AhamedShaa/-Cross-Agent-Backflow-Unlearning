@@ -195,7 +195,11 @@ class MixedBatchSampler(Sampler[list[int]]):
     One epoch is one shuffled pass over the retain set. The forget set is
     smaller, so it is cycled (reshuffled on every pass): at 500 retain and
     100 forget with 1 + 1 per batch, each forget sample appears ~5x per epoch.
-    Every epoch draws a new order; the same seed gives the same orders.
+
+    Epoch e's order depends only on (seed, e), like PyTorch's
+    DistributedSampler: set_epoch(e) reproduces it exactly, which is how an
+    interrupted training run resumes at the same batch. Without set_epoch,
+    each new iteration moves on to the next epoch's order.
     """
 
     def __init__(
@@ -214,20 +218,27 @@ class MixedBatchSampler(Sampler[list[int]]):
         self.n_forget = n_forget
         self.forget_per_batch = forget_per_batch
         self.retain_per_batch = batch_size - forget_per_batch
-        self.generator = torch.Generator().manual_seed(seed)
+        self.seed = seed
+        self.epoch = 0
+
+    def set_epoch(self, epoch: int) -> None:
+        """The next iteration yields this epoch's order."""
+        self.epoch = epoch
 
     def __len__(self) -> int:
         return math.ceil(self.n_retain / self.retain_per_batch)
 
-    def _forget_stream(self):
+    def _forget_stream(self, generator: torch.Generator):
         """Forget indices (offset by n_retain), reshuffled on every pass."""
         while True:
-            for i in torch.randperm(self.n_forget, generator=self.generator):
+            for i in torch.randperm(self.n_forget, generator=generator):
                 yield self.n_retain + int(i)
 
     def __iter__(self):
-        retain = torch.randperm(self.n_retain, generator=self.generator).tolist()
-        forget = self._forget_stream()
+        generator = torch.Generator().manual_seed(self.seed + self.epoch)
+        self.epoch += 1
+        retain = torch.randperm(self.n_retain, generator=generator).tolist()
+        forget = self._forget_stream(generator)
         for start in range(0, self.n_retain, self.retain_per_batch):
             batch = retain[start : start + self.retain_per_batch]
             yield batch + [next(forget) for _ in range(self.forget_per_batch)]

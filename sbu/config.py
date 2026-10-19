@@ -90,7 +90,9 @@ class ReferenceConfig:
     # uniform: KL target is a uniform distribution; no reference model loaded
     # random needs a full-precision copy of the model (~16 GB for 8B in bf16)
     mode: str = "uniform"
-    device: str | None = None  # None = the student's (first) device
+    # None = the student's (first) device; "auto" = split across all GPUs
+    # (accelerate), for a reference larger than one GPU
+    device: str | None = None
 
 
 @dataclass
@@ -107,6 +109,9 @@ class ParameterConfig:
     # Root folder for per-run checkpoints (adapters + optimizer, every epoch);
     # relative paths resolve against the project root. None = no checkpoints.
     checkpoint_dir: str | None = None
+    # Also save every N optimizer updates within an epoch (0 = epoch ends only),
+    # so a crash or disconnect loses at most N updates
+    checkpoint_every: int = 25
 
 
 @dataclass
@@ -215,6 +220,8 @@ class SBUConfig:
             errors.append("parameter.temperature must be > 0")
         if not 1 <= self.parameter.forget_per_batch < self.parameter.batch_size:
             errors.append("parameter.forget_per_batch must be in [1, batch_size)")
+        if self.parameter.checkpoint_every < 0:
+            errors.append("parameter.checkpoint_every must be >= 0")
         if self.parameter.gradient_accumulation_steps < 1:
             errors.append("parameter.gradient_accumulation_steps must be >= 1")
         if self.eval.temperature < 0:

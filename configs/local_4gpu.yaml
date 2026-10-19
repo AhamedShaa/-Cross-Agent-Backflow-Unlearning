@@ -1,0 +1,98 @@
+# II-Medical-8B with QLoRA on a local machine with 4 x 11 GB GPUs (e.g.
+# RTX 2080 Ti). Picked automatically by notebooks 03-05 and 08 outside Colab.
+# Same model, LoRA, quantization and evaluation protocol as colab_qlora.yaml;
+# differences: the model and the random reference are split across the GPUs,
+# larger batches, local checkpoint/results folders.
+#
+# The student's base weights are frozen in 4-bit; only LoRA adapters (~45M
+# params, float32) and their Adam states train. The uniform KL target needs
+# no reference model. "auto" dtypes pick bfloat16 on L4/A100 and float16 on
+# the T4 (no native bf16), for both the unquantized modules (embeddings,
+# norms, lm_head) and the 4-bit matmuls: ~7.5 GB of GPU memory once loaded.
+
+model:
+  name: "Intelligent-Internet/II-Medical-8B"   # Qwen3-8B based
+  dtype: "auto"
+  device_map: "auto"       # split the 4-bit student across all visible GPUs
+  max_length: 448          # chat-formatted MedQA: p95 408 tokens; longer ones lose their start
+  trust_remote_code: false
+
+reference:
+  mode: "random"           # the paper's frozen random model (~16 GB fp16)
+  device: "auto"           # split across the GPUs (built on CPU first: ~16 GB RAM)
+
+parameter:
+  lambda_f: 1.5
+  temperature: 2.0
+  learning_rate: 1.0e-4    # LoRA: ~10x the usual full fine-tuning rate
+  epochs: 3
+  batch_size: 4            # sequences per step
+  forget_per_batch: 2      # every batch = 2 retain + 2 forget (same 1:1 mix as Colab)
+  gradient_accumulation_steps: 2   # effective batch 8, as on Colab (4 -> 16)
+  entropy_fallback: true
+  gradient_checkpointing: true
+  # Adapters + optimizer saved every epoch; an interrupted run resumes and a
+  # finished one is reused. The notebooks point this at Google Drive when
+  # it can be mounted (the runtime disk is wiped when Colab disconnects).
+  checkpoint_dir: "./checkpoints"   # relative to the project root
+  checkpoint_every: 25     # also save every 25 optimizer updates (~10 min)
+
+lora:
+  r: 16                    # raise to 32/64 if forget accuracy does not drop enough
+  alpha: 32                # 2 * r
+  dropout: 0.05
+  target_modules:
+    - q_proj
+    - k_proj
+    - v_proj
+    - o_proj
+    - gate_proj
+    - up_proj
+    - down_proj
+
+quantization:
+  student_4bit: true
+  bnb_quant_type: "nf4"
+  bnb_compute_dtype: "auto"
+  bnb_double_quant: true
+
+memory:
+  store_size: 2000
+  top_k: 5
+  oversampling_factor: 3
+  semantic_weight: 0.7
+  keyword_weight: 0.3
+  index_rebuild_threshold: 100
+  persist_dir: null
+
+embedding:
+  model: "text-embedding-ada-002"
+  api_base: "https://openrouter.ai/api/v1"
+
+data:
+  dataset: "medqa"         # each notebook sets its own dataset
+  data_dir: "data"
+  qf: 100                  # forget-set size (paper: 100 and 1000)
+  retain_size: 500
+  test_size: 200           # reasoning evaluation is slow: ~300 questions per evaluation
+  seed: 42
+
+eval:
+  # Model-card protocol: reason step by step, answer in \boxed{}; sampled
+  batch_size: 8            # KV cache spread across the GPUs with the layers
+  max_new_tokens: 4096     # cut-off reasoning = "no answer"
+  temperature: 0.6
+  top_p: 0.9
+  judge_model: "openai/gpt-4o-mini"
+  judge_cache: "outputs/judge_cache.jsonl"   # notebooks: on Google Drive
+  # Generations, metrics and MIA saved as computed, so a disconnected
+  # evaluation resumes. The notebooks point this at Google Drive.
+  results_dir: "./results"   # relative to the project root
+
+multiagent:
+  similarity_threshold: 0.3
+  leak_threshold: 0.75
+  judge_model: "openai/gpt-4o-mini"
+  write_received_to_memory: true
+  n_questions: 50
+  trace_output_dir: "outputs/multiagent_traces"

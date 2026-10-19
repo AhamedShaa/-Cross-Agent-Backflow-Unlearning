@@ -121,7 +121,12 @@ def load_model_and_tokenizer(cfg: SBUConfig):
 def _run_settings(cfg: SBUConfig) -> dict:
     """Every setting that changes the trained adapters (not epochs)."""
     parameter = asdict(cfg.parameter)
-    for key in ("epochs", "checkpoint_dir", "gradient_checkpointing"):
+    for key in (
+        "epochs",
+        "checkpoint_dir",
+        "checkpoint_every",
+        "gradient_checkpointing",
+    ):
         del parameter[key]
     return {
         "model": cfg.model.name,
@@ -243,6 +248,7 @@ def build_parameter_unlearner(cfg: SBUConfig, model) -> ParameterUnlearner:
         reference_device=cfg.reference.device,
         checkpoint_dir=run_dir,
         gradient_accumulation_steps=p.gradient_accumulation_steps,
+        checkpoint_every=p.checkpoint_every,
     )
 
 

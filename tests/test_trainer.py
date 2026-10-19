@@ -262,3 +262,111 @@ def test_accumulated_gradient_is_the_average_over_batches():
 def test_invalid_accumulation_rejected():
     with pytest.raises(ValueError, match="gradient_accumulation_steps"):
         _unlearner(gradient_accumulation_steps=0)
+
+
+# ─── Mid-epoch checkpoints (crash / power-loss safety) ──────────────
+
+
+def _bigger_loader(seed=0):
+    """8 retain + 4 forget, 1 + 1 per batch: 8 batches per epoch."""
+    gen = torch.Generator().manual_seed(1)
+    ids = torch.randint(1, 50, (12, 8), generator=gen)
+    mask = torch.ones_like(ids)
+    labels = ids.clone()
+    dataset = UnlearningDataset(
+        {"input_ids": ids[:8], "attention_mask": mask[:8], "labels": labels[:8]},
+        {"input_ids": ids[8:], "attention_mask": mask[8:]},
+    )
+    return create_dataloader(dataset, batch_size=2, forget_per_batch=1, seed=seed)
+
+
+def _deterministic_unlearner(**kwargs):
+    lora = default_lora_config(r=4, dropout=0.0)  # no randomness in training
+    return ParameterUnlearner(
+        tiny_qwen2(), lora, learning_rate=1e-2, device="cpu", **kwargs
+    )
+
+
+class Crash(Exception):
+    pass
+
+
+def _crash_after(unlearner, n_batches):
+    calls = []
+    step = unlearner.train_step
+
+    def crashing(batch):
+        if len(calls) == n_batches:
+            raise Crash
+        calls.append(1)
+        return step(batch)
+
+    unlearner.train_step = crashing
+
+
+def test_crash_mid_epoch_resumes_at_the_same_batch(tmp_path):
+    settings = dict(gradient_accumulation_steps=2, checkpoint_every=1)
+    reference = _deterministic_unlearner(**settings)
+    expected_history = reference.unlearn(_bigger_loader(), epochs=2)
+
+    crashed = _deterministic_unlearner(checkpoint_dir=tmp_path, **settings)
+    _crash_after(crashed, 5)  # checkpoint at batch 4, crash inside batch 6
+    with pytest.raises(Crash):
+        crashed.unlearn(_bigger_loader(), epochs=2)
+
+    resumed = _deterministic_unlearner(checkpoint_dir=tmp_path, **settings)
+    calls = _count_steps(resumed)
+    history = resumed.unlearn(_bigger_loader(), epochs=2)
+
+    assert len(calls) == 16 - 4  # only the batches after the checkpoint
+    assert len(history) == len(expected_history) == 16
+    expected = _adapters(reference)
+    for name, param in _adapters(resumed).items():
+        torch.testing.assert_close(param, expected[name])
+
+
+def test_checkpoint_cadence(tmp_path, monkeypatch):
+    unlearner = _deterministic_unlearner(
+        checkpoint_dir=tmp_path, gradient_accumulation_steps=2, checkpoint_every=2
+    )
+    saves = []
+    monkeypatch.setattr(
+        unlearner, "_save_checkpoint", lambda e, b, h: saves.append((e, b))
+    )
+    unlearner.unlearn(_bigger_loader(), epochs=1)
+    # every 2 updates = every 4 batches (4, 8), then the epoch end
+    assert saves == [(0, 4), (0, 8), (1, 0)]
+
+
+def test_old_checkpoint_without_batches_done_loads(tmp_path):
+    first = _deterministic_unlearner(checkpoint_dir=tmp_path)
+    first.unlearn(_bigger_loader(), epochs=1)
+    state_path = tmp_path / "last" / "trainer_state.pt"
+    state = torch.load(state_path, weights_only=True)
+    del state["batches_done"]  # the format before mid-epoch checkpoints
+    torch.save(state, state_path)
+
+    second = _deterministic_unlearner(checkpoint_dir=tmp_path)
+    calls = _count_steps(second)
+    second.unlearn(_bigger_loader(), epochs=2)
+    assert len(calls) == 8  # resumed at the epoch boundary
+
+
+def test_invalid_checkpoint_every_rejected():
+    with pytest.raises(ValueError, match="checkpoint_every"):
+        _unlearner(checkpoint_every=-1)
+
+
+# ─── Random reference split across GPUs ─────────────────────────────
+
+
+def test_auto_reference_is_dispatched_frozen_and_trains():
+    unlearner = _unlearner(reference_mode="random", reference_device="auto")
+    ref = unlearner.reference
+    assert not ref.training
+    assert all(not p.requires_grad for p in ref.parameters())
+    expected = "cuda:0" if torch.cuda.is_available() else "cpu"
+    assert unlearner.reference_device == expected
+    if not torch.cuda.is_available():
+        history = unlearner.unlearn(_loader(), epochs=1)
+        assert torch.isfinite(torch.tensor(history[0]["forget"]))

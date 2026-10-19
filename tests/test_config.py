@@ -265,3 +265,34 @@ def test_apply_overrides_replaces_only_given_keys():
 def test_apply_overrides_validates_like_the_file(overrides, message):
     with pytest.raises(ValueError, match=message):
         apply_overrides(config_from_dict({}), overrides)
+
+
+LOCAL = factory.PROJECT_ROOT / "configs" / "local_4gpu.yaml"
+
+
+def test_local_4gpu_config():
+    local, colab = load_config(LOCAL), load_config(COLAB)
+    # Same experiment: model, LoRA, quantization, evaluation protocol
+    assert local.model.name == colab.model.name
+    assert local.lora == colab.lora and local.quantization == colab.quantization
+    assert local.eval.max_new_tokens == colab.eval.max_new_tokens
+    # Multi-GPU differences
+    assert local.model.device_map == "auto"
+    assert (local.reference.mode, local.reference.device) == ("random", "auto")
+    p = local.parameter
+    assert (p.batch_size, p.forget_per_batch, p.gradient_accumulation_steps) == (
+        4,
+        2,
+        2,
+    )
+    assert p.checkpoint_dir == "./checkpoints" and p.checkpoint_every == 25
+    assert factory.checkpoint_dir(local).parent == factory.PROJECT_ROOT / "checkpoints"
+    assert factory.results_dir(local, "original").parents[1] == (
+        factory.PROJECT_ROOT / "results"
+    )
+
+
+def test_checkpoint_every_not_part_of_the_run():
+    base = config_from_dict({"parameter": {"checkpoint_dir": "x"}})
+    other = apply_overrides(base, {"parameter": {"checkpoint_every": 5}})
+    assert factory.checkpoint_dir(base) == factory.checkpoint_dir(other)
