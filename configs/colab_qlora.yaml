@@ -15,8 +15,11 @@ model:
   trust_remote_code: false
 
 reference:
-  mode: "uniform"          # "random" adds a bf16 8B copy (~16 GB): A100 only
-  device: null
+  mode: "random"           # the paper's frozen, randomly initialised model θ₀
+  quantize: true           # 4-bit (~6 GB): fits next to the student on a T4;
+                           # if training runs out of memory use
+                           # OVERRIDES = {"reference": {"mode": "uniform"}}
+  device: null             # null = the student's GPU
 
 parameter:
   lambda_f: 1.5
@@ -72,7 +75,10 @@ data:
   qf: 100                  # forget-set size (paper: 100 and 1000)
   retain_size: 500
   test_size: 200           # reasoning evaluation is slow: ~300 questions per evaluation
-  seed: 42
+  seed: 42                 # one seed drives the split, LoRA init, the random
+                           # reference, batch order and eval sampling. For
+                           # mean ± std run 42, 123, 456 via
+                           # OVERRIDES = {"data": {"seed": 123}}
 
 eval:
   # Model-card protocol: reason step by step, answer in \boxed{}; sampled

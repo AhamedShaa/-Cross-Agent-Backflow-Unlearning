@@ -14,7 +14,9 @@ COLAB = factory.PROJECT_ROOT / "configs" / "colab_qlora.yaml"
 def test_colab_config_is_8b_qlora():
     cfg = load_config(COLAB)
     assert cfg.model.name == "Intelligent-Internet/II-Medical-8B"
-    assert cfg.quantization.student_4bit and cfg.reference.mode == "uniform"
+    assert cfg.quantization.student_4bit
+    # The paper's random reference, in 4-bit to fit next to the student on a T4
+    assert (cfg.reference.mode, cfg.reference.quantize) == ("random", True)
     assert cfg.parameter.lambda_f == 1.5 and cfg.parameter.temperature == 2.0
     assert cfg.parameter.learning_rate == 1.0e-4
     assert cfg.lora.alpha == 2 * cfg.lora.r
@@ -279,6 +281,7 @@ def test_local_4gpu_config():
     # Multi-GPU differences
     assert local.model.device_map == "auto"
     assert (local.reference.mode, local.reference.device) == ("random", "auto")
+    assert local.reference.quantize is False  # full precision fits in 4 x 11 GB
     p = local.parameter
     assert (p.batch_size, p.forget_per_batch, p.gradient_accumulation_steps) == (
         4,
@@ -296,3 +299,19 @@ def test_checkpoint_every_not_part_of_the_run():
     base = config_from_dict({"parameter": {"checkpoint_dir": "x"}})
     other = apply_overrides(base, {"parameter": {"checkpoint_every": 5}})
     assert factory.checkpoint_dir(base) == factory.checkpoint_dir(other)
+
+
+def test_seed_controls_the_forget_retain_split(tmp_path):
+    _write_dataset(tmp_path, "medqa", {"train": 60, "test": 5})
+
+    def split(seed):
+        cfg = config_from_dict(
+            {
+                "data": {"data_dir": str(tmp_path), "qf": 5, "seed": seed},
+                "memory": {"store_size": 60},
+            }
+        )
+        return factory.make_splits(cfg).forget_ids
+
+    assert split(42) == split(42)
+    assert split(42) != split(123)

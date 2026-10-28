@@ -78,9 +78,24 @@ def student_dtype(cfg: SBUConfig) -> torch.dtype:
     return resolve_dtype(cfg.model.dtype, auto_fallback=fallback)
 
 
+def bnb_config(cfg: SBUConfig):
+    """The 4-bit bitsandbytes settings (student, and a quantized reference)."""
+    from transformers import BitsAndBytesConfig
+
+    q = cfg.quantization
+    return BitsAndBytesConfig(
+        load_in_4bit=True,
+        bnb_4bit_quant_type=q.bnb_quant_type,
+        bnb_4bit_compute_dtype=resolve_dtype(
+            q.bnb_compute_dtype, auto_fallback=torch.float16
+        ),
+        bnb_4bit_use_double_quant=q.bnb_double_quant,
+    )
+
+
 def load_model_and_tokenizer(cfg: SBUConfig):
     """Load the pretrained student model and its tokenizer from the config."""
-    from transformers import AutoModelForCausalLM, AutoTokenizer, BitsAndBytesConfig
+    from transformers import AutoModelForCausalLM, AutoTokenizer
 
     tokenizer = AutoTokenizer.from_pretrained(
         cfg.model.name, trust_remote_code=cfg.model.trust_remote_code
@@ -93,15 +108,7 @@ def load_model_and_tokenizer(cfg: SBUConfig):
     if cfg.quantization.student_4bit:
         # QLoRA: 4-bit base weights. bitsandbytes places the weights at load
         # time, and a quantized model cannot be moved with .to() afterwards.
-        q = cfg.quantization
-        quantization_config = BitsAndBytesConfig(
-            load_in_4bit=True,
-            bnb_4bit_quant_type=q.bnb_quant_type,
-            bnb_4bit_compute_dtype=resolve_dtype(
-                q.bnb_compute_dtype, auto_fallback=torch.float16
-            ),
-            bnb_4bit_use_double_quant=q.bnb_double_quant,
-        )
+        quantization_config = bnb_config(cfg)
         # The whole model on the one GPU: a shortage then fails as a plain
         # CUDA out-of-memory error, not as a CPU-offload error from "auto"
         device_map = device_map or {"": 0}
@@ -249,6 +256,8 @@ def build_parameter_unlearner(cfg: SBUConfig, model) -> ParameterUnlearner:
         checkpoint_dir=run_dir,
         gradient_accumulation_steps=p.gradient_accumulation_steps,
         checkpoint_every=p.checkpoint_every,
+        reference_quantization=bnb_config(cfg) if cfg.reference.quantize else None,
+        seed=cfg.data.seed,
     )
 
 

@@ -1,3 +1,5 @@
+from pathlib import Path
+
 import pytest
 import torch
 from peft import PeftModel
@@ -370,3 +372,113 @@ def test_auto_reference_is_dispatched_frozen_and_trains():
     if not torch.cuda.is_available():
         history = unlearner.unlearn(_loader(), epochs=1)
         assert torch.isfinite(torch.tensor(history[0]["forget"]))
+
+
+# ─── Random reference: 4-bit write-reload, seeding ──────────────────
+
+
+def test_random_checkpoint_has_the_from_config_init(tmp_path):
+    from transformers import AutoModelForCausalLM
+
+    from sbu.parameter.trainer import _write_random_checkpoint
+
+    config = tiny_qwen2().config
+    _write_random_checkpoint(config, tmp_path / "a", torch.float32, seed=7)
+    _write_random_checkpoint(config, tmp_path / "b", torch.float32, seed=7)
+    model = AutoModelForCausalLM.from_pretrained(tmp_path / "a")
+    assert type(model).__name__ == "Qwen2ForCausalLM"
+    params = dict(model.named_parameters())
+    assert torch.equal(params["model.norm.weight"], torch.ones(32))
+    assert torch.equal(params["model.layers.0.self_attn.q_proj.bias"], torch.zeros(32))
+    weight = params["model.layers.0.mlp.up_proj.weight"]
+    assert abs(weight.std().item() - config.initializer_range) < 0.003
+    same = AutoModelForCausalLM.from_pretrained(tmp_path / "b")
+    assert all(
+        torch.equal(p, q)
+        for p, q in zip(model.parameters(), same.parameters(), strict=True)
+    )  # same seed, same reference
+
+
+def _mean_entropy(logits):
+    log_p = torch.log_softmax(logits.float(), dim=-1)
+    return -(log_p.exp() * log_p).sum(-1).mean().item()
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available(), reason="bitsandbytes 4-bit needs CUDA"
+)
+def test_quantized_random_reference(monkeypatch, tmp_path):
+    import tempfile
+
+    from transformers import BitsAndBytesConfig
+
+    created = []
+    real_mkdtemp = tempfile.mkdtemp
+    monkeypatch.setattr(
+        tempfile,
+        "mkdtemp",
+        lambda **k: created.append(real_mkdtemp(**k)) or created[-1],
+    )
+    quantization = BitsAndBytesConfig(
+        load_in_4bit=True,
+        bnb_4bit_quant_type="nf4",
+        bnb_4bit_compute_dtype=torch.float16,
+    )
+    student = tiny_qwen2().half()
+    unlearner = ParameterUnlearner(
+        student,
+        default_lora_config(r=4),
+        reference_mode="random",
+        reference_quantization=quantization,
+        device="cuda",
+        seed=0,
+    )
+    ref = unlearner.reference
+    assert not ref.training
+    assert all(not p.requires_grad for p in ref.parameters())
+    assert any("Linear4bit" in type(m).__name__ for m in ref.modules())
+    assert created and not any(Path(d).exists() for d in created)  # temp dir removed
+
+    ids = torch.randint(1, 100, (2, 8), device="cuda")
+    with torch.no_grad():
+        logits = ref(input_ids=ids).logits
+        fp16 = (
+            ParameterUnlearner(
+                tiny_qwen2().half(),
+                default_lora_config(r=4),
+                reference_mode="random",
+                device="cuda",
+                seed=0,
+            )
+            .reference(input_ids=ids)
+            .logits
+        )
+    assert logits.shape == (2, 8, 100)
+    # Random weights give near-uniform outputs in 4-bit as in fp16
+    max_entropy = torch.log(torch.tensor(100.0)).item()
+    assert _mean_entropy(logits) > 0.95 * max_entropy
+    assert abs(_mean_entropy(logits) - _mean_entropy(fp16)) < 0.05 * max_entropy
+
+
+def test_seed_fixes_lora_init_and_reference():
+    def build(seed, burn):
+        torch.rand(burn)  # unrelated RNG use by earlier notebook cells
+        return ParameterUnlearner(
+            tiny_qwen2(),
+            default_lora_config(r=4),
+            reference_mode="random",
+            device="cpu",
+            seed=seed,
+        )
+
+    a, b, c = build(42, 1), build(42, 1000), build(123, 1)
+    for one, two in ((a, b),):
+        assert all(
+            torch.equal(_adapters(one)[n], _adapters(two)[n]) for n in _adapters(one)
+        )
+        assert torch.equal(
+            one.reference.model.embed_tokens.weight,
+            two.reference.model.embed_tokens.weight,
+        )
+    lora_a = [n for n in _adapters(a) if "lora_A" in n]
+    assert any(not torch.equal(_adapters(a)[n], _adapters(c)[n]) for n in lora_a)

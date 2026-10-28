@@ -43,7 +43,10 @@ checkpoint_every updates and a trained run is never retrained.
 Paper reference: Section 3.2.2, Algorithm 1 Step B
 """
 
+import copy
+import json
 import shutil
+import tempfile
 from collections import Counter
 from pathlib import Path
 
@@ -55,7 +58,7 @@ from peft import (
     set_peft_model_state_dict,
 )
 from torch.utils.data import DataLoader
-from transformers import AutoModelForCausalLM
+from transformers import AutoModelForCausalLM, BitsAndBytesConfig
 
 from .data import split_batch
 from .losses import combined_loss
@@ -91,6 +94,8 @@ class ParameterUnlearner:
         checkpoint_dir: str | Path | None = None,
         gradient_accumulation_steps: int = 1,
         checkpoint_every: int = 0,
+        reference_quantization: BitsAndBytesConfig | None = None,
+        seed: int | None = None,
     ):
         """
         Args:
@@ -122,6 +127,10 @@ class ParameterUnlearner:
                               batch size x this; memory stays one batch)
             checkpoint_every: also save every N optimizer updates within an
                               epoch (0 = only at epoch ends)
+            reference_quantization: bitsandbytes config for a 4-bit random
+                              reference (None = the student's dtype)
+            seed:             seeds the random reference and the LoRA init,
+                              so both depend only on it (None = global RNG)
         """
         if reference_mode not in REFERENCE_MODES:
             raise ValueError(f"reference_mode must be one of {REFERENCE_MODES}")
@@ -146,12 +155,34 @@ class ParameterUnlearner:
             student_model.to(device)
             self.device = device
 
-        # Reference model θ₀: RANDOMLY INITIALIZED, same architecture, same
-        # dtype, no adapters. Built from the config, never from pretrained
-        # weights (a 4-bit student's quantization settings are ignored): it
-        # has never seen any data, so its outputs are high-entropy.
+        # Reference model (θ₀): randomly initialized, same architecture.
+        # Paper: "a frozen reference model f_θ₀ that is randomly initialized"
+        #
+        # The reference produces high-entropy outputs because its weights are
+        # random. Quantizing to 4-bit does not change this: random noise in
+        # 4-bit still produces near-uniform softmax outputs.
+        #
+        # Why write-reload: from_config() does not support
+        # quantization_config, and building an 8B model with it needs ~16 GB
+        # of RAM. We write the random weights to disk tensor by tensor and
+        # reload them in 4-bit. The temp files are deleted after loading.
         self.reference = None
-        if reference_mode == "random":
+        if seed is not None:
+            torch.manual_seed(seed)
+        if reference_mode == "random" and reference_quantization is not None:
+            self.reference = _quantized_random_reference(
+                student_model.config,
+                student_model.dtype,
+                reference_quantization,
+                (
+                    "auto"
+                    if reference_device == "auto"
+                    else (reference_device or self.device)
+                ),
+                seed,
+            )
+            self.reference_device = str(next(self.reference.parameters()).device)
+        elif reference_mode == "random":
             reference = AutoModelForCausalLM.from_config(
                 student_model.config, dtype=student_model.dtype
             )
@@ -161,14 +192,17 @@ class ParameterUnlearner:
             else:
                 self.reference_device = reference_device or self.device
                 self.reference = reference.to(self.reference_device)
+        if self.reference is not None:
             self.reference.eval()  # inference mode only
 
             # Freeze reference model: no gradients, no updates, ever
-            for param in self.reference.parameters():
-                param.requires_grad = False
+            self.reference.requires_grad_(False)
 
         # Freezes the base weights; peft keeps the adapters in float32, so
-        # AdamW is numerically safe whatever the base dtype
+        # AdamW is numerically safe whatever the base dtype. Re-seeded so the
+        # LoRA init does not depend on the reference mode.
+        if seed is not None:
+            torch.manual_seed(seed)
         self.student = get_peft_model(student_model, lora_config)
         self.student.train()
 
@@ -406,3 +440,82 @@ def _dispatch_across_gpus(
     if any(d in ("cpu", "disk") for d in placed) and torch.cuda.is_available():
         print("WARNING: part of the reference is on the CPU/disk (slow): GPUs are full")
     return dispatch_model(model, device_map=device_map)
+
+
+SHARD_BYTES = 2 * 1024**3  # random checkpoint shard size (peak RAM ~ one shard)
+
+
+def _write_random_checkpoint(config, path: Path, dtype: torch.dtype, seed: int) -> None:
+    """
+    A randomly initialised checkpoint of `config`'s architecture, written
+    tensor by tensor (never the whole model in memory), with the same init
+    as from_config for Qwen3/Llama-style models: weights ~ N(0,
+    initializer_range), biases 0, norm weights 1.
+    """
+    from accelerate import init_empty_weights
+    from safetensors.torch import save_file
+
+    config = copy.deepcopy(config)
+    if hasattr(config, "quantization_config"):  # a 4-bit student's settings
+        del config.quantization_config
+    with init_empty_weights():
+        skeleton = AutoModelForCausalLM.from_config(config)
+    generator = torch.Generator().manual_seed(seed)
+    std = config.initializer_range
+
+    path.mkdir(parents=True, exist_ok=True)
+    weight_map: dict[str, str] = {}
+    shard: dict[str, torch.Tensor] = {}
+    shard_bytes = total_bytes = 0
+
+    def flush():
+        nonlocal shard, shard_bytes
+        name = f"model-{len(set(weight_map.values())) + 1:05d}.safetensors"
+        save_file(shard, str(path / name), metadata={"format": "pt"})
+        weight_map.update(dict.fromkeys(shard, name))
+        shard, shard_bytes = {}, 0
+
+    for name, meta in skeleton.state_dict().items():
+        if name.endswith("bias"):
+            tensor = torch.zeros(meta.shape, dtype=dtype)
+        elif meta.ndim == 1:  # RMSNorm / LayerNorm weights
+            tensor = torch.ones(meta.shape, dtype=dtype)
+        else:
+            tensor = torch.empty(meta.shape).normal_(0.0, std, generator=generator)
+            tensor = tensor.to(dtype)
+        shard[name] = tensor
+        size = tensor.numel() * tensor.element_size()
+        shard_bytes += size
+        total_bytes += size
+        if shard_bytes >= SHARD_BYTES:
+            flush()
+    if shard:
+        flush()
+    index = {"metadata": {"total_size": total_bytes}, "weight_map": weight_map}
+    (path / "model.safetensors.index.json").write_text(json.dumps(index), "utf-8")
+    config.save_pretrained(path)
+
+
+def _quantized_random_reference(
+    config,
+    dtype: torch.dtype,
+    quantization: BitsAndBytesConfig,
+    device: str,
+    seed: int | None,
+) -> torch.nn.Module:
+    """A frozen random reference in 4-bit: write-reload through a temp dir."""
+    if seed is None:
+        seed = int(torch.randint(2**31 - 1, ()))  # from the global RNG
+    tmp = Path(tempfile.mkdtemp(prefix="sbu_random_reference_"))
+    try:
+        _write_random_checkpoint(config, tmp, dtype, seed)
+        reference = AutoModelForCausalLM.from_pretrained(
+            tmp,
+            quantization_config=quantization,
+            dtype=dtype,
+            device_map=device if device == "auto" else {"": device},
+        )
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    print(f"Random reference: 4-bit, {reference.get_memory_footprint() / 1e9:.1f} GB")
+    return reference

@@ -563,6 +563,8 @@ import torch
 from dotenv import load_dotenv
 from tqdm import tqdm
 
+from transformers import set_seed
+
 from sbu import factory
 from sbu.config import apply_overrides, load_config
 
@@ -602,7 +604,10 @@ if SMOKE_TEST:
         "parameter": {"epochs": 1},
     })
 cfg = apply_overrides(cfg, OVERRIDES)
-torch.manual_seed(cfg.data.seed)
+# One seed for everything random: Python, NumPy, torch (CPU + every GPU).
+# The split, LoRA init, random reference and batch order also take
+# cfg.data.seed explicitly, so they do not depend on what ran before.
+set_seed(cfg.data.seed)
 
 if not factory.data_dir(cfg).exists():
     subprocess.run(
@@ -995,7 +1000,121 @@ table = pd.DataFrame(
      for stage, row in summary.items()}
 ).T
 display(table)
-print(f"Saved under {dataset_folder}")"""
+print(f"Saved under {dataset_folder}")
+
+# One flat record per run, for the multi-run aggregation below:
+# <results root>/runs/<dataset>_qf<qf>_seed<seed>.json
+
+
+def stage_record(stage):
+    folder = factory.results_dir(cfg, stage)
+    metrics = load_json(folder / "metrics.json")
+    mia = load_json(folder / "mia.json") or {}
+    forget, test = metrics["forget"], metrics.get("test") or {}
+    return {
+        "forget_acc": forget["accuracy"],
+        "test_acc": test.get("accuracy"),
+        "gen_acc": None,  # cross-dataset generalisation: not implemented
+        "mia_auc": mia.get("auc"),
+        "mia_score": mia.get("score"),
+        "no_answer_forget": forget.get("no_answer"),
+        "no_answer_test": test.get("no_answer"),
+        "fallback_forget": forget.get("fallback"),
+        "fallback_test": test.get("fallback"),
+    }
+
+
+run_record = {
+    "dataset": cfg.data.dataset,
+    "forget_size": cfg.data.qf,
+    "seed": cfg.data.seed,
+    "model": cfg.model.name,
+    "reference_mode": cfg.reference.mode,
+    "reference_quantize": cfg.reference.quantize,
+    "lora_r": cfg.lora.r,
+    "lambda_f": cfg.parameter.lambda_f,
+    "temperature": cfg.parameter.temperature,
+    "epochs": cfg.parameter.epochs,
+    "smoke_test": SMOKE_TEST,
+    "git_commit": GIT_COMMIT,
+    "settings": asdict(cfg),  # everything that produced these numbers
+    "original": stage_record("original"),
+    "unlearned": stage_record("sbu"),
+}
+RUNS_DIR = dataset_folder.parent / "runs"
+run_path = RUNS_DIR / f"{cfg.data.dataset}_qf{cfg.data.qf}_seed{cfg.data.seed}.json"
+save_json(run_path, run_record)
+print(f"Run record: {run_path}")"""
+
+REPRODUCIBILITY_MD = """## Reproducibility
+
+The paper reports mean ± standard deviation over 3 independent runs.
+Each run uses a different random seed (`data.seed`) that controls:
+- Which questions are selected as the forget set
+- LoRA adapter weight initialization
+- The random reference model's weights
+- Training batch ordering
+- Evaluation sampling
+
+To reproduce:
+1. Run this notebook with seed 42 (the default)
+2. Set `OVERRIDES = {"data": {"seed": 123}}`, restart the kernel, run again
+3. Set `OVERRIDES = {"data": {"seed": 456}}`, restart the kernel, run again
+4. Run the aggregation cell below to compute mean ± std
+
+For the QF=1000 setting add the forget size, e.g.
+`OVERRIDES = {"data": {"qf": 1000, "seed": 123}}`.
+
+Runs with different seeds or forget sizes are saved separately (checkpoints,
+evaluation folders and run records), so they never overwrite each other.
+A run record is written by the cell above, after a complete run."""
+
+AGGREGATE_CELL = """# Multi-run aggregation: mean ± std over seeds, per forget size
+import glob
+
+import numpy as np
+
+SEEDS = [42, 123, 456]
+METRICS = ["forget_acc", "test_acc", "gen_acc", "mia_auc", "mia_score"]
+
+runs = [load_json(p) for p in sorted(glob.glob(str(RUNS_DIR / f"{cfg.data.dataset}_qf*_seed*.json")))]
+runs = [r for r in runs if not r["smoke_test"]]
+for qf in sorted({r["forget_size"] for r in runs}) or [cfg.data.qf]:
+    group = {r["seed"]: r for r in runs if r["forget_size"] == qf}
+    print(f"=== {cfg.data.dataset}, QF={qf}: seeds {sorted(group)} ===")
+    missing = [s for s in SEEDS if s not in group]
+    if missing:
+        for seed in missing:
+            print(f"  missing seed {seed}: run with "
+                  f'OVERRIDES = {{"data": {{"qf": {qf}, "seed": {seed}}}}}')
+        continue
+
+    # Runs must differ only in the seed (and paths)
+    def comparable(r):
+        settings = {k: dict(v) for k, v in r["settings"].items()}
+        settings["data"].pop("seed")
+        settings["parameter"].pop("checkpoint_dir")
+        settings["eval"].pop("results_dir")
+        settings["eval"].pop("judge_cache")
+        return settings
+
+    first = comparable(group[SEEDS[0]])
+    if any(comparable(group[s]) != first for s in SEEDS[1:]):
+        print("  WARNING: these runs differ in settings other than the seed")
+
+    table = {}
+    for stage, label in (("original", "Original"), ("unlearned", "SBU")):
+        row = {}
+        for metric in METRICS:
+            values = [group[s][stage][metric] for s in SEEDS]
+            if any(v is None for v in values):
+                row[metric] = "n/a"
+                continue
+            scale = 100 if metric.endswith("_acc") else 1
+            values = np.array(values, dtype=float) * scale
+            row[metric] = f"{values.mean():.2f} ± {values.std(ddof=1):.2f}"
+        table[label] = row
+    display(pd.DataFrame(table).T)"""
 
 
 def nb_dataset(num, name, dataset, description, mcq=True):
@@ -1074,6 +1193,9 @@ this can nudge the model toward answering without reasoning. A rise in
         code(RETRIEVAL_CELL),
         md("## 7. Evaluate after unlearning"),
         code(RESULTS_CELL),
+        md(REPRODUCIBILITY_MD),
+        md("## Multi-run aggregation"),
+        code(AGGREGATE_CELL),
     ]
     return make_nb(cells)
 

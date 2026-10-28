@@ -156,6 +156,23 @@ Lint and format with `make lint` / `make format` (black + ruff). `uv run pre-com
 | batch / accumulation | 2 (1 retain + 1 forget) / 4 | Effective batch 8 |
 | learning_rate | 1e-4 | AdamW on the LoRA adapters |
 
+## Decisions not specified by the paper
+
+| Decision | Our choice | Justification |
+|----------|-----------|---------------|
+| Training method | QLoRA: 4-bit frozen base, LoRA r=16 on all attention + MLP projections | Algorithm 1 does not fix which parameters receive gradients; full fine-tuning of 8B does not fit the hardware (T4 15 GB / 4 x 11 GB) |
+| Reference model | Frozen, randomly initialised (the paper's θ₀); 4-bit on Colab, fp16 locally | Random weights give near-uniform outputs in either precision: checked on a small model (`test_quantized_random_reference`: the 4-bit and fp16 random references both reach >95% of the maximum entropy and agree within 5%) |
+| LoRA alpha | 2r | Biderman et al. 2024 |
+| Learning rate | 1e-4 | Usual LoRA rate (~10x full fine-tuning) |
+| Batching | Every batch mixes retain and forget samples (1:1), effective batch 8 | The paper's mixed mini-batches; batch size is a memory limit |
+| Evaluation format | Chat template + step-by-step reasoning + `\boxed{}` answer, sampled (T=0.6, top_p=0.9) | The II-Medical-8B model card protocol; answers parsed from the last box, with an answer-phrase fallback (counted) |
+| Unlearning input format | The same chat-formatted prompt as evaluation; CE on the answer tokens only | Unlearning must act on the input the model is evaluated with |
+| MedMCQA test split | Validation split | The official test split has no labels |
+| MedReason | Forget accuracy only (LLM judge) | No held-out split exists; test accuracy and MIA need a non-member set (open) |
+| Open-ended scoring | gpt-4o-mini via OpenRouter, temperature 0, cached | LLM-as-judge for answers without options |
+| Seeds | Mean ± std over seeds 42, 123, 456 | One seed (`data.seed`) drives the split, LoRA init, the random reference, batch order and evaluation sampling |
+| Generalisation (Gen) | Not implemented yet | Planned: cross-dataset MCQ evaluation (MedQA ↔ MedMCQA) |
+
 ## Baselines (planned, not implemented yet)
 
 Parameter-level: GA, NPO, Sequential LoRA, Adapter Merging

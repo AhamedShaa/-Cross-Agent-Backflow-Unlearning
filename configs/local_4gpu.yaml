@@ -19,6 +19,7 @@ model:
 
 reference:
   mode: "random"           # the paper's frozen random model (~16 GB fp16)
+  quantize: false          # full precision: 44 GB of GPU memory is enough
   device: "auto"           # split across the GPUs (built on CPU first: ~16 GB RAM)
 
 parameter:
@@ -75,7 +76,10 @@ data:
   qf: 100                  # forget-set size (paper: 100 and 1000)
   retain_size: 500
   test_size: 200           # reasoning evaluation is slow: ~300 questions per evaluation
-  seed: 42
+  seed: 42                 # one seed drives the split, LoRA init, the random
+                           # reference, batch order and eval sampling. For
+                           # mean ± std run 42, 123, 456 via
+                           # OVERRIDES = {"data": {"seed": 123}}
 
 eval:
   # Model-card protocol: reason step by step, answer in \boxed{}; sampled

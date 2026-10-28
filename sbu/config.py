@@ -88,8 +88,12 @@ class ReferenceConfig:
     # random:  frozen, randomly initialised model with the student's
     #          architecture (AutoModelForCausalLM.from_config)
     # uniform: KL target is a uniform distribution; no reference model loaded
-    # random needs a full-precision copy of the model (~16 GB for 8B in bf16)
     mode: str = "uniform"
+    # random only. True: 4-bit, with the student's bitsandbytes settings
+    # (~6 GB for 8B; its random weights are written to disk tensor by tensor
+    # and reloaded, so it never needs the full model in RAM). False: the
+    # student's dtype (~16 GB for 8B, built in RAM).
+    quantize: bool = True
     # None = the student's (first) device; "auto" = split across all GPUs
     # (accelerate), for a reference larger than one GPU
     device: str | None = None
@@ -157,6 +161,8 @@ class DataConfig:
     qf: int = 100  # forget-set size (paper: 100 and 1000)
     retain_size: int = 500  # retain samples used in parameter training
     test_size: int = 200  # test / non-member samples used in evaluation
+    # Drives the split, LoRA init, the random reference, batch order and
+    # eval sampling; runs with different seeds get separate folders
     seed: int = 42
 
 
