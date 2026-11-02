@@ -111,6 +111,10 @@ With the VS Code Colab extension:
 `configs/vastai.yaml`: the Colab experiment (4-bit random reference,
 `max_new_tokens` 4096) with batches sized for 24 GB.
 
+> **All final reported results must come from the Vast config
+> (`configs/vastai.yaml`). Colab runs are for debugging only** and are not
+> reported, not mixed into tables, and not aggregated with Vast runs.
+
 **Two disks.** Check both before starting: `df -h / /workspace`.
 
 | Disk | Mount | Holds | Needed |
@@ -165,8 +169,13 @@ the port is `VAST_TCP_PORT_22` in the Vast console, e.g. 26643), open
 `/root/sbu-project`, pick the image's Python as the kernel and run notebook
 03 with `SMOKE_TEST = True` first. Its first cells print `Environment:
 detected Vast.ai | config: ../configs/vastai.yaml`, the disk check and the
-GPU. The inspect cell's peak-memory line confirms `eval.batch_size` (16);
-above 90%, use `OVERRIDES = {"eval": {"batch_size": 8}}`. Then set
+GPU. In the smoke test the test and gen sets have at least one full eval
+batch (16 questions), and every evaluation set and the MIA print `peak GPU
+memory ... (eval.batch_size 16)`: that line confirms the batch size (the
+inspect cell's peak is one question at a time). Above 90%, use
+`OVERRIDES = {"eval": {"batch_size": 8}}`. Before the post-unlearning
+evaluation the notebook prints the GPU memory left (the student only; the
+random reference is freed) and warns if more is allocated. Then set
 `SMOKE_TEST = False`. Use `tmux` or keep VS Code connected for long runs:
 the notebook resumes after an interruption.
 

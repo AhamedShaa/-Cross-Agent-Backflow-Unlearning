@@ -607,7 +607,10 @@ if RESULTS_DIR:
 if SMOKE_TEST:
     cfg = apply_overrides(cfg, {
         "memory": {"store_size": 50},
-        "data": {"qf": 5, "retain_size": 10, "test_size": 10},
+        # test and gen sets of at least one full eval batch (16 on Vast), so
+        # the peak-memory numbers reflect the real batch size
+        "data": {"qf": 5, "retain_size": 10,
+                 "test_size": max(16, cfg.eval.batch_size)},
         "parameter": {"epochs": 1},
     })
 cfg = apply_overrides(cfg, OVERRIDES)
@@ -846,9 +849,22 @@ def finish_stage(folder, stage, metrics, row):
     return row
 
 
+def report_peak(label):
+    \"\"\"Peak GPU memory since the last reset: the real eval-batch memory
+    (the inspect cell generates one question at a time). Low if everything
+    came from the saved generations.\"\"\"
+    peak = torch.cuda.max_memory_allocated() / 1e9
+    total = torch.cuda.get_device_properties(0).total_memory / 1e9
+    print(f"[{label}] peak GPU memory {peak:.1f} of {total:.1f} GB "
+          f"(eval.batch_size {cfg.eval.batch_size})")
+    if peak > 0.9 * total:
+        print("WARNING: peak above 90% of the GPU: lower eval.batch_size")
+
+
 def mcq(model, records, folder, split):
     torch.manual_seed(cfg.data.seed)  # sampled generation, reproducible
-    return evaluate_mcq(
+    torch.cuda.reset_peak_memory_stats()
+    result = evaluate_mcq(
         model, tokenizer, records,
         batch_size=cfg.eval.batch_size,
         max_new_tokens=cfg.eval.max_new_tokens,
@@ -856,6 +872,8 @@ def mcq(model, records, folder, split):
         top_p=cfg.eval.top_p,
         cache_path=folder / f"{split}_generations.jsonl",  # resumable
     )
+    report_peak(split)
+    return result
 
 
 def parser_checkpoint(stage):
@@ -885,7 +903,9 @@ def mia(model, folder):
     # MIA: members = forget set, non-members = test split; computed once
     saved = load_json(folder / "mia.json")
     if saved is None:
+        torch.cuda.reset_peak_memory_stats()
         member, nonmember = mia_losses(model, splits.forget), mia_losses(model, splits.test)
+        report_peak("MIA")
         auc, score = compute_mia(member, nonmember)
         saved = {"auc": auc, "score": score,
                  "member_ids": [r["id"] for r in splits.forget],
@@ -1028,8 +1048,12 @@ save_json(sbu_folder / "training.json",
 save_json(sbu_folder / "memory.json", result["memory_result"])
 
 # Keep the unlearned student (peft model, adapters active); free the
-# optimizer state and any reference model
+# random reference (~6 GB in 4-bit) and the optimizer state before the
+# post-unlearning evaluation. Dropped explicitly, so no leftover reference
+# to the trainer can keep them on the GPU.
 model = param_unlearner.get_student_model()
+param_unlearner.reference = None
+param_unlearner.optimizer = None
 del orchestrator, param_unlearner
 gc.collect()
 if torch.cuda.is_available():
@@ -1044,7 +1068,19 @@ for record in splits.forget[:50]:
 print(f"Forgotten memories returned by retrieval: {leaks} (want: 0)")
 print(f"Audit chain intact: {mem.audit.verify_chain()}")"""
 
-RESULTS_CELL = """results["SBU"] = evaluate(model, "sbu")
+RESULTS_CELL = """# GPU memory right before the post-unlearning evaluation: only the student
+# (4-bit weights + LoRA adapters) should be left; the reference is freed
+gc.collect()
+torch.cuda.empty_cache()
+weights = model.get_memory_footprint() / 1e9
+allocated = sum(torch.cuda.memory_allocated(i) for i in range(torch.cuda.device_count())) / 1e9
+print(f"GPU before post-unlearning eval: {allocated:.1f} GB allocated "
+      f"(student weights {weights:.1f} GB)")
+if allocated > weights + 2:
+    print("WARNING: more than the student is on the GPU: the reference model or "
+          "optimizer state may still be loaded (re-run the SBU cell's cleanup)")
+
+results["SBU"] = evaluate(model, "sbu")
 
 # Every stage evaluated with these eval settings, from Drive: includes an
 # Original evaluation finished in an earlier session
