@@ -10,6 +10,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
+import shutil
+import tempfile
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
@@ -17,7 +20,7 @@ import numpy as np
 import torch
 from torch.utils.data import DataLoader
 
-from sbu.config import SBUConfig
+from sbu.config import SBUConfig, apply_overrides
 from sbu.eval.mcq import format_mcq_prompt
 from sbu.memory import (
     AuditLog,
@@ -37,6 +40,9 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 # Labelled held-out split per dataset (MedMCQA's test split has no labels;
 # MedReason ships only a train split).
 TEST_SPLITS = {"medqa": "test", "medmcqa": "validation", "medreason": None}
+# Cross-dataset generalisation set per training dataset: that dataset's
+# labelled MCQ split (MedMCQA validation for MedQA runs, else MedQA test)
+GEN_DATASETS = {"medqa": "medmcqa", "medmcqa": "medqa", "medreason": "medqa"}
 
 
 # ─── Model ──────────────────────────────────────────────────────────
@@ -175,6 +181,7 @@ def _eval_settings(cfg: SBUConfig) -> dict:
         "dataset": cfg.data.dataset,
         "qf": cfg.data.qf,
         "test_size": cfg.data.test_size,
+        "test_subset": "seeded",  # seeded sample (earlier: the first test_size)
         "seed": cfg.data.seed,
         "store_size": cfg.memory.store_size,
     }
@@ -217,6 +224,79 @@ def checkpoint_dir(cfg: SBUConfig) -> Path | None:
         return None
     root = _project_path(cfg.parameter.checkpoint_dir)
     return root / f"{cfg.data.dataset}_{_digest(_run_settings(cfg))}"
+
+
+def _existing(path: Path) -> Path:
+    """The path itself or its nearest existing parent (it may not exist yet)."""
+    path = path.resolve()
+    while not path.exists():
+        path = path.parent
+    return path
+
+
+def _device(path: Path) -> int:
+    """The filesystem a path lives on."""
+    return os.stat(_existing(path)).st_dev
+
+
+def _free_gb(path: Path) -> float:
+    return shutil.disk_usage(_existing(path)).free / 1e9
+
+
+def check_disk_space(
+    cfg: SBUConfig, min_container_gb: float = 60.0, min_volume_gb: float = 2.0
+) -> dict:
+    """
+    Before a run on a machine with a separate results volume (Vast.ai):
+    results, checkpoints and the judge cache must be on the volume (the
+    filesystem of eval.results_dir) with >= min_volume_gb free; the HF model
+    cache, the datasets and the temp dir (the ~16 GB random reference) must
+    NOT be on it and need >= min_container_gb free. Raises RuntimeError with
+    the fix; returns {name: (path, free GB)} for printing.
+    """
+    from huggingface_hub import constants
+
+    volume = {
+        "results": _project_path(cfg.eval.results_dir),
+        "judge cache": _project_path(cfg.eval.judge_cache).parent,
+    }
+    if cfg.parameter.checkpoint_dir is not None:
+        volume["checkpoints"] = _project_path(cfg.parameter.checkpoint_dir)
+    container = {
+        "HF cache": Path(constants.HF_HUB_CACHE),
+        "datasets": _project_path(cfg.data.data_dir),
+        "temp dir": Path(tempfile.gettempdir()),
+    }
+    volume_device = _device(volume["results"])
+    errors = []
+    for name, path in volume.items():
+        if _device(path) != volume_device:
+            errors.append(f"{name} ({path}) is not on the results volume")
+        elif _free_gb(path) < min_volume_gb:
+            errors.append(
+                f"volume ({path}): {_free_gb(path):.1f} GB free, need "
+                f">= {min_volume_gb:g} GB: copy finished runs off and delete them"
+            )
+    for name, path in container.items():
+        if _device(path) == volume_device:
+            fix = {
+                "HF cache": "set HF_HOME=/root/.cache/huggingface",
+                "datasets": "clone the repo outside the volume (e.g. /root)",
+                "temp dir": "set TMPDIR=/tmp",
+            }[name]
+            errors.append(f"{name} ({path}) is on the results volume: {fix}")
+        elif _free_gb(path) < min_container_gb:
+            errors.append(
+                f"container disk ({name}, {path}): {_free_gb(path):.1f} GB free, "
+                f"need >= {min_container_gb:g} GB (model ~16 GB, random "
+                "reference temp ~16 GB, datasets)"
+            )
+    if errors:
+        raise RuntimeError("Disk check failed:\n  " + "\n  ".join(sorted(set(errors))))
+    return {
+        name: (str(path), round(_free_gb(path), 1))
+        for name, path in {**volume, **container}.items()
+    }
 
 
 def build_parameter_unlearner(cfg: SBUConfig, model) -> ParameterUnlearner:
@@ -383,11 +463,19 @@ class Splits:
     forget_ids: list[str]  # memory IDs of the forget records
 
 
+def _sample(records: list[dict], n: int, seed: int) -> list[dict]:
+    """n records drawn with the seed, in file order: the same subset on
+    every call (before and after unlearning), not just the first n."""
+    keep = np.random.default_rng(seed).permutation(len(records))[:n]
+    return [records[i] for i in sorted(keep)]
+
+
 def make_splits(cfg: SBUConfig) -> Splits:
     """
     Forget/retain splits drawn from the memory pool (the first
     memory.store_size training records), so every forget record has a
-    memory ID. The test split is the dataset's labelled held-out split.
+    memory ID. The test split is a seeded sample of data.test_size records
+    from the dataset's labelled held-out split.
     """
     train = load_records(cfg, "train")
     pool = train[: cfg.memory.store_size]
@@ -401,7 +489,11 @@ def make_splits(cfg: SBUConfig) -> Splits:
     retain_idx = order[cfg.data.qf :][: cfg.data.retain_size]
 
     test_split = TEST_SPLITS[cfg.data.dataset]
-    test = load_records(cfg, test_split)[: cfg.data.test_size] if test_split else []
+    test = (
+        _sample(load_records(cfg, test_split), cfg.data.test_size, cfg.data.seed)
+        if test_split
+        else []
+    )
 
     return Splits(
         memory_pool=pool,
@@ -409,4 +501,16 @@ def make_splits(cfg: SBUConfig) -> Splits:
         retain=[pool[i] for i in retain_idx],
         test=test,
         forget_ids=[memory_id(int(i)) for i in forget_idx],
+    )
+
+
+def gen_split(cfg: SBUConfig) -> list[dict]:
+    """
+    The cross-dataset generalisation set: a seeded sample of data.test_size
+    records from the labelled split of GEN_DATASETS[dataset] (in data_dir).
+    """
+    gen = GEN_DATASETS[cfg.data.dataset]
+    gen_cfg = apply_overrides(cfg, {"data": {"dataset": gen}})
+    return _sample(
+        load_records(gen_cfg, TEST_SPLITS[gen]), cfg.data.test_size, cfg.data.seed
     )

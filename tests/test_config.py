@@ -1,4 +1,5 @@
 import json
+from pathlib import Path
 
 import pytest
 import torch
@@ -171,6 +172,55 @@ def test_medreason_has_no_test_split(tmp_path):
     assert factory.make_splits(cfg).test == []
 
 
+def _subset_cfg(tmp_path, dataset, seed=42):
+    return config_from_dict(
+        {
+            "data": {
+                "dataset": dataset,
+                "data_dir": str(tmp_path),
+                "qf": 3,
+                "test_size": 10,
+                "seed": seed,
+            },
+            "memory": {"store_size": 20},
+        }
+    )
+
+
+def test_test_subset_is_a_seeded_sample(tmp_path):
+    _write_dataset(tmp_path, "medqa", {"train": 20, "test": 100})
+    ids = [r["id"] for r in factory.make_splits(_subset_cfg(tmp_path, "medqa")).test]
+    assert len(ids) == 10 and len(set(ids)) == 10
+    assert ids != [f"test{i}" for i in range(10)]  # not the first N
+    # Identical on every call (before and after unlearning), new per seed
+    assert [
+        r["id"] for r in factory.make_splits(_subset_cfg(tmp_path, "medqa")).test
+    ] == ids
+    other = factory.make_splits(_subset_cfg(tmp_path, "medqa", seed=123)).test
+    assert [r["id"] for r in other] != ids
+
+
+@pytest.mark.parametrize(
+    "dataset, gen, split",
+    [
+        ("medqa", "medmcqa", "validation"),
+        ("medmcqa", "medqa", "test"),
+        ("medreason", "medqa", "test"),
+    ],
+)
+def test_gen_split_is_the_other_datasets_labelled_split(tmp_path, dataset, gen, split):
+    _write_dataset(tmp_path, gen, {split: 50})
+    cfg = _subset_cfg(tmp_path, dataset)
+    records = factory.gen_split(cfg)
+    assert len(records) == 10 and all(r["id"].startswith(split) for r in records)
+    assert factory.gen_split(cfg) == records  # same sample before and after
+
+
+def test_test_subset_is_part_of_the_eval_hash():
+    # The old (first-N) evaluations must not be reused for the seeded sample
+    assert factory._eval_settings(SBUConfig())["test_subset"] == "seeded"
+
+
 def test_missing_data_explains_how_to_download(tmp_path):
     cfg = config_from_dict({"data": {"data_dir": str(tmp_path)}})
     with pytest.raises(FileNotFoundError, match="download_data.py"):
@@ -293,6 +343,83 @@ def test_local_4gpu_config():
     assert factory.results_dir(local, "original").parents[1] == (
         factory.PROJECT_ROOT / "results"
     )
+
+
+VASTAI = factory.PROJECT_ROOT / "configs" / "vastai.yaml"
+
+
+def test_vastai_config():
+    vast, colab = load_config(VASTAI), load_config(COLAB)
+    # Same experiment as Colab, including the 4-bit random reference
+    assert vast.model.name == colab.model.name
+    assert vast.lora == colab.lora and vast.quantization == colab.quantization
+    assert vast.reference == colab.reference
+    assert (vast.reference.mode, vast.reference.quantize) == ("random", True)
+    assert vast.eval.max_new_tokens == colab.eval.max_new_tokens == 4096
+    assert (vast.eval.temperature, vast.eval.top_p) == (0.6, 0.9)
+    assert vast.data == colab.data
+    # Same effective batch and retain/forget mix, larger steps
+    p, c = vast.parameter, colab.parameter
+    assert p.batch_size * p.gradient_accumulation_steps == 8
+    assert p.forget_per_batch / p.batch_size == c.forget_per_batch / c.batch_size
+    # Everything that must survive the instance is on the /workspace volume
+    for path in (p.checkpoint_dir, vast.eval.results_dir, vast.eval.judge_cache):
+        assert path.startswith("/workspace/")
+
+
+def _disks(monkeypatch, tmp_path, devices, free_gb):
+    """Fake filesystems: devices/free_gb map a top folder under tmp_path."""
+
+    def top(path):
+        return Path(path).resolve().relative_to(tmp_path.resolve()).parts[0]
+
+    monkeypatch.setattr(factory, "_device", lambda p: devices[top(p)])
+    monkeypatch.setattr(factory, "_free_gb", lambda p: free_gb[top(p)])
+    monkeypatch.setattr("tempfile.gettempdir", lambda: str(tmp_path / "root" / "tmp"))
+    monkeypatch.setattr(
+        "huggingface_hub.constants.HF_HUB_CACHE", str(tmp_path / "root" / "hf")
+    )
+    return config_from_dict(
+        {
+            "parameter": {"checkpoint_dir": str(tmp_path / "volume" / "ckpt")},
+            "eval": {
+                "results_dir": str(tmp_path / "volume" / "results"),
+                "judge_cache": str(tmp_path / "volume" / "results" / "judge.jsonl"),
+            },
+            "data": {"data_dir": str(tmp_path / "root" / "data")},
+        }
+    )
+
+
+def test_disk_check_passes_with_separate_disks(monkeypatch, tmp_path):
+    cfg = _disks(
+        monkeypatch, tmp_path, {"volume": 1, "root": 2}, {"volume": 9, "root": 80}
+    )
+    report = factory.check_disk_space(cfg)
+    assert report["results"][1] == 9 and report["HF cache"][1] == 80
+
+
+@pytest.mark.parametrize(
+    "free_gb, message",
+    [
+        ({"volume": 1.5, "root": 80}, "volume .*1.5 GB free, need >= 2 GB"),
+        ({"volume": 9, "root": 40}, "container disk .*40.0 GB free, need >= 60 GB"),
+    ],
+)
+def test_disk_check_stops_when_space_is_low(monkeypatch, tmp_path, free_gb, message):
+    cfg = _disks(monkeypatch, tmp_path, {"volume": 1, "root": 2}, free_gb)
+    with pytest.raises(RuntimeError, match=message):
+        factory.check_disk_space(cfg)
+
+
+def test_disk_check_stops_when_model_cache_is_on_the_volume(monkeypatch, tmp_path):
+    cfg = _disks(
+        monkeypatch, tmp_path, {"volume": 1, "root": 1}, {"volume": 99, "root": 99}
+    )
+    with pytest.raises(
+        RuntimeError, match="HF cache .* on the results volume: set HF_HOME"
+    ):
+        factory.check_disk_space(cfg)
 
 
 def test_checkpoint_every_not_part_of_the_run():

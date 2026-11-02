@@ -1,14 +1,27 @@
-from .judge import LLMJudge, generate_answers, strip_think
-from .mcq import evaluate_mcq, format_mcq_prompt, parse_answer_letter
+from .judge import LLMJudge, generate_answers, load_generations, strip_think
+from .mcq import (
+    PARSER_VERSION,
+    answer_rates,
+    evaluate_mcq,
+    format_mcq_prompt,
+    load_saved_set,
+    parse_answer_letter,
+    score_mcq,
+)
 from .mia import compute_mia, per_sample_loss
 
 __all__ = [
+    "PARSER_VERSION",
     "LLMJudge",
+    "answer_rates",
     "compute_mia",
     "evaluate_mcq",
     "format_mcq_prompt",
     "generate_answers",
+    "load_generations",
+    "load_saved_set",
     "parse_answer_letter",
     "per_sample_loss",
+    "score_mcq",
     "strip_think",
 ]

@@ -1,3 +1,5 @@
+import json
+
 import pytest
 
 import sbu.eval.mcq as mcq
@@ -137,3 +139,49 @@ def test_fallback_is_logged(monkeypatch, caplog):
     with caplog.at_level("INFO", logger="sbu.eval.mcq"):
         evaluate_mcq(None, None, [_record(7, "C")])
     assert "q7" in caplog.text and "fallback" in caplog.text
+
+
+def test_strict_accuracy_counts_only_boxed_answers(monkeypatch):
+    responses = ["\\boxed{B}", "so the answer is C", "\\boxed{A}", "no idea"]
+    monkeypatch.setattr(mcq, "generate_answers", lambda *a, **k: responses)
+    records = [_record(0, "B"), _record(1, "C"), _record(2, "D"), _record(3, "A")]
+    result = evaluate_mcq(None, None, records)
+    assert result["correct"] == 2 and result["accuracy"] == pytest.approx(0.5)
+    # The fallback "C" is right, but not in strict mode
+    assert result["strict_correct"] == 1
+    assert result["strict_accuracy"] == pytest.approx(0.25)
+    assert result["parser_version"] == mcq.PARSER_VERSION
+    # The prompt is kept for the blind audit; no cache = cut-off unknown
+    assert result["predictions"][0]["prompt"] == format_mcq_prompt(records[0])
+    assert result["cut_off"] is None
+    assert [p["cut_off"] for p in result["predictions"]] == [None] * 4
+
+
+def test_cut_off_flags_come_from_the_generation_cache(monkeypatch, tmp_path):
+    cache = tmp_path / "test_generations.jsonl"
+    lines = [
+        {"id": "q0", "prompt_sha": "x", "response": "\\boxed{A}", "cut_off": False},
+        {"id": "q1", "prompt_sha": "x", "response": "hmm", "cut_off": True},
+    ]
+    cache.write_text("".join(json.dumps(e) + "\n" for e in lines), encoding="utf-8")
+    monkeypatch.setattr(mcq, "generate_answers", lambda *a, **k: ["\\boxed{A}", "hmm"])
+    result = evaluate_mcq(
+        None, None, [_record(0, "A"), _record(1, "B")], cache_path=cache
+    )
+    assert [p["cut_off"] for p in result["predictions"]] == [False, True]
+    assert result["cut_off"] == 1
+
+
+def test_answer_rates():
+    result = mcq.score_mcq(
+        [{"id": i, "gold": "A", "cut_off": i == 0} for i in range(4)],
+        ["thinking", "\\boxed{A}", "the answer is B", "\\boxed{C}"],
+    )
+    assert mcq.answer_rates(result) == {
+        "n": 4,
+        "cut-off (%)": 25.0,
+        "no answer (%)": 25.0,
+        "fallback (%)": 25.0,
+    }
+    result["cut_off"] = None  # responses saved before cut-off was recorded
+    assert mcq.answer_rates(result)["cut-off (%)"] is None

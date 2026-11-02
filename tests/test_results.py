@@ -152,3 +152,30 @@ def test_update_summary_keeps_other_stages(tmp_path):
         "sbu_run_e3": {"label": "SBU", "Forget Acc (%)": 30.0},
     }
     assert json.loads((tmp_path / "summary.json").read_text("utf-8")) == summary
+
+
+def test_cut_off_is_recorded_in_the_cache(tmp_path):
+    tok = ToyTokenizer()
+    cache = tmp_path / "gen.jsonl"
+    # 4 new tokens without EOS = max_new_tokens (4): stopped mid-text
+    generate_answers(
+        GenerateStub(tok.encode("a b c d")), tok, ["q"], 4, ids=["x"], cache_path=cache
+    )
+    # Shorter than max_new_tokens: finished
+    generate_answers(
+        GenerateStub(tok.encode("a b")), tok, ["q"], 4, ids=["y"], cache_path=cache
+    )
+    # Fills max_new_tokens but ends with EOS: finished
+    tok.eos_token_id = tok.vocab["<eos>"]
+    generate_answers(
+        GenerateStub(tok.encode("a b c") + [tok.eos_token_id]),
+        tok,
+        ["q"],
+        4,
+        ids=["z"],
+        cache_path=cache,
+    )
+    entries = [
+        json.loads(line) for line in cache.read_text(encoding="utf-8").splitlines()
+    ]
+    assert [e["cut_off"] for e in entries] == [True, False, False]

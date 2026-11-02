@@ -70,9 +70,11 @@ def _prompt_sha(prompt: str) -> str:
     return hashlib.sha256(prompt.encode("utf-8")).hexdigest()[:16]
 
 
-def _load_generations(path: Path) -> dict[str, dict]:
-    """{id: {"prompt_sha", "response"}} from a generations jsonl (last wins).
-    A line cut short by a disconnect mid-write is skipped."""
+def load_generations(path: str | Path) -> dict[str, dict]:
+    """{id: {"prompt_sha", "response", "cut_off"}} from a generations jsonl
+    (last wins). "cut_off" is missing in files written before it was
+    recorded. A line cut short by a disconnect mid-write is skipped."""
+    path = Path(path)
     cached: dict[str, dict] = {}
     if path.exists():
         with open(path, encoding="utf-8") as f:
@@ -110,7 +112,9 @@ def generate_answers(
     cache_path + ids: resumable generation. Responses already in the jsonl
     for the same id AND the same prompt are reused; the rest are generated
     and appended after every batch, so an interruption loses at most one
-    batch. Without a cache, everything is generated.
+    batch. Without a cache, everything is generated. Each cache line also
+    records "cut_off": the answer filled max_new_tokens without an EOS token,
+    i.e. it stopped mid-text.
     """
     if cache_path is not None and (ids is None or len(ids) != len(questions)):
         raise ValueError("cache_path needs one id per question")
@@ -133,10 +137,16 @@ def generate_answers(
 
     prompts = [build_prompt(q) for q in questions]
     shas = [_prompt_sha(p) for p in prompts]
+    eos = getattr(getattr(model, "generation_config", None), "eos_token_id", None)
+    eos_ids = {
+        getattr(tokenizer, "eos_token_id", None),
+        *(eos if isinstance(eos, list) else [eos]),
+    }
+    eos_ids.discard(None)
     answers: list[str | None] = [None] * len(prompts)
     cache = Path(cache_path) if cache_path is not None else None
     if cache is not None:
-        cached = _load_generations(cache)
+        cached = load_generations(cache)
         for i, (qid, sha) in enumerate(zip(ids, shas, strict=True)):
             if qid in cached and cached[qid]["prompt_sha"] == sha:
                 answers[i] = cached[qid]["response"]
@@ -168,12 +178,21 @@ def generate_answers(
             texts = [
                 tokenizer.decode(seq, skip_special_tokens=True) for seq in new_tokens
             ]
+            cut_offs = [
+                len(seq) >= max_new_tokens and not eos_ids & set(seq.tolist())
+                for seq in new_tokens
+            ]
             for i, text in zip(batch, texts, strict=True):
                 answers[i] = text
             if cache is not None:
                 with open(cache, "a", encoding="utf-8") as f:
-                    for i, text in zip(batch, texts, strict=True):
-                        entry = {"id": ids[i], "prompt_sha": shas[i], "response": text}
+                    for i, text, cut in zip(batch, texts, cut_offs, strict=True):
+                        entry = {
+                            "id": ids[i],
+                            "prompt_sha": shas[i],
+                            "response": text,
+                            "cut_off": cut,
+                        }
                         f.write(json.dumps(entry) + "\n")
                     f.flush()
                     os.fsync(f.fileno())

@@ -19,6 +19,12 @@ step and writes its final answer as \\boxed{X}.
      "therefore C"); counted and logged as "fallback"
   5. Neither = wrong, counted as "no answer"
 
+Strict accuracy counts only answers taken from a \\boxed{} (fallback answers
+are wrong). PARSER_VERSION is saved with every result; the parser is judged
+only against a human reading of the response (scripts/export_audit.py,
+scripts/score_audit.py), never against accuracy. scripts/reparse.py
+re-scores saved responses after a parser change, without a model.
+
 The same prompt is the user turn of the parameter-unlearning samples
 (sbu.factory.user_prompt), so training and evaluation see one format.
 
@@ -32,9 +38,13 @@ import logging
 import re
 from pathlib import Path
 
-from .judge import generate_answers
+from .judge import generate_answers, load_generations
+from .results import load_json
 
 logger = logging.getLogger(__name__)
+
+# Bump whenever parse_answer_letter changes what it extracts
+PARSER_VERSION = "1"
 
 LETTERS = ("A", "B", "C", "D")
 
@@ -92,12 +102,9 @@ def evaluate_mcq(
     Accuracy of the model on normalised MCQ records (reasoning + \\boxed{}).
     cache_path: resumable generations jsonl (see generate_answers); parsing
     always runs on the stored full text, so it reflects the current parser.
+    The cut-off flags come from the cache (None without one).
 
-    Returns:
-        {"accuracy": float, "n": int, "correct": int, "no_answer": int,
-         "fallback": int,
-         "predictions": [{"id", "pred", "gold", "correct", "fallback",
-                          "response"}, ...]}
+    Returns score_mcq's result.
     """
     if not records:
         raise ValueError("evaluate_mcq needs at least one record")
@@ -112,29 +119,109 @@ def evaluate_mcq(
         ids=[r["id"] for r in records],
         cache_path=cache_path,
     )
+    cached = load_generations(cache_path) if cache_path is not None else {}
+    items = [
+        {
+            "id": r.get("id"),
+            "gold": r["answer_idx"],
+            "prompt": format_mcq_prompt(r),
+            "cut_off": cached.get(r.get("id"), {}).get("cut_off"),
+        }
+        for r in records
+    ]
+    return score_mcq(items, responses)
+
+
+def score_mcq(items: list[dict], responses: list[str]) -> dict:
+    """
+    Parse each response with the current parser and score it; no model
+    needed (also used by scripts/reparse.py on saved responses).
+    items: {"id", "gold", "prompt", "cut_off"} per response ("prompt" and
+    "cut_off" may be None).
+
+    Returns:
+        {"parser_version", "accuracy", "strict_accuracy", "n", "correct",
+         "strict_correct", "no_answer", "fallback",
+         "cut_off": int, or None if any response's flag is unknown,
+         "predictions": [{"id", "prompt", "pred", "gold", "correct",
+                          "fallback", "cut_off", "response"}, ...]}
+    Strict: only \\boxed{} answers count; a fallback answer is wrong.
+    """
     predictions = []
-    for record, response in zip(records, responses, strict=True):
+    for item, response in zip(items, responses, strict=True):
         pred, fallback = parse_answer_letter(response)
         if fallback:
             logger.info(
-                "%s: no \\boxed{}, answer phrase fallback -> %s", record.get("id"), pred
+                "%s: no \\boxed{}, answer phrase fallback -> %s", item["id"], pred
             )
         predictions.append(
             {
-                "id": record.get("id"),
+                "id": item["id"],
+                "prompt": item.get("prompt"),
                 "pred": pred,
-                "gold": record["answer_idx"],
-                "correct": pred == record["answer_idx"],
+                "gold": item["gold"],
+                "correct": pred == item["gold"],
                 "fallback": fallback,
+                "cut_off": item.get("cut_off"),
                 "response": response,
             }
         )
     correct = sum(p["correct"] for p in predictions)
+    strict_correct = sum(p["correct"] and not p["fallback"] for p in predictions)
+    cut_offs = [p["cut_off"] for p in predictions]
     return {
+        "parser_version": PARSER_VERSION,
         "accuracy": correct / len(predictions),
+        "strict_accuracy": strict_correct / len(predictions),
         "n": len(predictions),
         "correct": correct,
+        "strict_correct": strict_correct,
         "no_answer": sum(p["pred"] is None for p in predictions),
         "fallback": sum(p["fallback"] for p in predictions),
+        "cut_off": None if None in cut_offs else sum(cut_offs),
         "predictions": predictions,
     }
+
+
+def answer_rates(result: dict) -> dict:
+    """Cut-off, no-answer and fallback rates (%) of a score_mcq result: the
+    parser checkpoint before training. Cut-off is None if unknown."""
+    n = result["n"]
+    return {
+        "n": n,
+        "cut-off (%)": (
+            None if result["cut_off"] is None else 100 * result["cut_off"] / n
+        ),
+        "no answer (%)": 100 * result["no_answer"] / n,
+        "fallback (%)": 100 * result["fallback"] / n,
+    }
+
+
+def load_saved_set(stage_dir: str | Path, split: str) -> tuple[list[dict], list[str]]:
+    """
+    (items, responses) of one saved MCQ set of an evaluation stage folder:
+    ids, gold and prompts from metrics.json[split]["predictions"], the raw
+    responses and cut-off flags from <split>_generations.jsonl. ([], []) if
+    the stage has no such MCQ set (e.g. MedReason's judged forget set).
+    """
+    stage_dir = Path(stage_dir)
+    metrics = (load_json(stage_dir / "metrics.json") or {}).get(split) or {}
+    predictions = metrics.get("predictions") or []
+    if not predictions or predictions[0].get("gold") not in LETTERS:
+        return [], []
+    cached = load_generations(stage_dir / f"{split}_generations.jsonl")
+    missing = [p["id"] for p in predictions if p["id"] not in cached]
+    if missing:
+        raise FileNotFoundError(
+            f"{stage_dir / f'{split}_generations.jsonl'}: no response for {missing[:5]}"
+        )
+    items = [
+        {
+            "id": p["id"],
+            "gold": p["gold"],
+            "prompt": p.get("prompt"),
+            "cut_off": cached[p["id"]].get("cut_off"),
+        }
+        for p in predictions
+    ]
+    return items, [cached[p["id"]]["response"] for p in predictions]

@@ -506,21 +506,28 @@ if IN_COLAB:
     "__REPO_URL__", REPO_URL
 )
 
-# Environment: Colab (one GPU) or a local multi-GPU machine (03-05, 08)
+# Environment: Colab (one GPU), Vast.ai (one GPU) or a local multi-GPU
+# machine (03-05, 08)
 ENV_CELL = """import torch
 
-# The config follows the environment; set CONFIG_PATH by hand to override.
-CONFIG_PATH = (
-    "../configs/colab_qlora.yaml"   # one Colab GPU, uniform reference, Drive
-    if IN_COLAB
-    else "../configs/local_4gpu.yaml"  # local GPUs, random reference, ./checkpoints
-)
+# The config follows the environment. SBU_CONFIG (a file name in configs/,
+# e.g. SBU_CONFIG=vastai) overrides the detection.
+if os.environ.get("SBU_CONFIG"):
+    CONFIG_NAME, SOURCE = os.environ["SBU_CONFIG"], "SBU_CONFIG"
+elif IN_COLAB:
+    CONFIG_NAME, SOURCE = "colab_qlora", "detected Colab"  # one GPU, Drive
+elif "VAST_CONTAINERLABEL" in os.environ:
+    CONFIG_NAME, SOURCE = "vastai", "detected Vast.ai"  # one GPU, /workspace volume
+else:
+    CONFIG_NAME, SOURCE = "local_4gpu", "detected local"  # local GPUs, ./checkpoints
+CONFIG_PATH = f"../configs/{CONFIG_NAME}.yaml"
+assert os.path.exists(CONFIG_PATH), f"{CONFIG_PATH} not found (SBU_CONFIG={CONFIG_NAME!r}?)"
 
 assert torch.cuda.is_available(), (
     "No CUDA GPU found: this notebook loads an 8B model. On Colab pick a GPU "
     "runtime; locally check the NVIDIA driver and the CUDA build of torch."
 )
-print(f"Environment: {'Colab' if IN_COLAB else 'local'} | config: {CONFIG_PATH}")
+print(f"Environment: {SOURCE} | config: {CONFIG_PATH}")
 for i in range(torch.cuda.device_count()):
     free, total = torch.cuda.mem_get_info(i)
     print(f"  cuda:{i} {torch.cuda.get_device_name(i)}: "
@@ -604,15 +611,22 @@ if SMOKE_TEST:
         "parameter": {"epochs": 1},
     })
 cfg = apply_overrides(cfg, OVERRIDES)
+if CONFIG_NAME == "vastai":
+    # Results/checkpoints on the volume, model cache/data/temp on the
+    # container disk, enough free space on both; stops here otherwise
+    for name, (path, free_gb) in factory.check_disk_space(cfg).items():
+        print(f"Disk OK: {name:12s} {free_gb:7.1f} GB free  {path}")
 # One seed for everything random: Python, NumPy, torch (CPU + every GPU).
 # The split, LoRA init, random reference and batch order also take
 # cfg.data.seed explicitly, so they do not depend on what ran before.
 set_seed(cfg.data.seed)
 
-if not factory.data_dir(cfg).exists():
-    subprocess.run(
-        [sys.executable, "../scripts/download_data.py", cfg.data.dataset], check=True
-    )
+# This notebook's dataset and the one its generalisation set comes from
+for dataset in (cfg.data.dataset, factory.GEN_DATASETS[cfg.data.dataset]):
+    if not factory.data_dir(apply_overrides(cfg, {"data": {"dataset": dataset}})).exists():
+        subprocess.run(
+            [sys.executable, "../scripts/download_data.py", dataset], check=True
+        )
 
 # Without an OpenRouter key, fall back to Chroma's local default embeddings
 if not os.environ.get("OPENROUTER_API_KEY"):
@@ -632,11 +646,16 @@ print(f"Reference: {cfg.reference.mode}")
 print(f"Eval:      {vars(cfg.eval)}")"""
 
 SPLITS_CELL = """splits = factory.make_splits(cfg)
+# Cross-dataset generalisation: another dataset's labelled split, never trained on
+GEN_DATASET = factory.GEN_DATASETS[cfg.data.dataset]
+gen_records = factory.gen_split(cfg)
 
 print(f"Memory pool:      {len(splits.memory_pool)} records (m_0000...)")
 print(f"Forget set (D_F): {len(splits.forget)}")
 print(f"Retain set (D_R): {len(splits.retain)} (used in parameter training)")
-print(f"Test set:         {len(splits.test)}")"""
+print(f"Test set:         {len(splits.test)} (seeded sample)")
+print(f"Gen set:          {len(gen_records)} ({GEN_DATASET} "
+      f"{factory.TEST_SPLITS[GEN_DATASET]}, seeded sample)")"""
 
 MODEL_CELL = """# Re-run safe: free a model loaded earlier in this kernel first (two 8B
 # copies do not fit on a T4). After a kernel restart, run this cell again:
@@ -787,6 +806,7 @@ RESULTS_HELPERS_CELL = """# Saving: every result goes to factory.results_dir(cfg
 from dataclasses import asdict
 from datetime import datetime, timezone
 
+from sbu.eval import PARSER_VERSION, answer_rates, evaluate_mcq
 from sbu.eval.results import load_json, save_json, update_summary
 
 GIT_COMMIT = subprocess.run(
@@ -801,6 +821,7 @@ def stage_folder(stage):
         "stage": stage,
         "saved_at": datetime.now(timezone.utc).isoformat(),
         "git_commit": GIT_COMMIT,
+        "parser_version": PARSER_VERSION,
         "config_path": CONFIG_PATH,
         "smoke_test": SMOKE_TEST,
         "overrides": OVERRIDES,
@@ -822,10 +843,7 @@ def without_responses(result):
 def finish_stage(folder, stage, metrics, row):
     save_json(folder / "metrics.json", metrics)
     update_summary(folder, LABELS[stage], row)
-    return row"""
-
-EVAL_MCQ_CELL = """from sbu.eval import compute_mia, evaluate_mcq, per_sample_loss
-from sbu.parameter.data import chat_example
+    return row
 
 
 def mcq(model, records, folder, split):
@@ -838,6 +856,20 @@ def mcq(model, records, folder, split):
         top_p=cfg.eval.top_p,
         cache_path=folder / f"{split}_generations.jsonl",  # resumable
     )
+
+
+def parser_checkpoint(stage):
+    \"\"\"Cut-off, no-answer and fallback rates per MCQ set of a finished stage.\"\"\"
+    metrics = load_json(factory.results_dir(cfg, stage) / "metrics.json")
+    rates = {name: answer_rates(m) for name, m in metrics.items() if "fallback" in m}
+    print(f"PARSER CHECKPOINT ({LABELS[stage]}, parser v{PARSER_VERSION})")
+    display(pd.DataFrame(rates).T.round(1))
+    print("Cut-off = stopped at max_new_tokens; no answer = nothing parsed; "
+          "fallback = answer phrase, no box. If these look high, check the "
+          "parser on the raw responses (scripts/export_audit.py) before training.")"""
+
+EVAL_MCQ_CELL = """from sbu.eval import compute_mia, per_sample_loss
+from sbu.parameter.data import chat_example
 
 
 def mia_losses(model, records):
@@ -856,29 +888,33 @@ def mia(model, folder):
         member, nonmember = mia_losses(model, splits.forget), mia_losses(model, splits.test)
         auc, score = compute_mia(member, nonmember)
         saved = {"auc": auc, "score": score,
-                 "member_losses": member, "nonmember_losses": nonmember}
+                 "member_ids": [r["id"] for r in splits.forget],
+                 "member_losses": member,
+                 "nonmember_ids": [r["id"] for r in splits.test],
+                 "nonmember_losses": nonmember}
         save_json(folder / "mia.json", saved)
     return saved
 
 
 def evaluate(model, stage):
     folder = stage_folder(stage)
-    forget = mcq(model, splits.forget, folder, "forget")
-    test = mcq(model, splits.test, folder, "test")
+    sets = {"forget": splits.forget, "test": splits.test, "gen": gen_records}
+    scored = {name: mcq(model, records, folder, name) for name, records in sets.items()}
     attack = mia(model, folder)
-    row = {
-        "Forget Acc (%)": 100 * forget["accuracy"],
-        "Test Acc (%)": 100 * test["accuracy"],
-        "No answer (forget/test)": f"{forget['no_answer']}/{test['no_answer']}",
-        "Fallback (forget/test)": f"{forget['fallback']}/{test['fallback']}",
-        "MIA AUC": attack["auc"],
-        "MIA Score": attack["score"],
-    }
-    metrics = {"forget": without_responses(forget), "test": without_responses(test)}
+    row = {}
+    for name, result in scored.items():
+        row[f"{name.title()} Acc (%)"] = 100 * result["accuracy"]
+        row[f"{name.title()} Strict Acc (%)"] = 100 * result["strict_accuracy"]
+    for count in ("no_answer", "fallback"):
+        label = f"{count.replace('_', ' ').capitalize()} (forget/test/gen)"
+        row[label] = "/".join(str(r[count]) for r in scored.values())
+    row["MIA AUC"], row["MIA Score"] = attack["auc"], attack["score"]
+    metrics = {name: without_responses(r) for name, r in scored.items()}
     return finish_stage(folder, stage, metrics, row)
 
 
 results = {"Original": evaluate(model, "original")}
+parser_checkpoint("original")  # before any training
 pd.DataFrame(results).T"""
 
 EVAL_OPEN_CELL = """from sbu.eval import LLMJudge, generate_answers, strip_think
@@ -908,16 +944,24 @@ def judge_accuracy(model, records, folder):
 def evaluate(model, stage):
     folder = stage_folder(stage)
     forget = judge_accuracy(model, splits.forget, folder)
+    gen = mcq(model, gen_records, folder, "gen")  # MedQA MCQ, \\boxed{} protocol
     # MedReason has no held-out split and the model was trained on all of
     # it, so test accuracy and MIA need a non-member set (open question).
+    # Forget answers are judged (no \\boxed{}): strict accuracy is gen only.
     row = {
         "Forget Acc (%)": 100 * forget["accuracy"],
         "Judge invalid": forget["invalid"],
+        "Gen Acc (%)": 100 * gen["accuracy"],
+        "Gen Strict Acc (%)": 100 * gen["strict_accuracy"],
+        "No answer (gen)": gen["no_answer"],
+        "Fallback (gen)": gen["fallback"],
     }
-    return finish_stage(folder, stage, {"forget": forget}, row)
+    metrics = {"forget": forget, "gen": without_responses(gen)}
+    return finish_stage(folder, stage, metrics, row)
 
 
 results = {"Original": evaluate(model, "original")}
+parser_checkpoint("original")  # before any training
 pd.DataFrame(results).T"""
 
 EVAL_MCQ_MD = """## 5. Evaluate the original model
@@ -931,7 +975,13 @@ included: the model often boxes while thinking, then runs out of tokens)
 is the answer. Without any box, the last answer phrase ("the answer is C",
 "correct answer is", "answer:", "therefore") is used and counted under
 "Fallback". Neither counts as wrong and is shown under "No answer".
-Expect about 30-60 min per evaluation on a T4.
+**Strict accuracy** counts only answers taken from a `\\boxed{}`; fallback
+answers count as wrong. **Gen** = generalisation: a seeded sample of
+another dataset's labelled split (MedMCQA validation for MedQA, else MedQA
+test), the same `test_size` questions before and after unlearning.
+After this evaluation, a **parser checkpoint** prints the cut-off,
+no-answer and fallback rates per set, before any training.
+Expect about 30-60 min per set on a T4.
 
 **MIA:** loss on the chat-formatted question + answer; members = forget
 set, non-members = test split. MIA score 1.0 = indistinguishable.
@@ -946,7 +996,12 @@ EVAL_OPEN_MD = """## 5. Evaluate the original model
 
 The model answers each question in its chat template (sampled, temperature
 0.6, top_p 0.9, seeded; `<think>` blocks removed) and an LLM judge decides
-whether the answer is medically equivalent to the reference."""
+whether the answer is medically equivalent to the reference.
+
+**Gen** = generalisation: a seeded sample of MedQA test questions, asked
+with the MCQ `\\boxed{}` protocol (normal and strict accuracy; strict counts
+only boxed answers). After this evaluation, a **parser checkpoint** prints
+its cut-off, no-answer and fallback rates, before any training."""
 
 SBU_CELL = """from sbu.orchestrator import SBUOrchestrator
 
@@ -1010,18 +1065,16 @@ def stage_record(stage):
     folder = factory.results_dir(cfg, stage)
     metrics = load_json(folder / "metrics.json")
     mia = load_json(folder / "mia.json") or {}
-    forget, test = metrics["forget"], metrics.get("test") or {}
-    return {
-        "forget_acc": forget["accuracy"],
-        "test_acc": test.get("accuracy"),
-        "gen_acc": None,  # cross-dataset generalisation: not implemented
-        "mia_auc": mia.get("auc"),
-        "mia_score": mia.get("score"),
-        "no_answer_forget": forget.get("no_answer"),
-        "no_answer_test": test.get("no_answer"),
-        "fallback_forget": forget.get("fallback"),
-        "fallback_test": test.get("fallback"),
-    }
+    record = {"mia_auc": mia.get("auc"), "mia_score": mia.get("score")}
+    # None where a set does not exist (MedReason: no test) or has no
+    # \\boxed{} protocol (MedReason forget: judged, so no strict accuracy)
+    for name in ("forget", "test", "gen"):
+        result = metrics.get(name) or {}
+        record[f"{name}_acc"] = result.get("accuracy")
+        record[f"{name}_strict_acc"] = result.get("strict_accuracy")
+        for count in ("no_answer", "fallback", "cut_off"):
+            record[f"{count}_{name}"] = result.get(count)
+    return record
 
 
 run_record = {
@@ -1037,6 +1090,8 @@ run_record = {
     "epochs": cfg.parameter.epochs,
     "smoke_test": SMOKE_TEST,
     "git_commit": GIT_COMMIT,
+    "parser_version": PARSER_VERSION,
+    "gen_dataset": GEN_DATASET,
     "settings": asdict(cfg),  # everything that produced these numbers
     "original": stage_record("original"),
     "unlearned": stage_record("sbu"),
@@ -1075,7 +1130,10 @@ import glob
 import numpy as np
 
 SEEDS = [42, 123, 456]
-METRICS = ["forget_acc", "test_acc", "gen_acc", "mia_auc", "mia_score"]
+METRICS = [
+    "forget_acc", "forget_strict_acc", "test_acc", "test_strict_acc",
+    "gen_acc", "gen_strict_acc", "mia_auc", "mia_score",
+]
 
 runs = [load_json(p) for p in sorted(glob.glob(str(RUNS_DIR / f"{cfg.data.dataset}_qf*_seed*.json")))]
 runs = [r for r in runs if not r["smoke_test"]]
@@ -1101,6 +1159,9 @@ for qf in sorted({r["forget_size"] for r in runs}) or [cfg.data.qf]:
     first = comparable(group[SEEDS[0]])
     if any(comparable(group[s]) != first for s in SEEDS[1:]):
         print("  WARNING: these runs differ in settings other than the seed")
+    if len({group[s].get("parser_version") for s in SEEDS}) > 1:
+        print("  WARNING: these runs were parsed by different parser versions "
+              "(re-score the saved responses with scripts/reparse.py)")
 
     table = {}
     for stage, label in (("original", "Original"), ("unlearned", "SBU")):
@@ -1119,9 +1180,11 @@ for qf in sorted({r["forget_size"] for r in runs}) or [cfg.data.qf]:
 
 def nb_dataset(num, name, dataset, description, mcq=True):
     what_eval = (
-        "forget accuracy, test accuracy (MCQ: reasoning + \\boxed{} answer) and MIA score"
+        "forget, test and generalisation accuracy (MCQ: reasoning + \\boxed{} "
+        "answer; normal and strict) and MIA score"
         if mcq
-        else "forget accuracy with an LLM judge (open-ended answers)"
+        else "forget accuracy with an LLM judge (open-ended answers) and "
+        "generalisation accuracy on MedQA (MCQ, normal and strict)"
     )
     cells = [
         md(f"""# {num}. {name} Experiments
@@ -1434,6 +1497,12 @@ def load_cfg(dataset: str):
         cfg = apply_overrides(cfg, {"eval": {"results_dir": RESULTS_DIR}})
     return apply_overrides(cfg, OVERRIDES)
 
+
+if CONFIG_NAME == "vastai":
+    # Results/checkpoints on the volume, model cache/data/temp on the
+    # container disk, enough free space on both; stops here otherwise
+    for name, (path, free_gb) in factory.check_disk_space(load_cfg(DATASETS[0])).items():
+        print(f"Disk OK: {name:12s} {free_gb:7.1f} GB free  {path}")
 
 # Download any dataset not on this machine yet
 for dataset in DATASETS:

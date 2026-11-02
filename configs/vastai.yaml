@@ -1,0 +1,116 @@
+# II-Medical-8B with QLoRA on one Vast.ai RTX 3090 (24 GB, 25.3 GB reported
+# by torch, native bf16). Picked automatically by notebooks 03-05 and 08 when
+# VAST_CONTAINERLABEL is set (or SBU_CONFIG=vastai).
+# Same model, LoRA, quantization, reference and evaluation protocol as
+# colab_qlora.yaml; differences: larger batches (same effective batch and
+# retain/forget mix), results and checkpoints on the /workspace volume.
+#
+# Disks: results, checkpoints and the judge cache go on the 10 GB volume
+# (/workspace, kept when the container is replaced). The HF model cache, the
+# datasets (data/ in the repo, cloned to the container disk) and the ~16 GB
+# random-reference temp files (/tmp) stay on the container disk; the
+# notebooks check this and the free space before running
+# (factory.check_disk_space: >= 60 GB container disk, >= 2 GB volume).
+#
+# Memory (measured on the T4 run: student 6.1 GB once loaded; one ~4.2k-token
+# generation peaks 0.9 GB above that): student 6.1 GB + 4-bit random
+# reference ~6 GB + LoRA/grads/Adam ~0.7 GB leaves ~12 GB for training
+# activations; generation needs ~0.9 GB of KV cache per sequence.
+
+model:
+  name: "Intelligent-Internet/II-Medical-8B"   # Qwen3-8B based
+  dtype: "auto"            # bfloat16 on the 3090
+  device_map: null         # null = the whole 4-bit model on the one GPU
+  max_length: 448          # chat-formatted MedQA: p95 408 tokens; longer ones lose their start
+  trust_remote_code: false
+
+reference:
+  mode: "random"           # the paper's frozen, randomly initialised model θ₀
+  quantize: true           # 4-bit (~6 GB), as on Colab, so all runs are comparable
+  device: null             # null = the student's GPU
+
+parameter:
+  lambda_f: 1.5
+  temperature: 2.0
+  learning_rate: 1.0e-4    # LoRA: ~10x the usual full fine-tuning rate
+  epochs: 3
+  # 4 sequences per step: fp32 logits of student + reference (151,936 vocab
+  # x 448 tokens) cost ~1 GB per sequence with gradient checkpointing, so
+  # ~4-5 GB of the ~12 GB left. 8 would be close to the limit.
+  batch_size: 4
+  forget_per_batch: 2      # every batch = 2 retain + 2 forget (same 1:1 mix as Colab)
+  gradient_accumulation_steps: 2   # effective batch 8, as on Colab (4 x 2 = 2 x 4)
+  entropy_fallback: true
+  gradient_checkpointing: true
+  # Adapters + optimizer (~0.5 GB per run) saved every epoch; an interrupted
+  # run resumes and a finished one is reused. On the volume: copy finished
+  # runs off before it fills (README, "Running on Vast.ai").
+  checkpoint_dir: "/workspace/sbu_checkpoints"
+  checkpoint_every: 25     # also save every 25 optimizer updates
+
+lora:
+  r: 16                    # raise to 32/64 if forget accuracy does not drop enough
+  alpha: 32                # 2 * r
+  dropout: 0.05
+  target_modules:
+    - q_proj
+    - k_proj
+    - v_proj
+    - o_proj
+    - gate_proj
+    - up_proj
+    - down_proj
+
+quantization:
+  student_4bit: true
+  bnb_quant_type: "nf4"
+  bnb_compute_dtype: "auto"
+  bnb_double_quant: true
+
+memory:
+  store_size: 2000
+  top_k: 5
+  oversampling_factor: 3
+  semantic_weight: 0.7
+  keyword_weight: 0.3
+  index_rebuild_threshold: 100
+  persist_dir: null
+
+embedding:
+  model: "text-embedding-ada-002"
+  api_base: "https://openrouter.ai/api/v1"
+
+data:
+  dataset: "medqa"         # each notebook sets its own dataset
+  data_dir: "data"         # in the repo, on the container disk
+  qf: 100                  # forget-set size (paper: 100 and 1000)
+  retain_size: 500
+  test_size: 200           # also the size of the generalisation set
+  seed: 42                 # one seed drives the split, LoRA init, the random
+                           # reference, batch order and eval sampling. For
+                           # mean ± std run 42, 123, 456 via
+                           # OVERRIDES = {"data": {"seed": 123}}
+
+eval:
+  # Model-card protocol: reason step by step, answer in \boxed{}; sampled.
+  # 16 sequences: 16 x 0.9 GB KV cache + 6.1 GB weights ≈ 20.5 GB (81% of
+  # 25.3 GB). MIA uses the same batch: 16 x 448 x 151,936 fp32 logits plus
+  # the cross-entropy copy ≈ 11 GB, ≈ 17 GB in total. The smoke test's
+  # inspect cell warns above 90%: then lower this to 8.
+  batch_size: 16
+  max_new_tokens: 4096     # cut-off reasoning = "no answer"
+  temperature: 0.6
+  top_p: 0.9
+  judge_model: "openai/gpt-4o-mini"
+  judge_cache: "/workspace/sbu_results/judge_cache.jsonl"
+  # Generations, metrics and MIA saved as computed, so an interrupted
+  # evaluation resumes
+  results_dir: "/workspace/sbu_results"
+
+multiagent:
+  similarity_threshold: 0.3
+  leak_threshold: 0.75
+  judge_model: "openai/gpt-4o-mini"
+  write_received_to_memory: true
+  n_questions: 50
+  trace_output_dir: "/workspace/sbu_results/multiagent_traces"

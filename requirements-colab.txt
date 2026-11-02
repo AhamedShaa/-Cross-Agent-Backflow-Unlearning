@@ -1,7 +1,8 @@
 # Google Colab install list: only packages Colab lacks or needs pinned.
 # Deliberately leaves Colab's own torch, numpy and pandas alone
 # (downgrading those would break the Colab runtime).
-# Used by the setup cell of notebooks 03-05.
+# Used by the setup cell of notebooks 03-05, and on Vast.ai (README) where
+# it likewise keeps the image's CUDA build of torch.
 transformers>=4.56,<5
 accelerate>=1.0.1
 peft>=0.13.0
