@@ -244,15 +244,20 @@ def _free_gb(path: Path) -> float:
 
 
 def check_disk_space(
-    cfg: SBUConfig, min_container_gb: float = 60.0, min_volume_gb: float = 2.0
+    cfg: SBUConfig,
+    min_container_gb: float = 60.0,
+    min_volume_gb: float = 2.0,
+    separate_volume: bool = True,
 ) -> dict:
     """
     Before a run on a machine with a separate results volume (Vast.ai):
     results, checkpoints and the judge cache must be on the volume (the
     filesystem of eval.results_dir) with >= min_volume_gb free; the HF model
     cache, the datasets and the temp dir (the ~16 GB random reference) must
-    NOT be on it and need >= min_container_gb free. Raises RuntimeError with
-    the fix; returns {name: (path, free GB)} for printing.
+    NOT be on it and need >= min_container_gb free. With separate_volume=False
+    (Kaggle: one disk, saved output in /kaggle/working, scratch elsewhere)
+    only the free space is checked. Raises RuntimeError with the fix; returns
+    {name: (path, free GB)} for printing.
     """
     from huggingface_hub import constants
 
@@ -270,7 +275,7 @@ def check_disk_space(
     volume_device = _device(volume["results"])
     errors = []
     for name, path in volume.items():
-        if _device(path) != volume_device:
+        if separate_volume and _device(path) != volume_device:
             errors.append(f"{name} ({path}) is not on the results volume")
         elif _free_gb(path) < min_volume_gb:
             errors.append(
@@ -278,7 +283,7 @@ def check_disk_space(
                 f">= {min_volume_gb:g} GB: copy finished runs off and delete them"
             )
     for name, path in container.items():
-        if _device(path) == volume_device:
+        if separate_volume and _device(path) == volume_device:
             fix = {
                 "HF cache": "set HF_HOME=/root/.cache/huggingface",
                 "datasets": "clone the repo outside the volume (e.g. /root)",

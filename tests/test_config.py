@@ -367,6 +367,27 @@ def test_vastai_config():
         assert path.startswith("/workspace/")
 
 
+KAGGLE = factory.PROJECT_ROOT / "configs" / "kaggle.yaml"
+
+
+def test_kaggle_config_is_colab_with_kaggle_paths():
+    kaggle = load_config(KAGGLE)
+    # Everything that must outlive the session is saved notebook output
+    saved = {
+        "parameter": {"checkpoint_dir": kaggle.parameter.checkpoint_dir},
+        "eval": {
+            "results_dir": kaggle.eval.results_dir,
+            "judge_cache": kaggle.eval.judge_cache,
+        },
+        "multiagent": {"trace_output_dir": kaggle.multiagent.trace_output_dir},
+    }
+    for section in saved.values():
+        for path in section.values():
+            assert path.startswith("/kaggle/working/")
+    # Otherwise the Colab T4 experiment, setting for setting
+    assert apply_overrides(load_config(COLAB), saved) == kaggle
+
+
 def _disks(monkeypatch, tmp_path, devices, free_gb):
     """Fake filesystems: devices/free_gb map a top folder under tmp_path."""
 
@@ -420,6 +441,20 @@ def test_disk_check_stops_when_model_cache_is_on_the_volume(monkeypatch, tmp_pat
         RuntimeError, match="HF cache .* on the results volume: set HF_HOME"
     ):
         factory.check_disk_space(cfg)
+
+
+def test_disk_check_on_one_disk_checks_only_free_space(monkeypatch, tmp_path):
+    # Kaggle: saved output and scratch share one filesystem
+    cfg = _disks(
+        monkeypatch, tmp_path, {"volume": 1, "root": 1}, {"volume": 9, "root": 45}
+    )
+    report = factory.check_disk_space(cfg, min_container_gb=40, separate_volume=False)
+    assert report["results"][1] == 9 and report["temp dir"][1] == 45
+    cfg = _disks(
+        monkeypatch, tmp_path, {"volume": 1, "root": 1}, {"volume": 9, "root": 30}
+    )
+    with pytest.raises(RuntimeError, match="30.0 GB free, need >= 40 GB"):
+        factory.check_disk_space(cfg, min_container_gb=40, separate_volume=False)
 
 
 def test_checkpoint_every_not_part_of_the_run():

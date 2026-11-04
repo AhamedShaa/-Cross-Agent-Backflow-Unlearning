@@ -1,0 +1,109 @@
+# II-Medical-8B with QLoRA on Kaggle (GPU T4 x2; one T4 per run,
+# CUDA_VISIBLE_DEVICES=0). Picked automatically by notebooks 03-05 and 08 when
+# KAGGLE_KERNEL_RUN_TYPE is set (or SBU_CONFIG=kaggle). All final reported
+# results come from this config.
+# Same settings as colab_qlora.yaml (T4 batches, 4-bit random reference);
+# differences: only the paths.
+#
+# Disks: results, checkpoints and the judge cache go to /kaggle/working (saved
+# as the notebook version's output, ~20 GB limit). The repo, the datasets
+# (data/ in the repo), the HF model cache (~16 GB) and the ~16 GB
+# random-reference temp files go to /kaggle/temp (not saved); the setup cell
+# sets HF_HOME and TMPDIR there. The notebooks check the free space before
+# running (factory.check_disk_space: >= 40 GB scratch, >= 2 GB results).
+#
+# Memory as in colab_qlora.yaml: student ~7.5 GB in 4-bit + 4-bit random
+# reference ~6 GB on the 15 GB T4.
+
+model:
+  name: "Intelligent-Internet/II-Medical-8B"   # Qwen3-8B based
+  dtype: "auto"
+  device_map: null         # null = the whole 4-bit model on the one GPU
+  max_length: 448          # chat-formatted MedQA: p95 408 tokens; longer ones lose their start
+  trust_remote_code: false
+
+reference:
+  mode: "random"           # the paper's frozen, randomly initialised model θ₀
+  quantize: true           # 4-bit (~6 GB): fits next to the student on a T4;
+                           # if training runs out of memory use
+                           # OVERRIDES = {"reference": {"mode": "uniform"}}
+  device: null             # null = the student's GPU
+
+parameter:
+  lambda_f: 1.5
+  temperature: 2.0
+  learning_rate: 1.0e-4    # LoRA: ~10x the usual full fine-tuning rate
+  epochs: 3
+  batch_size: 2            # sequences per step: the T4 memory limit (4 fits on L4/A100)
+  forget_per_batch: 1      # every batch = 1 retain + 1 forget (paper: mixed batches)
+  gradient_accumulation_steps: 4   # update every 4 batches: effective batch 8
+  entropy_fallback: true
+  gradient_checkpointing: true
+  # Adapters + optimizer saved every epoch; an interrupted run resumes and a
+  # finished one is reused. Saved with the notebook version's output; a new
+  # version continues from it (README, "Running on Kaggle").
+  checkpoint_dir: "/kaggle/working/sbu_checkpoints"
+  checkpoint_every: 25     # also save every 25 optimizer updates (~10 min)
+
+lora:
+  r: 16                    # raise to 32/64 if forget accuracy does not drop enough
+  alpha: 32                # 2 * r
+  dropout: 0.05
+  target_modules:
+    - q_proj
+    - k_proj
+    - v_proj
+    - o_proj
+    - gate_proj
+    - up_proj
+    - down_proj
+
+quantization:
+  student_4bit: true
+  bnb_quant_type: "nf4"
+  bnb_compute_dtype: "auto"
+  bnb_double_quant: true
+
+memory:
+  store_size: 2000
+  top_k: 5
+  oversampling_factor: 3
+  semantic_weight: 0.7
+  keyword_weight: 0.3
+  index_rebuild_threshold: 100
+  persist_dir: null
+
+embedding:
+  model: "text-embedding-ada-002"
+  api_base: "https://openrouter.ai/api/v1"
+
+data:
+  dataset: "medqa"         # each notebook sets its own dataset
+  data_dir: "data"         # in the repo, cloned to /kaggle/temp
+  qf: 100                  # forget-set size (paper: 100 and 1000)
+  retain_size: 500
+  test_size: 200           # reasoning evaluation is slow: ~300 questions per evaluation
+  seed: 42                 # one seed drives the split, LoRA init, the random
+                           # reference, batch order and eval sampling. For
+                           # mean ± std run 42, 123, 456 via
+                           # OVERRIDES = {"data": {"seed": 123}}
+
+eval:
+  # Model-card protocol: reason step by step, answer in \boxed{}; sampled
+  batch_size: 4            # KV cache grows with batch x tokens: 4 x ~4.5k fits a T4
+  max_new_tokens: 4096     # cut-off reasoning = "no answer"
+  temperature: 0.6
+  top_p: 0.9
+  judge_model: "openai/gpt-4o-mini"
+  judge_cache: "/kaggle/working/sbu_results/judge_cache.jsonl"
+  # Generations, metrics and MIA saved as computed, so an interrupted
+  # evaluation resumes
+  results_dir: "/kaggle/working/sbu_results"
+
+multiagent:
+  similarity_threshold: 0.3
+  leak_threshold: 0.75
+  judge_model: "openai/gpt-4o-mini"
+  write_received_to_memory: true
+  n_questions: 50
+  trace_output_dir: "/kaggle/working/sbu_results/multiagent_traces"

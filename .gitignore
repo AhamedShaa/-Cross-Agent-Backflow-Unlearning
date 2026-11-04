@@ -8,6 +8,7 @@ checkpoints/
 outputs/
 results/
 wandb/
+vast_backup/
 
 # Python
 __pycache__/

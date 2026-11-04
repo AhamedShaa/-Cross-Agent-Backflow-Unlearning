@@ -50,6 +50,7 @@ sbu-project/
 │   └── reparse.py              # Re-score saved responses (no GPU)
 ├── configs/
 │   ├── colab_qlora.yaml        # II-Medical-8B, QLoRA, one Colab GPU
+│   ├── kaggle.yaml             # the same on one Kaggle T4 (final results)
 │   ├── vastai.yaml             # the same on one Vast.ai RTX 3090 (24 GB)
 │   └── local_4gpu.yaml         # the same on a local 4 x 11 GB GPU machine
 ├── data/                       # Downloaded datasets (gitignored)
@@ -102,18 +103,115 @@ With the VS Code Colab extension:
 5. LoRA checkpoints are saved every epoch (to Google Drive when it mounts): after a disconnect, re-run the notebook and training resumes; a finished run is reused
 
 **Config selection:** notebooks 03-05 and 08 pick the config themselves:
-`colab_qlora` on Colab, `vastai` when `VAST_CONTAINERLABEL` is set,
-`local_4gpu` otherwise. `SBU_CONFIG=<name of a file in configs/>` (e.g.
+`colab_qlora` on Colab, `kaggle` when `KAGGLE_KERNEL_RUN_TYPE` is set,
+`vastai` when `VAST_CONTAINERLABEL` is set, `local_4gpu` otherwise. `SBU_CONFIG=<name of a file in configs/>` (e.g.
 `SBU_CONFIG=vastai`) overrides the detection.
+
+### 3a. Running on Kaggle (one T4; final results)
+
+> **All final reported results must come from the Kaggle config
+> (`configs/kaggle.yaml`). Colab and Vast.ai runs are for debugging only**
+> and are not reported, not mixed into tables, and not aggregated with
+> Kaggle runs.
+
+`configs/kaggle.yaml` is the Colab T4 experiment (`colab_qlora.yaml`,
+4-bit random reference, `max_new_tokens` 4096) with Kaggle paths. Kaggle's
+GPU T4 x2 accelerator has two T4s; each run uses one
+(`CUDA_VISIBLE_DEVICES=0`, set by the setup cell).
+
+**Disks.** The setup cell prints `df -h /kaggle/working /kaggle/temp` and
+`du -sh /kaggle/working`: check them on the first run, sizes are not assumed.
+
+| Path | Holds | Kept? | Checked |
+|---|---|---|---|
+| `/kaggle/working` | results (`sbu_results/`), checkpoints (`sbu_checkpoints/`), judge cache, traces | yes: saved as the version's output (~20 GB limit) | ≥ 2 GB free (one run) |
+| `/kaggle/temp` (scratch) | the repo (`sbu-project/`, with `data/`), HF cache (`hf/`, ~16 GB), temp dir (`tmp/`, random reference ~16 GB while training) | no: gone when the session ends | ≥ 40 GB free |
+
+`factory.check_disk_space(..., separate_volume=False)` checks both before
+every run and stops with the numbers if space is short (one disk, so no
+separate-volume rule). `df` may report the whole disk for `/kaggle/working`,
+not the 20 GB output limit: keep `du -sh /kaggle/working` well below 20 GB
+(one finished run: ~0.5 GB checkpoint plus its generations).
+
+**One-time setup**
+1. Kaggle → Create → New Notebook. File → Import Notebook → upload
+   `notebooks/03_medqa_experiments.ipynb` from this repo (likewise 04, 05,
+   08: one Kaggle notebook each; give them names you recognise, e.g.
+   `sbu-03-medqa`).
+2. Settings (right panel): Accelerator **GPU T4 x2**, Internet **on**,
+   Persistence off (not needed: the output is what is kept).
+3. Add-ons → Secrets: add `GITHUB_TOKEN` (fine-grained, this repo only,
+   Contents: read-only) and `OPENROUTER_API_KEY`, and tick both for this
+   notebook. No `HF_TOKEN`: the model is public. A missing
+   `OPENROUTER_API_KEY` falls back to local default embeddings (judge
+   calls then fail); a missing `GITHUB_TOKEN` stops the clone.
+
+**What the setup cell does** (first code cell): detects Kaggle
+(`KAGGLE_KERNEL_RUN_TYPE`), sets `CUDA_VISIBLE_DEVICES=0`, `HF_HOME` and
+`TMPDIR` on `/kaggle/temp` before anything imports torch or Hugging Face,
+prints the disks, reads the secrets, copies previous outputs back
+(`RESUME_FROM`, below), clones the repo into `/kaggle/temp/sbu-project`
+with the token (sent per command, never printed or written to disk),
+installs `requirements-colab.txt` and `pip install -e . --no-deps`. The
+next cells print `Environment: detected Kaggle | config:
+../configs/kaggle.yaml`, the one GPU, the `Disk OK` lines, and download
+the datasets the notebook needs into the repo's `data/`.
+
+**Run**
+1. Smoke test, interactively: leave `SMOKE_TEST = True` and Run All
+   (minutes). Check the setup output, the GPU line, the `Disk OK` lines and
+   the `peak GPU memory` lines (above 90% of the T4, lower
+   `eval.batch_size` via `OVERRIDES`; if training runs out of memory,
+   `OVERRIDES = {"reference": {"mode": "uniform"}}` is the documented
+   fallback).
+2. Full run: set `SMOKE_TEST = False` (and `OVERRIDES`, e.g. the seed),
+   then **Save Version → Save & Run All (Commit)**. The version runs in the
+   background (you can close the browser) and its `/kaggle/working` becomes
+   the version's output. Code changes need a `git push` first: every
+   version clones the latest code.
+3. Keep a version within Kaggle's session limit (12 h): e.g. one dataset
+   and one seed per version. Kaggle saves the output when the version
+   finishes; do not rely on a version that hits the time limit having its
+   output saved.
+
+**How checkpoints and results are saved.** Everything lives under
+`/kaggle/working`, keyed by the run's settings (not by the path):
+- LoRA adapters + optimizer + loss history: `sbu_checkpoints/<dataset>_<hash>/last/`,
+  every 25 optimizer updates and after every epoch; a finished run is
+  marked as such and never retrained.
+- Evaluation: `sbu_results/<dataset>_<hash>/<stage>/`, generations saved
+  per batch, metrics/MIA per stage; `sbu_results/runs/<dataset>_qf<qf>_seed<seed>.json`
+  per finished run.
+
+**Continue / reuse (new version).** A new version starts with an empty
+`/kaggle/working`, so attach the previous output and copy it back:
+1. In the notebook: Add Input (right panel) → **Notebook Output Files** →
+   your notebook (e.g. `sbu-03-medqa`) → the version to continue from.
+2. Find its path: `!ls /kaggle/input` (e.g. `/kaggle/input/sbu-03-medqa`;
+   it must contain `sbu_results/` and/or `sbu_checkpoints/`).
+3. In the setup cell set `RESUME_FROM = ["/kaggle/input/sbu-03-medqa"]` and
+   Save & Run All again. The cell copies both folders into
+   `/kaggle/working`; training resumes at the last saved update, finished
+   stages (original evaluation, trained adapters, post-unlearning
+   evaluation) are found again and skipped, and the new version's output
+   contains the old results plus the new ones. Do not change settings
+   other than `parameter.epochs` if a run should continue.
+4. Notebook 08 reuses the adapters of 03-05: attach all three outputs and
+   list them, `RESUME_FROM = ["/kaggle/input/sbu-03-medqa",
+   "/kaggle/input/sbu-04-medmcqa", "/kaggle/input/sbu-05-medreason"]`.
+
+**Download the results**: the version's Output tab → Download, or
+`kaggle kernels output <user>/<notebook-slug> -p ./kaggle_backup`. The
+artifacts are those listed in the Vast.ai table below, with `sbu_results/`
+and `sbu_checkpoints/` at the top of the output.
 
 ### 3b. Running on Vast.ai (one RTX 3090)
 
 `configs/vastai.yaml`: the Colab experiment (4-bit random reference,
 `max_new_tokens` 4096) with batches sized for 24 GB.
 
-> **All final reported results must come from the Vast config
-> (`configs/vastai.yaml`). Colab runs are for debugging only** and are not
-> reported, not mixed into tables, and not aggregated with Vast runs.
+> Debugging only: all final reported results come from `configs/kaggle.yaml`
+> (section 3a).
 
 **Two disks.** Check both before starting: `df -h / /workspace`.
 

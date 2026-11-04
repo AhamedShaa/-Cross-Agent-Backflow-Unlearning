@@ -441,17 +441,24 @@ print("Above 3.0: retain performance degrades")"""),
 # ═══════════════════════════════════════════════════════════
 REPO_URL = "https://github.com/AhamedShaa/-Cross-Agent-Backflow-Unlearning.git"
 
-COLAB_SETUP = """# Colab only (browser or the VS Code Colab extension): get the latest code
-# from GitHub and install what Colab lacks. Locally this cell does nothing.
-# Code changes reach Colab only after a git push.
+COLAB_SETUP = """# Colab (browser or the VS Code Colab extension) or Kaggle: get the latest
+# code from GitHub and install what the platform lacks. Locally (and on
+# Vast.ai) this cell does nothing. Code changes arrive only after a git push.
 import base64
 import importlib.util
 import os
+import shutil
 import subprocess
 import sys
+import tempfile
 from getpass import getpass
 
 IN_COLAB = importlib.util.find_spec("google.colab") is not None
+IN_KAGGLE = not IN_COLAB and "KAGGLE_KERNEL_RUN_TYPE" in os.environ
+
+# Kaggle: continue from previous versions' saved output, attached with
+# Add Input -> Notebook Output (README, "Running on Kaggle"). [] = fresh.
+RESUME_FROM = []  # e.g. ["/kaggle/input/<notebook-slug>"]
 
 
 def secret(name, prompt):
@@ -459,6 +466,8 @@ def secret(name, prompt):
     of the window). Colab's secrets panel is not used: its access popup
     exists only in the browser, so from VS Code it would wait forever.\"\"\"
     if not os.environ.get(name):
+        if IN_KAGGLE:  # "Save & Run All" has no input box
+            raise RuntimeError(f"Add the Kaggle secret {name} (Add-ons -> Secrets)")
         os.environ[name] = getpass(prompt)
     return os.environ[name]
 
@@ -480,8 +489,37 @@ def git(*args):
         raise RuntimeError(f"git {args[0]} failed:\\n{result.stderr}")
 
 
-if IN_COLAB:
-    repo = "/content/sbu-project"
+if IN_KAGGLE:
+    # Before any torch / Hugging Face import: one GPU per run, and the model
+    # cache, datasets and random-reference temp files on scratch, outside the
+    # saved output (/kaggle/working, ~20 GB)
+    SCRATCH = "/kaggle/temp"
+    os.environ["CUDA_VISIBLE_DEVICES"] = "0"
+    os.environ["HF_HOME"] = f"{SCRATCH}/hf"
+    os.environ["TMPDIR"] = tempfile.tempdir = f"{SCRATCH}/tmp"
+    os.makedirs(os.environ["HF_HOME"], exist_ok=True)
+    os.makedirs(os.environ["TMPDIR"], exist_ok=True)
+    # The actual disks (the config cell checks the free space)
+    subprocess.run(["df", "-h", "/kaggle/working", SCRATCH])
+    subprocess.run(["du", "-sh", "/kaggle/working"])
+    # Kaggle secrets (Add-ons -> Secrets); a missing one is skipped
+    from kaggle_secrets import UserSecretsClient
+
+    for name in ("GITHUB_TOKEN", "OPENROUTER_API_KEY"):
+        try:
+            os.environ[name] = UserSecretsClient().get_secret(name)
+        except Exception:
+            print(f"Kaggle secret {name} not set")
+    # Finished stages and checkpoints are found again by their folder names
+    for source in RESUME_FROM:
+        for folder in ("sbu_results", "sbu_checkpoints"):
+            if os.path.isdir(f"{source}/{folder}"):
+                print(f"Copying {source}/{folder} to /kaggle/working...", flush=True)
+                shutil.copytree(f"{source}/{folder}", f"/kaggle/working/{folder}",
+                                dirs_exist_ok=True)
+
+if IN_COLAB or IN_KAGGLE:
+    repo = "/content/sbu-project" if IN_COLAB else f"{SCRATCH}/sbu-project"
     if os.path.exists(f"{repo}/.git"):
         print("Updating the code (git pull)...", flush=True)
         git("-C", repo, "pull", "--ff-only")
@@ -500,14 +538,15 @@ if IN_COLAB:
         check=True,
     )
     os.chdir(f"{repo}/notebooks")
-    # Empty answer = Chroma's local default embeddings (judge calls need a key)
-    secret("OPENROUTER_API_KEY", "OPENROUTER_API_KEY (Enter = default embeddings): ")
+    if IN_COLAB:
+        # Empty answer = Chroma's local default embeddings (judge calls need a key)
+        secret("OPENROUTER_API_KEY", "OPENROUTER_API_KEY (Enter = default embeddings): ")
     print("Setup done.")""".replace(
     "__REPO_URL__", REPO_URL
 )
 
-# Environment: Colab (one GPU), Vast.ai (one GPU) or a local multi-GPU
-# machine (03-05, 08)
+# Environment: Colab (one GPU), Kaggle (one of the two T4s), Vast.ai (one
+# GPU) or a local multi-GPU machine (03-05, 08)
 ENV_CELL = """import torch
 
 # The config follows the environment. SBU_CONFIG (a file name in configs/,
@@ -516,6 +555,8 @@ if os.environ.get("SBU_CONFIG"):
     CONFIG_NAME, SOURCE = os.environ["SBU_CONFIG"], "SBU_CONFIG"
 elif IN_COLAB:
     CONFIG_NAME, SOURCE = "colab_qlora", "detected Colab"  # one GPU, Drive
+elif IN_KAGGLE:
+    CONFIG_NAME, SOURCE = "kaggle", "detected Kaggle"  # one T4, /kaggle/working
 elif "VAST_CONTAINERLABEL" in os.environ:
     CONFIG_NAME, SOURCE = "vastai", "detected Vast.ai"  # one GPU, /workspace volume
 else:
@@ -525,7 +566,7 @@ assert os.path.exists(CONFIG_PATH), f"{CONFIG_PATH} not found (SBU_CONFIG={CONFI
 
 assert torch.cuda.is_available(), (
     "No CUDA GPU found: this notebook loads an 8B model. On Colab pick a GPU "
-    "runtime; locally check the NVIDIA driver and the CUDA build of torch."
+    "runtime, on Kaggle the GPU T4 x2 accelerator; locally check the NVIDIA driver and the CUDA build of torch."
 )
 print(f"Environment: {SOURCE} | config: {CONFIG_PATH}")
 for i in range(torch.cuda.device_count()):
@@ -554,6 +595,20 @@ if IN_COLAB and USE_DRIVE:
         RESULTS_DIR = "/content/drive/MyDrive/sbu_results"
     except Exception as e:
         print(f"Google Drive not mounted ({e}): results stay on the runtime disk")"""
+
+# Disk check before a run (03-05, 08): Vast.ai and Kaggle
+DISK_CHECK = """# Disk check (stops here with the fix if space is short)
+DISKS = {}
+if CONFIG_NAME == "vastai":
+    # Results/checkpoints on the volume, model cache/data/temp on the
+    # container disk, enough free space on both
+    DISKS = factory.check_disk_space(cfg)
+elif CONFIG_NAME == "kaggle":
+    # One disk: one run's results in /kaggle/working (>= 2 GB), the model
+    # (~16 GB) and random-reference temp files (~16 GB) on scratch (>= 40 GB)
+    DISKS = factory.check_disk_space(cfg, min_container_gb=40, separate_volume=False)
+for name, (path, free_gb) in DISKS.items():
+    print(f"Disk OK: {name:12s} {free_gb:7.1f} GB free  {path}")"""
 
 CONFIG_CELL = """import sys
 sys.path.insert(0, "..")
@@ -614,11 +669,7 @@ if SMOKE_TEST:
         "parameter": {"epochs": 1},
     })
 cfg = apply_overrides(cfg, OVERRIDES)
-if CONFIG_NAME == "vastai":
-    # Results/checkpoints on the volume, model cache/data/temp on the
-    # container disk, enough free space on both; stops here otherwise
-    for name, (path, free_gb) in factory.check_disk_space(cfg).items():
-        print(f"Disk OK: {name:12s} {free_gb:7.1f} GB free  {path}")
+__DISK_CHECK__
 # One seed for everything random: Python, NumPy, torch (CPU + every GPU).
 # The split, LoRA init, random reference and batch order also take
 # cfg.data.seed explicitly, so they do not depend on what ran before.
@@ -1253,9 +1304,9 @@ settings, so changing a hyperparameter starts a fresh run.
         code(COLAB_SETUP),
         code(ENV_CELL),
         code(
-            CONFIG_CELL.replace("__DRIVE__", DRIVE_CHECKPOINTS).replace(
-                "__DATASET__", dataset
-            )
+            CONFIG_CELL.replace("__DRIVE__", DRIVE_CHECKPOINTS)
+            .replace("__DISK_CHECK__", DISK_CHECK)
+            .replace("__DATASET__", dataset)
         ),
         md("""## 1. Forget / retain / test splits
 
@@ -1534,11 +1585,8 @@ def load_cfg(dataset: str):
     return apply_overrides(cfg, OVERRIDES)
 
 
-if CONFIG_NAME == "vastai":
-    # Results/checkpoints on the volume, model cache/data/temp on the
-    # container disk, enough free space on both; stops here otherwise
-    for name, (path, free_gb) in factory.check_disk_space(load_cfg(DATASETS[0])).items():
-        print(f"Disk OK: {name:12s} {free_gb:7.1f} GB free  {path}")
+cfg = load_cfg(DATASETS[0])
+__DISK_CHECK__
 
 # Download any dataset not on this machine yet
 for dataset in DATASETS:
@@ -1599,7 +1647,11 @@ to end."""),
         md("## Setup"),
         code(COLAB_SETUP),
         code(ENV_CELL),
-        code(MULTIAGENT_SETUP.replace("__DRIVE__", DRIVE_CHECKPOINTS)),
+        code(
+            MULTIAGENT_SETUP.replace("__DRIVE__", DRIVE_CHECKPOINTS).replace(
+                "__DISK_CHECK__", DISK_CHECK
+            )
+        ),
         md("""## Smoke test
 
 A tiny run to confirm the pipeline works before the full sweep. Comment
