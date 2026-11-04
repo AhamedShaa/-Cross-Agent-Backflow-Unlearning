@@ -453,8 +453,9 @@ import sys
 import tempfile
 from getpass import getpass
 
-IN_COLAB = importlib.util.find_spec("google.colab") is not None
-IN_KAGGLE = not IN_COLAB and "KAGGLE_KERNEL_RUN_TYPE" in os.environ
+# Kaggle's image ships the google.colab package too: test Kaggle first
+IN_KAGGLE = "KAGGLE_KERNEL_RUN_TYPE" in os.environ
+IN_COLAB = importlib.util.find_spec("google.colab") is not None and not IN_KAGGLE
 
 # Kaggle: continue from previous versions' saved output, attached with
 # Add Input -> Notebook Output (README, "Running on Kaggle"). [] = fresh.
