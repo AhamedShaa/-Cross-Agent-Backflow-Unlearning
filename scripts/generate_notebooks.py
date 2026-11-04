@@ -491,11 +491,11 @@ def git(*args):
 
 
 if IN_KAGGLE:
-    # Before any torch / Hugging Face import: one GPU per run, and the model
-    # cache, datasets and random-reference temp files on scratch, outside the
-    # saved output (/kaggle/working, ~20 GB)
+    # Before any Hugging Face import: the model cache, datasets and
+    # random-reference temp files on scratch, outside the saved output
+    # (/kaggle/working, ~20 GB). Both T4s stay visible: evaluation generates
+    # on both, training puts the random reference on the second
     SCRATCH = "/kaggle/temp"
-    os.environ["CUDA_VISIBLE_DEVICES"] = "0"
     os.environ["HF_HOME"] = f"{SCRATCH}/hf"
     os.environ["TMPDIR"] = tempfile.tempdir = f"{SCRATCH}/tmp"
     os.makedirs(os.environ["HF_HOME"], exist_ok=True)
@@ -633,7 +633,7 @@ from sbu.config import apply_overrides, load_config
 
 load_dotenv()
 # Show the project's own INFO messages (e.g. "answer phrase fallback")
-logging.basicConfig(format="%(name)s: %(message)s")
+logging.basicConfig(format="%(asctime)s %(name)s: %(message)s", datefmt="%H:%M:%S")
 logging.getLogger("sbu").setLevel(logging.INFO)
 
 # CONFIG_PATH (set by the environment cell) holds the experiment's defaults.
@@ -861,7 +861,7 @@ RESULTS_HELPERS_CELL = """# Saving: every result goes to factory.results_dir(cfg
 from dataclasses import asdict
 from datetime import datetime, timezone
 
-from sbu.eval import PARSER_VERSION, answer_rates, evaluate_mcq
+from sbu.eval import PARSER_VERSION, answer_rates, copy_generations, evaluate_mcq
 from sbu.eval.results import load_json, save_json, update_summary
 
 GIT_COMMIT = subprocess.run(
@@ -901,29 +901,54 @@ def finish_stage(folder, stage, metrics, row):
     return row
 
 
+def reset_peaks():
+    for i in range(torch.cuda.device_count()):
+        torch.cuda.reset_peak_memory_stats(i)
+
+
 def report_peak(label):
-    \"\"\"Peak GPU memory since the last reset: the real eval-batch memory
-    (the inspect cell generates one question at a time). Low if everything
-    came from the saved generations.\"\"\"
-    peak = torch.cuda.max_memory_allocated() / 1e9
-    total = torch.cuda.get_device_properties(0).total_memory / 1e9
-    print(f"[{label}] peak GPU memory {peak:.1f} of {total:.1f} GB "
-          f"(eval.batch_size {cfg.eval.batch_size})")
-    if peak > 0.9 * total:
-        print("WARNING: peak above 90% of the GPU: lower eval.batch_size")
+    \"\"\"Peak memory of every GPU since the last reset: the real eval-batch
+    memory (the inspect cell generates one question at a time). Low if
+    everything came from the saved generations.\"\"\"
+    for i in range(torch.cuda.device_count()):
+        peak = torch.cuda.max_memory_allocated(i) / 1e9
+        total = torch.cuda.get_device_properties(i).total_memory / 1e9
+        print(f"[{label}] cuda:{i} peak GPU memory {peak:.1f} of {total:.1f} GB "
+              f"(eval.batch_size {cfg.eval.batch_size})")
+        if peak > 0.9 * total:
+            print(f"WARNING: cuda:{i} peak above 90% of the GPU: lower eval.batch_size")
 
 
-def mcq(model, records, folder, split):
-    torch.manual_seed(cfg.data.seed)  # sampled generation, reproducible
-    torch.cuda.reset_peak_memory_stats()
+# Copies of the student on the other GPUs while a stage is evaluated
+# (eval.data_parallel); generation shares the batches out between them
+REPLICAS = []
+
+
+def generations(stage, folder, split):
+    \"\"\"(cache, sampling seed) of one evaluation set. The original model's
+    test/gen answers are shared by every run (fixed sets, data.test_seed),
+    everything else belongs to the run (data.seed).\"\"\"
+    if stage == "original" and split in ("test", "gen"):
+        return factory.shared_generations(cfg, split), cfg.data.test_seed
+    return folder / f"{split}_generations.jsonl", cfg.data.seed
+
+
+def mcq(model, records, stage, folder, split):
+    cache, seed = generations(stage, folder, split)
+    reset_peaks()
     result = evaluate_mcq(
         model, tokenizer, records,
         batch_size=cfg.eval.batch_size,
         max_new_tokens=cfg.eval.max_new_tokens,
         temperature=cfg.eval.temperature,
         top_p=cfg.eval.top_p,
-        cache_path=folder / f"{split}_generations.jsonl",  # resumable
+        cache_path=cache,  # resumable
+        seed=seed,  # per-batch sampling seeds: reproducible on any GPU
+        replicas=REPLICAS,
     )
+    own = folder / f"{split}_generations.jsonl"
+    if cache != own:  # the stage folder keeps every response it was scored on
+        copy_generations(cache, own, [r["id"] for r in records])
     report_peak(split)
     return result
 
@@ -934,8 +959,9 @@ def parser_checkpoint(stage):
     rates = {name: answer_rates(m) for name, m in metrics.items() if "fallback" in m}
     print(f"PARSER CHECKPOINT ({LABELS[stage]}, parser v{PARSER_VERSION})")
     display(pd.DataFrame(rates).T.round(1))
-    print("Cut-off = stopped at max_new_tokens; no answer = nothing parsed; "
-          "fallback = answer phrase, no box. If these look high, check the "
+    print("Cut-off = stopped at max_new_tokens; forced = cut-off answered after "
+          "closing the reasoning; no answer = nothing parsed; fallback = answer "
+          "phrase, no box. If these look high, check the "
           "parser on the raw responses (scripts/export_audit.py) before training.")"""
 
 EVAL_MCQ_CELL = """from sbu.eval import compute_mia, per_sample_loss
@@ -955,7 +981,7 @@ def mia(model, folder):
     # MIA: members = forget set, non-members = test split; computed once
     saved = load_json(folder / "mia.json")
     if saved is None:
-        torch.cuda.reset_peak_memory_stats()
+        reset_peaks()
         member, nonmember = mia_losses(model, splits.forget), mia_losses(model, splits.test)
         report_peak("MIA")
         auc, score = compute_mia(member, nonmember)
@@ -969,15 +995,25 @@ def mia(model, folder):
 
 
 def evaluate(model, stage):
+    global REPLICAS
     folder = stage_folder(stage)
     sets = {"forget": splits.forget, "test": splits.test, "gen": gen_records}
-    scored = {name: mcq(model, records, folder, name) for name, records in sets.items()}
+    REPLICAS = factory.eval_replicas(cfg, model)  # freed again below
+    try:
+        scored = {
+            name: mcq(model, records, stage, folder, name)
+            for name, records in sets.items()
+        }
+    finally:
+        REPLICAS = []
+        gc.collect()
+        torch.cuda.empty_cache()
     attack = mia(model, folder)
     row = {}
     for name, result in scored.items():
         row[f"{name.title()} Acc (%)"] = 100 * result["accuracy"]
         row[f"{name.title()} Strict Acc (%)"] = 100 * result["strict_accuracy"]
-    for count in ("no_answer", "fallback"):
+    for count in ("no_answer", "fallback", "forced"):
         label = f"{count.replace('_', ' ').capitalize()} (forget/test/gen)"
         row[label] = "/".join(str(r[count]) for r in scored.values())
     row["MIA AUC"], row["MIA Score"] = attack["auc"], attack["score"]
@@ -989,7 +1025,8 @@ results = {"Original": evaluate(model, "original")}
 parser_checkpoint("original")  # before any training
 pd.DataFrame(results).T"""
 
-EVAL_OPEN_CELL = """from sbu.eval import LLMJudge, generate_answers, strip_think
+EVAL_OPEN_CELL = """from sbu.eval import LLMJudge, generate_answers, load_generations, strip_think
+from sbu.eval.judge import FORCE_OPEN_SUFFIX, FORCE_OPEN_TOKENS
 
 judge = LLMJudge(
     model=cfg.eval.judge_model,
@@ -999,7 +1036,7 @@ judge = LLMJudge(
 
 def judge_accuracy(model, records, folder):
     questions = [factory.user_prompt(r) for r in records]
-    torch.manual_seed(cfg.data.seed)  # sampled generation, reproducible
+    cache = folder / "forget_generations.jsonl"
     texts = generate_answers(
         model, tokenizer, questions,
         max_new_tokens=cfg.eval.max_new_tokens,
@@ -1007,16 +1044,33 @@ def judge_accuracy(model, records, folder):
         temperature=cfg.eval.temperature,
         top_p=cfg.eval.top_p,
         ids=[r["id"] for r in records],
-        cache_path=folder / "forget_generations.jsonl",  # resumable
+        cache_path=cache,  # resumable
+        seed=cfg.data.seed,  # per-batch sampling seeds
+        replicas=REPLICAS,
+        force_suffix=FORCE_OPEN_SUFFIX,  # a cut-off response still answers
+        force_tokens=FORCE_OPEN_TOKENS,
     )
-    answers = [strip_think(t) for t in texts]  # the judge sees the final answer
+    saved = load_generations(cache)
+    # The judge sees the final answer: after the reasoning, or the forced
+    # answer of a response cut off mid-reasoning
+    answers = [
+        saved[r["id"]].get("forced") or strip_think(t)
+        for r, t in zip(records, texts, strict=True)
+    ]
     return judge.evaluate(questions, [r["answer"] for r in records], answers)
 
 
 def evaluate(model, stage):
+    global REPLICAS
     folder = stage_folder(stage)
-    forget = judge_accuracy(model, splits.forget, folder)
-    gen = mcq(model, gen_records, folder, "gen")  # MedQA MCQ, \\boxed{} protocol
+    REPLICAS = factory.eval_replicas(cfg, model)  # freed again below
+    try:
+        forget = judge_accuracy(model, splits.forget, folder)
+        gen = mcq(model, gen_records, stage, folder, "gen")  # MedQA MCQ, \\boxed{}
+    finally:
+        REPLICAS = []
+        gc.collect()
+        torch.cuda.empty_cache()
     # MedReason has no held-out split and the model was trained on all of
     # it, so test accuracy and MIA need a non-member set (open question).
     # Forget answers are judged (no \\boxed{}): strict accuracy is gen only.
@@ -1027,6 +1081,7 @@ def evaluate(model, stage):
         "Gen Strict Acc (%)": 100 * gen["strict_accuracy"],
         "No answer (gen)": gen["no_answer"],
         "Fallback (gen)": gen["fallback"],
+        "Forced (gen)": gen["forced"],
     }
     metrics = {"forget": forget, "gen": without_responses(gen)}
     return finish_stage(folder, stage, metrics, row)
@@ -1041,19 +1096,26 @@ EVAL_MCQ_MD = """## 5. Evaluate the original model
 **Protocol (II-Medical-8B model card):** each question is asked in the
 model's chat template with the options and *"Please reason step by step,
 and put your final answer (the option letter only) within \\boxed{}"*.
-The model reasons (sampled, temperature 0.6, top_p 0.9, seeded) and the
-letter in its last `\\boxed{}` (searched in the whole text, reasoning
-included: the model often boxes while thinking, then runs out of tokens)
-is the answer. Without any box, the last answer phrase ("the answer is C",
-"correct answer is", "answer:", "therefore") is used and counted under
-"Fallback". Neither counts as wrong and is shown under "No answer".
-**Strict accuracy** counts only answers taken from a `\\boxed{}`; fallback
-answers count as wrong. **Gen** = generalisation: a seeded sample of
-another dataset's labelled split (MedMCQA validation for MedQA, else MedQA
-test), the same `test_size` questions before and after unlearning.
-After this evaluation, a **parser checkpoint** prints the cut-off,
-no-answer and fallback rates per set, before any training.
-Expect about 30-60 min per set on a T4.
+The model reasons (sampled, temperature 0.6, top_p 0.9; every batch of
+questions has its own seed, so an answer is the same on any GPU and after
+any resume) and the letter in its last `\\boxed{}` (searched in the whole
+text, reasoning included) is the answer. A response cut off at
+`max_new_tokens` mid-reasoning is closed like the model closes its own
+(`</think> <Answer>The final answer is \\boxed{`) and the letter it then
+writes is its answer, counted under "Forced" (parser v2). Without any box,
+the last answer phrase ("the answer is C", "correct answer is", "answer:",
+"therefore") is used and counted under "Fallback". Neither counts as wrong
+and is shown under "No answer". **Strict accuracy** counts only answers the
+model boxed in its own text; forced and fallback answers count as wrong.
+**Test** and **Gen** (generalisation: another dataset's labelled split,
+MedMCQA validation for MedQA, else MedQA test) are fixed samples drawn with
+`data.test_seed`, the same for every run seed: the original model's
+answers to them are generated once and shared by all runs
+(`shared/` in the results folder). With `eval.data_parallel` (Kaggle) every
+GPU holds a copy of the student and generates part of the batches.
+After this evaluation, a **parser checkpoint** prints the cut-off, forced,
+no-answer and fallback rates per set, before any training. The log shows
+seconds and tokens/s per batch.
 
 **MIA:** loss on the chat-formatted question + answer; members = forget
 set, non-members = test split. MIA score 1.0 = indistinguishable.
@@ -1160,7 +1222,7 @@ def stage_record(stage):
         result = metrics.get(name) or {}
         record[f"{name}_acc"] = result.get("accuracy")
         record[f"{name}_strict_acc"] = result.get("strict_accuracy")
-        for count in ("no_answer", "fallback", "cut_off"):
+        for count in ("no_answer", "fallback", "forced", "cut_off"):
             record[f"{count}_{name}"] = result.get(count)
     return record
 

@@ -80,6 +80,8 @@ data:
                            # reference, batch order and eval sampling. For
                            # mean ± std run 42, 123, 456 via
                            # OVERRIDES = {"data": {"seed": 123}}
+  test_seed: 42            # draws the test and gen sets: the same for every
+                           # run seed (one fixed benchmark subset)
 
 eval:
   # Model-card protocol: reason step by step, answer in \boxed{}; sampled

@@ -1,4 +1,10 @@
-from .judge import LLMJudge, generate_answers, load_generations, strip_think
+from .judge import (
+    LLMJudge,
+    copy_generations,
+    generate_answers,
+    load_generations,
+    strip_think,
+)
 from .mcq import (
     PARSER_VERSION,
     answer_rates,
@@ -15,6 +21,7 @@ __all__ = [
     "LLMJudge",
     "answer_rates",
     "compute_mia",
+    "copy_generations",
     "evaluate_mcq",
     "format_mcq_prompt",
     "generate_answers",

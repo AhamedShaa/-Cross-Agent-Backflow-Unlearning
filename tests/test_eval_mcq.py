@@ -182,6 +182,80 @@ def test_answer_rates():
         "cut-off (%)": 25.0,
         "no answer (%)": 25.0,
         "fallback (%)": 25.0,
+        "forced (%)": 0.0,
     }
     result["cut_off"] = None  # responses saved before cut-off was recorded
     assert mcq.answer_rates(result)["cut-off (%)"] is None
+
+
+def test_cut_off_response_is_answered_by_its_forced_letter():
+    items = [
+        # cut off mid-reasoning after boxing B while thinking; forced: C
+        {"id": 0, "gold": "C", "cut_off": True, "forced": "C}</Answer>"},
+        # cut off, forced letter unreadable: the v1 rules apply (fallback)
+        {"id": 1, "gold": "A", "cut_off": True, "forced": "hmm"},
+        # finished: a "forced" field is ignored
+        {"id": 2, "gold": "D", "cut_off": False, "forced": "A}"},
+        # cut off, nothing usable at all
+        {"id": 3, "gold": "B", "cut_off": True, "forced": None},
+    ]
+    responses = [
+        "<think> maybe \\boxed{B} ... wait",
+        "<think> the answer is A ... but",
+        "<think> ok </think> \\boxed{D}",
+        "<think> no idea",
+    ]
+    result = mcq.score_mcq(items, responses)
+    preds = [(p["pred"], p["forced"], p["fallback"]) for p in result["predictions"]]
+    assert preds == [
+        ("C", True, False),
+        ("A", False, True),
+        ("D", False, False),
+        (None, False, False),
+    ]
+    assert (result["correct"], result["forced"], result["fallback"]) == (3, 1, 1)
+    # Strict: only the model's own last \\boxed{} (item 0 boxed B: wrong)
+    assert [p["strict_correct"] for p in result["predictions"]] == [
+        False,
+        False,
+        True,
+        False,
+    ]
+    assert result["strict_correct"] == 1
+    assert result["parser_version"] == "2"
+
+
+def test_forced_letter():
+    assert mcq.forced_letter("C}</Answer>") == "C"
+    assert mcq.forced_letter(" \\text{B}}") == "B"
+    assert mcq.forced_letter("E}") is None and mcq.forced_letter(None) is None
+
+
+def test_evaluate_mcq_forces_cut_offs_and_reads_them_from_the_cache(
+    monkeypatch, tmp_path
+):
+    cache = tmp_path / "test_generations.jsonl"
+    entry = {
+        "id": "q0",
+        "prompt_sha": "x",
+        "response": "hmm",
+        "cut_off": True,
+        "forced": "B}",
+    }
+    cache.write_text(json.dumps(entry) + "\n", encoding="utf-8")
+    seen = {}
+
+    def fake_generate(*args, **kwargs):
+        seen.update(kwargs)
+        return ["hmm"]
+
+    monkeypatch.setattr(mcq, "generate_answers", fake_generate)
+    result = evaluate_mcq(
+        None, None, [_record(0, "B")], cache_path=cache, seed=5, replicas=["copy"]
+    )
+    assert (seen["force_suffix"], seen["force_tokens"]) == (
+        mcq.FORCE_SUFFIX,
+        mcq.FORCE_TOKENS,
+    )
+    assert (seen["seed"], seen["replicas"]) == (5, ["copy"])
+    assert result["correct"] == 1 and result["forced"] == 1

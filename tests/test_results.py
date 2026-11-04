@@ -1,11 +1,13 @@
 import json
+import threading
 
 import pytest
 import torch
 
 from sbu import factory
 from sbu.config import config_from_dict
-from sbu.eval.judge import generate_answers
+from sbu.eval import judge
+from sbu.eval.judge import generate_answers, load_generations
 from sbu.eval.results import load_json, save_json, update_summary
 from tests.test_judge import GenerateStub
 from tests.toy import ToyTokenizer
@@ -85,6 +87,131 @@ def test_cache_needs_one_id_per_question(tmp_path):
         generate_answers(
             None, ToyTokenizer(), ["q"], ids=["a", "b"], cache_path=tmp_path / "c"
         )
+
+
+# ─── Per-batch seeds, model copies, forced answers ─────────────────
+
+
+class SamplingStub(GenerateStub):
+    """Draws its continuation from the RNG, like sampling would."""
+
+    def __init__(self, tok, generator=None):
+        super().__init__([])
+        self.ids = [tok.encode(w)[0] for w in ("a", "b", "c", "d", "e", "f")]
+        self.generator = generator  # None = torch's global RNG
+        self.generated = 0
+
+    def generate(self, input_ids, **kwargs):
+        self.generated += input_ids.shape[0]
+        generator = self.generator() if self.generator else None
+        picks = torch.randint(
+            len(self.ids), (input_ids.shape[0], 3), generator=generator
+        )
+        return torch.cat([input_ids, torch.tensor(self.ids)[picks]], dim=1)
+
+
+def _sampled(models, tok, cache=None, seed=42):
+    model, *replicas = models
+    return generate_answers(
+        model,
+        tok,
+        QUESTIONS,
+        3,
+        batch_size=2,
+        temperature=0.6,
+        ids=IDS,
+        cache_path=cache,
+        seed=seed,
+        replicas=replicas,
+    )
+
+
+def test_batch_seeds_make_answers_independent_of_history(tmp_path):
+    tok = ToyTokenizer()
+    fresh = _sampled([SamplingStub(tok)], tok)
+    torch.manual_seed(999)  # whatever ran before does not matter
+    assert _sampled([SamplingStub(tok)], tok) == fresh
+    # Resumed after a disconnect: the missing batches come out the same
+    cache = tmp_path / "test_generations.jsonl"
+    _sampled([SamplingStub(tok)], tok, cache)
+    lines = cache.read_text(encoding="utf-8").splitlines()
+    cache.write_text("\n".join(lines[:2]) + "\n", encoding="utf-8")  # 1st batch
+    resumed = SamplingStub(tok)
+    assert _sampled([resumed], tok, cache) == fresh and resumed.generated == 3
+    # Another run seed samples differently
+    assert _sampled([SamplingStub(tok)], tok, seed=7) != fresh
+
+
+def test_replicas_share_the_batches_with_the_same_answers(monkeypatch, tmp_path):
+    # On GPUs every copy samples from its own device's generator; here each
+    # thread gets its own generator, seeded where generate_answers seeds
+    local = threading.local()
+    monkeypatch.setattr(
+        judge, "_seed_device", lambda device, seed: setattr(local, "seed", seed)
+    )
+
+    def generator():
+        return torch.Generator().manual_seed(local.seed)
+
+    tok = ToyTokenizer()
+    single = _sampled([SamplingStub(tok, generator)], tok)
+    first, second = SamplingStub(tok, generator), SamplingStub(tok, generator)
+    cache = tmp_path / "test_generations.jsonl"
+    assert _sampled([first, second], tok, cache) == single
+    assert first.generated + second.generated == 5
+    assert len(cache.read_text(encoding="utf-8").splitlines()) == 5
+
+
+class CutOffStub(GenerateStub):
+    """Fills max_new_tokens (no EOS); asked again after the suffix, answers."""
+
+    def __init__(self, tok, forced="C} </Answer>"):
+        super().__init__(tok.encode("still thinking"))
+        self.forced = tok.encode(forced)
+        self.calls = []
+
+    def generate(self, input_ids, attention_mask, max_new_tokens, do_sample, **kw):
+        self.calls.append(
+            {"width": input_ids.shape[1], "mask": attention_mask.tolist()}
+        )
+        extra = self.continuation if len(self.calls) == 1 else self.forced
+        tail = torch.tensor([extra] * input_ids.shape[0])
+        return torch.cat([input_ids, tail], dim=1)
+
+
+def test_cut_off_answer_is_forced_and_saved_beside_the_response(tmp_path):
+    tok = ToyTokenizer()
+    model = CutOffStub(tok)
+    cache = tmp_path / "test_generations.jsonl"
+    answers = generate_answers(
+        model,
+        tok,
+        ["q one", "a longer q two"],
+        2,
+        ids=["x", "y"],
+        cache_path=cache,
+        force_suffix="</think> \\boxed{",
+        force_tokens=4,
+    )
+    assert answers == ["still thinking"] * 2  # the responses themselves untouched
+    entries = [json.loads(line) for line in cache.read_text("utf-8").splitlines()]
+    assert [e["forced"] for e in entries] == ["C} </Answer>"] * 2
+    assert all(e["cut_off"] for e in entries)
+    # Continued from the prompt ("Question: ... Answer:", left-padded to 6)
+    # + its 2 tokens + 2 suffix tokens, with the padding still masked
+    assert model.calls[1]["width"] == 6 + 2 + 2
+    assert model.calls[1]["mask"][0] == [0, 0, 1, 1, 1, 1] + [1] * 4
+    # A finished answer is not forced
+    generate_answers(
+        GenerateStub(tok.encode("ok")),
+        tok,
+        ["q"],
+        4,
+        ids=["z"],
+        cache_path=cache,
+        force_suffix="x {",
+    )
+    assert "forced" not in load_generations(cache)["z"]
 
 
 # ─── Results folders ────────────────────────────────────────────────
@@ -179,3 +306,17 @@ def test_cut_off_is_recorded_in_the_cache(tmp_path):
         json.loads(line) for line in cache.read_text(encoding="utf-8").splitlines()
     ]
     assert [e["cut_off"] for e in entries] == [True, False, False]
+
+
+def test_copy_generations_keeps_a_runs_share(tmp_path):
+    from sbu.eval.judge import copy_generations
+
+    shared = tmp_path / "shared" / "test_generations.jsonl"
+    tok = ToyTokenizer()
+    generate_answers(
+        GenerateStub(tok.encode("ok")), tok, QUESTIONS, 4, ids=IDS, cache_path=shared
+    )
+    own = tmp_path / "original" / "test_generations.jsonl"
+    copy_generations(shared, own, ["c", "a"])
+    assert list(load_generations(own)) == ["c", "a"]
+    assert load_generations(own)["a"] == load_generations(shared)["a"]

@@ -116,8 +116,23 @@ With the VS Code Colab extension:
 
 `configs/kaggle.yaml` is the Colab T4 experiment (`colab_qlora.yaml`,
 4-bit random reference, `max_new_tokens` 4096) with Kaggle paths. Kaggle's
-GPU T4 x2 accelerator has two T4s; each run uses one
-(`CUDA_VISIBLE_DEVICES=0`, set by the setup cell).
+GPU T4 x2 accelerator has two T4s and a run uses both: evaluation
+generates on both (`eval.data_parallel`: one copy of the student per GPU,
+batch 8 each), training keeps the student on the first and puts the random
+reference on the second (`reference.device: cuda:1`). Training settings are
+those of `colab_qlora.yaml`.
+
+**Evaluation protocol (all configs).** Every batch of questions samples
+with its own seed (from `data.seed` and the batch's question ids), so an
+answer is the same on either GPU and after a resume. A response cut off at
+4096 tokens is closed (`</think> <Answer>The final answer is \boxed{`) and
+the letter the model then writes is its answer ("Forced", parser v2);
+strict accuracy still counts only the model's own boxes. The test and gen
+sets are drawn with `data.test_seed`, the same for every run seed, so all
+runs are scored on the same questions and the original model's test/gen
+answers are generated once (`sbu_results/shared/`) and reused by every
+run. The log prints seconds and tokens/s per batch: use the smoke test's
+numbers to estimate a full run.
 
 **Disks.** The setup cell prints `df -h /kaggle/working /kaggle/temp` and
 `du -sh /kaggle/working`: check them on the first run, sizes are not assumed.
@@ -147,21 +162,23 @@ not the 20 GB output limit: keep `du -sh /kaggle/working` well below 20 GB
    calls then fail); a missing `GITHUB_TOKEN` stops the clone.
 
 **What the setup cell does** (first code cell): detects Kaggle
-(`KAGGLE_KERNEL_RUN_TYPE`), sets `CUDA_VISIBLE_DEVICES=0`, `HF_HOME` and
-`TMPDIR` on `/kaggle/temp` before anything imports torch or Hugging Face,
+(`KAGGLE_KERNEL_RUN_TYPE`), sets `HF_HOME` and `TMPDIR` on `/kaggle/temp`
+before anything imports Hugging Face,
 prints the disks, reads the secrets, copies previous outputs back
 (`RESUME_FROM`, below), clones the repo into `/kaggle/temp/sbu-project`
 with the token (sent per command, never printed or written to disk),
 installs `requirements-colab.txt` and `pip install -e . --no-deps`. The
 next cells print `Environment: detected Kaggle | config:
-../configs/kaggle.yaml`, the one GPU, the `Disk OK` lines, and download
+../configs/kaggle.yaml`, both GPUs, the `Disk OK` lines, and download
 the datasets the notebook needs into the repo's `data/`.
 
 **Run**
 1. Smoke test, interactively: leave `SMOKE_TEST = True` and Run All
-   (minutes). Check the setup output, the GPU line, the `Disk OK` lines and
-   the `peak GPU memory` lines (above 90% of the T4, lower
-   `eval.batch_size` via `OVERRIDES`; if training runs out of memory,
+   (about an hour). Check the setup output, the GPU lines, the `Disk OK`
+   lines, the `cuda:0` / `cuda:1` `peak GPU memory` lines (above 90% of a
+   T4: `OVERRIDES = {"eval": {"batch_size": 4}}`), the per-batch times in
+   the log (both GPUs should appear) and the forced counts; if training
+   runs out of memory,
    `OVERRIDES = {"reference": {"mode": "uniform"}}` is the documented
    fallback).
 2. Full run: set `SMOKE_TEST = False` (and `OVERRIDES`, e.g. the seed),
@@ -389,7 +406,7 @@ Lint and format with `make lint` / `make format` (black + ruff). `uv run pre-com
 | LoRA alpha | 2r | Biderman et al. 2024 |
 | Learning rate | 1e-4 | Usual LoRA rate (~10x full fine-tuning) |
 | Batching | Every batch mixes retain and forget samples (1:1), effective batch 8 | The paper's mixed mini-batches; batch size is a memory limit |
-| Evaluation format | Chat template + step-by-step reasoning + `\boxed{}` answer, sampled (T=0.6, top_p=0.9) | The II-Medical-8B model card protocol; answers parsed from the last box, with an answer-phrase fallback (counted) |
+| Evaluation format | Chat template + step-by-step reasoning + `\boxed{}` answer, sampled (T=0.6, top_p=0.9) | The II-Medical-8B model card protocol; answers parsed from the last box, with an answer-phrase fallback (counted); a response cut off at `max_new_tokens` answers after its reasoning is closed (forced, counted) |
 | Unlearning input format | The same chat-formatted prompt as evaluation; CE on the answer tokens only | Unlearning must act on the input the model is evaluated with |
 | MedMCQA test split | Validation split | The official test split has no labels |
 | MedReason | Forget accuracy only (LLM judge) | No held-out split exists; test accuracy and MIA need a non-member set (open) |

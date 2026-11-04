@@ -6,8 +6,10 @@ The parser must extract the model's FINAL answer, right or wrong. It is
 judged only against a human reading of the raw response, never against
 accuracy. This script exports cases for that reading:
 
-  - every fallback case (answer phrase, no \\boxed{}) and every no-answer
-    case (nothing parsed: did the parser miss an answer?)
+  - every fallback case (answer phrase, no \\boxed{}), every forced case
+    (cut-off response answered after FORCE_SUFFIX; shown with the forced
+    continuation) and every no-answer case (nothing parsed: did the parser
+    miss an answer?)
   - a seeded random sample of boxed cases
   - from each group: before (Original) / after (SBU) x forget / test
 
@@ -42,7 +44,12 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from sbu.eval.mcq import PARSER_VERSION, load_saved_set, score_mcq  # noqa: E402
+from sbu.eval.mcq import (  # noqa: E402
+    FORCE_SUFFIX,
+    PARSER_VERSION,
+    load_saved_set,
+    score_mcq,
+)
 
 VISIBLE_COLUMNS = ["audit_id", "question", "response", "human_answer"]
 KEY_COLUMNS = [
@@ -73,6 +80,8 @@ def read_key(path: str | Path) -> list[dict]:
 def _kind(prediction: dict) -> str:
     if prediction["pred"] is None:
         return "no_answer"
+    if prediction.get("forced"):
+        return "forced"
     return "fallback" if prediction["fallback"] else "boxed"
 
 
@@ -104,9 +113,13 @@ def select_cases(
                     "re-run its evaluation"
                 )
             group = []
-            for p in score_mcq(items, responses)["predictions"]:
+            predictions = score_mcq(items, responses)["predictions"]
+            for item, p in zip(items, predictions, strict=True):
                 if (stage_name(stage_dir), split, str(p["id"])) in exclude:
                     continue
+                if p["forced"]:  # the reader sees what the letter came from
+                    forced = FORCE_SUFFIX + item["forced"]
+                    p = {**p, "response": p["response"] + forced}
                 group.append({**p, "run": run, "stage": stage_dir, "set": split})
             boxed = [c for c in group if _kind(c) == "boxed"]
             cases += [c for c in group if _kind(c) != "boxed"]

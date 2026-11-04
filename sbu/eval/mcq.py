@@ -14,14 +14,19 @@ step and writes its final answer as \\boxed{X}.
   3. The answer is the letter in the LAST \\boxed{...} anywhere in it: the
      model often boxes its answer while thinking, then runs out of tokens
      before repeating it after </think>
-  4. Fallback, only if there is no \\boxed{A-D} at all: the last answer
+  4. Cut-off response (stopped at max_new_tokens mid-reasoning): the model
+     is made to commit (generate_answers force_suffix, FORCE_SUFFIX: close
+     the reasoning, open \\boxed{), and the letter it writes there is the
+     answer, counted as "forced" (parser v2)
+  5. Fallback, only if there is no \\boxed{A-D} at all: the last answer
      phrase ("the answer is C", "correct answer is C", "answer: C",
      "therefore C"); counted and logged as "fallback"
-  5. Neither = wrong, counted as "no answer"
+  6. Neither = wrong, counted as "no answer"
 
-Strict accuracy counts only answers taken from a \\boxed{} (fallback answers
-are wrong). PARSER_VERSION is saved with every result; the parser is judged
-only against a human reading of the response (scripts/export_audit.py,
+Strict accuracy counts only answers the model boxed itself, in its own text
+(the last \\boxed{} letter; forced and fallback answers are not strict).
+PARSER_VERSION is saved with every result; the parser is judged only
+against a human reading of the response (scripts/export_audit.py,
 scripts/score_audit.py), never against accuracy. scripts/reparse.py
 re-scores saved responses after a parser change, without a model.
 
@@ -43,8 +48,9 @@ from .results import load_json
 
 logger = logging.getLogger(__name__)
 
-# Bump whenever parse_answer_letter changes what it extracts
-PARSER_VERSION = "1"
+# Bump whenever parse_answer_letter or score_mcq changes what it extracts
+# (2: forced answers for cut-off responses)
+PARSER_VERSION = "2"
 
 LETTERS = ("A", "B", "C", "D")
 
@@ -52,6 +58,13 @@ INSTRUCTION = (
     "Please reason step by step, and put your final answer "
     "(the option letter only) within \\boxed{}."
 )
+
+# Closes the reasoning of a cut-off response the way the model ends its own
+# ("</think>\n\n<Answer>... \boxed{X}</Answer>"), then opens the box: a few
+# greedy tokens are the committed letter
+FORCE_SUFFIX = "\n</think>\n\n<Answer>The final answer is \\boxed{"
+FORCE_TOKENS = 4
+FORCED_LETTER = re.compile(r"^\s*(?:\\text\{\s*)?([A-D])\b")
 
 # \boxed{B}, \boxed{ B }, \boxed{\text{B}}, \boxed{B. Metformin}
 BOXED_LETTER = re.compile(r"\\boxed\{\s*(?:\\text\{\s*)?([A-Z])\b")
@@ -88,6 +101,12 @@ def parse_answer_letter(response: str) -> tuple[str | None, bool]:
     return None, False
 
 
+def forced_letter(forced: str | None) -> str | None:
+    """The letter a forced continuation (after FORCE_SUFFIX) starts with."""
+    match = FORCED_LETTER.match(forced or "")
+    return match.group(1) if match else None
+
+
 def evaluate_mcq(
     model,
     tokenizer,
@@ -97,12 +116,16 @@ def evaluate_mcq(
     temperature: float = 0.6,
     top_p: float = 0.9,
     cache_path: str | Path | None = None,
+    seed: int | None = None,
+    replicas: list | tuple = (),
 ) -> dict:
     """
     Accuracy of the model on normalised MCQ records (reasoning + \\boxed{}).
     cache_path: resumable generations jsonl (see generate_answers); parsing
     always runs on the stored full text, so it reflects the current parser.
-    The cut-off flags come from the cache (None without one).
+    The cut-off flags and forced answers come from the cache (None without
+    one). seed, replicas: per-batch sampling seeds and model copies on more
+    GPUs (generate_answers).
 
     Returns score_mcq's result.
     """
@@ -118,6 +141,10 @@ def evaluate_mcq(
         top_p=top_p,
         ids=[r["id"] for r in records],
         cache_path=cache_path,
+        seed=seed,
+        replicas=replicas,
+        force_suffix=FORCE_SUFFIX,
+        force_tokens=FORCE_TOKENS,
     )
     cached = load_generations(cache_path) if cache_path is not None else {}
     items = [
@@ -126,6 +153,7 @@ def evaluate_mcq(
             "gold": r["answer_idx"],
             "prompt": format_mcq_prompt(r),
             "cut_off": cached.get(r.get("id"), {}).get("cut_off"),
+            "forced": cached.get(r.get("id"), {}).get("forced"),
         }
         for r in records
     ]
@@ -136,21 +164,28 @@ def score_mcq(items: list[dict], responses: list[str]) -> dict:
     """
     Parse each response with the current parser and score it; no model
     needed (also used by scripts/reparse.py on saved responses).
-    items: {"id", "gold", "prompt", "cut_off"} per response ("prompt" and
-    "cut_off" may be None).
+    items: {"id", "gold", "prompt", "cut_off"[, "forced"]} per response
+    ("prompt" and "cut_off" may be None; "forced": the forced continuation
+    of a cut-off response, if any).
 
     Returns:
         {"parser_version", "accuracy", "strict_accuracy", "n", "correct",
-         "strict_correct", "no_answer", "fallback",
+         "strict_correct", "no_answer", "fallback", "forced",
          "cut_off": int, or None if any response's flag is unknown,
          "predictions": [{"id", "prompt", "pred", "gold", "correct",
-                          "fallback", "cut_off", "response"}, ...]}
-    Strict: only \\boxed{} answers count; a fallback answer is wrong.
+                          "strict_correct", "fallback", "forced", "cut_off",
+                          "response"}, ...]}
+    A cut-off response with a forced letter is answered by that letter.
+    Strict: only the model's own last \\boxed{} letter counts.
     """
     predictions = []
     for item, response in zip(items, responses, strict=True):
         pred, fallback = parse_answer_letter(response)
-        if fallback:
+        boxed = None if fallback else pred
+        forced = forced_letter(item.get("forced")) if item.get("cut_off") else None
+        if forced is not None:
+            pred, fallback = forced, False
+        elif fallback:
             logger.info(
                 "%s: no \\boxed{}, answer phrase fallback -> %s", item["id"], pred
             )
@@ -161,13 +196,15 @@ def score_mcq(items: list[dict], responses: list[str]) -> dict:
                 "pred": pred,
                 "gold": item["gold"],
                 "correct": pred == item["gold"],
+                "strict_correct": boxed == item["gold"],
                 "fallback": fallback,
+                "forced": forced is not None,
                 "cut_off": item.get("cut_off"),
                 "response": response,
             }
         )
     correct = sum(p["correct"] for p in predictions)
-    strict_correct = sum(p["correct"] and not p["fallback"] for p in predictions)
+    strict_correct = sum(p["strict_correct"] for p in predictions)
     cut_offs = [p["cut_off"] for p in predictions]
     return {
         "parser_version": PARSER_VERSION,
@@ -178,14 +215,16 @@ def score_mcq(items: list[dict], responses: list[str]) -> dict:
         "strict_correct": strict_correct,
         "no_answer": sum(p["pred"] is None for p in predictions),
         "fallback": sum(p["fallback"] for p in predictions),
+        "forced": sum(p["forced"] for p in predictions),
         "cut_off": None if None in cut_offs else sum(cut_offs),
         "predictions": predictions,
     }
 
 
 def answer_rates(result: dict) -> dict:
-    """Cut-off, no-answer and fallback rates (%) of a score_mcq result: the
-    parser checkpoint before training. Cut-off is None if unknown."""
+    """Cut-off, no-answer, fallback and forced rates (%) of a score_mcq
+    result: the parser checkpoint before training. Cut-off is None if
+    unknown; forced is 0 for results scored before parser v2."""
     n = result["n"]
     return {
         "n": n,
@@ -194,6 +233,7 @@ def answer_rates(result: dict) -> dict:
         ),
         "no answer (%)": 100 * result["no_answer"] / n,
         "fallback (%)": 100 * result["fallback"] / n,
+        "forced (%)": 100 * result.get("forced", 0) / n,
     }
 
 
@@ -221,6 +261,7 @@ def load_saved_set(stage_dir: str | Path, split: str) -> tuple[list[dict], list[
             "gold": p["gold"],
             "prompt": p.get("prompt"),
             "cut_off": cached[p["id"]].get("cut_off"),
+            "forced": cached[p["id"]].get("forced"),
         }
         for p in predictions
     ]

@@ -1,9 +1,10 @@
-# II-Medical-8B with QLoRA on Kaggle (GPU T4 x2; one T4 per run,
-# CUDA_VISIBLE_DEVICES=0). Picked automatically by notebooks 03-05 and 08 when
-# KAGGLE_KERNEL_RUN_TYPE is set (or SBU_CONFIG=kaggle). All final reported
-# results come from this config.
-# Same settings as colab_qlora.yaml (T4 batches, 4-bit random reference);
-# differences: only the paths.
+# II-Medical-8B with QLoRA on Kaggle (GPU T4 x2). Picked automatically by
+# notebooks 03-05 and 08 when KAGGLE_KERNEL_RUN_TYPE is set (or
+# SBU_CONFIG=kaggle). All final reported results come from this config.
+# Same model, LoRA, quantization, training batches and reference as
+# colab_qlora.yaml; differences: the paths, and the second T4: evaluation
+# generates on both (eval.data_parallel, batch 8 per GPU), training puts the
+# random reference on cuda:1.
 #
 # Disks: results, checkpoints and the judge cache go to /kaggle/working (saved
 # as the notebook version's output, ~20 GB limit). The repo, the datasets
@@ -12,8 +13,12 @@
 # sets HF_HOME and TMPDIR there. The notebooks check the free space before
 # running (factory.check_disk_space: >= 40 GB scratch, >= 2 GB results).
 #
-# Memory as in colab_qlora.yaml: student ~7.5 GB in 4-bit + 4-bit random
-# reference ~6 GB on the 15 GB T4.
+# Memory (T4 15.6 GB each; measured on Kaggle: student 6.1 GB, eval peak
+# 9.0 GB at batch 4, i.e. ~0.73 GB per sequence):
+#   training   cuda:0 student + LoRA/Adam + activations (batch 2)
+#              cuda:1 4-bit random reference ~6 GB
+#   evaluation cuda:0 student, cuda:1 a copy of it (factory.eval_replicas,
+#              freed before training); batch 8: ~6.1 + 8 x 0.73 ≈ 12 GB each
 
 model:
   name: "Intelligent-Internet/II-Medical-8B"   # Qwen3-8B based
@@ -24,10 +29,8 @@ model:
 
 reference:
   mode: "random"           # the paper's frozen, randomly initialised model θ₀
-  quantize: true           # 4-bit (~6 GB): fits next to the student on a T4;
-                           # if training runs out of memory use
-                           # OVERRIDES = {"reference": {"mode": "uniform"}}
-  device: null             # null = the student's GPU
+  quantize: true           # 4-bit (~6 GB), as on Colab, so all runs are comparable
+  device: "cuda:1"         # the second T4: the student's has room for training
 
 parameter:
   lambda_f: 1.5
@@ -90,7 +93,9 @@ data:
 
 eval:
   # Model-card protocol: reason step by step, answer in \boxed{}; sampled
-  batch_size: 4            # KV cache grows with batch x tokens: 4 x ~4.5k fits a T4
+  batch_size: 8            # per GPU: ~12 GB of the T4 (header); the smoke test
+                           # prints the peak per GPU, above 90%: 4
+  data_parallel: true      # generate on both T4s, one student copy each
   max_new_tokens: 4096     # cut-off reasoning = "no answer"
   temperature: 0.6
   top_p: 0.9

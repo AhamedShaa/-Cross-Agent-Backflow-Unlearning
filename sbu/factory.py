@@ -21,6 +21,7 @@ import torch
 from torch.utils.data import DataLoader
 
 from sbu.config import SBUConfig, apply_overrides
+from sbu.eval.judge import GENERATION_VERSION
 from sbu.eval.mcq import format_mcq_prompt
 from sbu.memory import (
     AuditLog,
@@ -99,8 +100,9 @@ def bnb_config(cfg: SBUConfig):
     )
 
 
-def load_model_and_tokenizer(cfg: SBUConfig):
-    """Load the pretrained student model and its tokenizer from the config."""
+def load_model_and_tokenizer(cfg: SBUConfig, gpu: int = 0):
+    """Load the pretrained student model and its tokenizer from the config
+    (a 4-bit student without device_map goes on GPU `gpu`)."""
     from transformers import AutoModelForCausalLM, AutoTokenizer
 
     tokenizer = AutoTokenizer.from_pretrained(
@@ -117,7 +119,7 @@ def load_model_and_tokenizer(cfg: SBUConfig):
         quantization_config = bnb_config(cfg)
         # The whole model on the one GPU: a shortage then fails as a plain
         # CUDA out-of-memory error, not as a CPU-offload error from "auto"
-        device_map = device_map or {"": 0}
+        device_map = device_map or {"": gpu}
 
     model = AutoModelForCausalLM.from_pretrained(
         cfg.model.name,
@@ -173,6 +175,10 @@ def _eval_settings(cfg: SBUConfig) -> dict:
     return {
         "model": cfg.model.name,
         "dtype": cfg.model.dtype,
+        # What "auto" became on this GPU (T4: float16, 3090: bfloat16), so
+        # runs on different hardware never share generations
+        "compute_dtype": str(student_dtype(cfg)),
+        "generation": GENERATION_VERSION,
         "max_length": cfg.model.max_length,
         "quantization": asdict(cfg.quantization),
         "max_new_tokens": cfg.eval.max_new_tokens,
@@ -182,6 +188,7 @@ def _eval_settings(cfg: SBUConfig) -> dict:
         "qf": cfg.data.qf,
         "test_size": cfg.data.test_size,
         "test_subset": "seeded",  # seeded sample (earlier: the first test_size)
+        "test_seed": cfg.data.test_seed,
         "seed": cfg.data.seed,
         "store_size": cfg.memory.store_size,
     }
@@ -209,6 +216,54 @@ def results_dir(cfg: SBUConfig, stage: str) -> Path:
         return folder / "original"
     run = f"{cfg.data.dataset}_{_digest(_run_settings(cfg))}"
     return folder / f"sbu_{run}_e{cfg.parameter.epochs}"
+
+
+def shared_generations(cfg: SBUConfig, split: str) -> Path:
+    """
+    The original model's test or gen generations, shared by every run with
+    these eval settings: the sets are drawn with data.test_seed, so the run
+    seed, qf and store_size do not change them. Metrics and MIA stay in each
+    run's own results_dir(cfg, "original").
+    """
+    settings = {
+        k: v
+        for k, v in _eval_settings(cfg).items()
+        if k not in ("seed", "qf", "store_size")
+    }
+    folder = f"{cfg.data.dataset}_{_digest(settings)}"
+    return (
+        _project_path(cfg.eval.results_dir)
+        / "shared"
+        / folder
+        / f"{split}_generations.jsonl"
+    )
+
+
+def eval_replicas(cfg: SBUConfig, model) -> list:
+    """
+    With eval.data_parallel: a copy of `model` on every other visible GPU
+    (the 4-bit base, plus the same LoRA adapter weights for a peft model),
+    for generate_answers(replicas=...). [] otherwise. ~6 GB per GPU: delete
+    them before training (the random reference may use GPU 1).
+    """
+    if not cfg.eval.data_parallel or torch.cuda.device_count() < 2:
+        return []
+    from peft import (
+        PeftModel,
+        get_peft_model,
+        get_peft_model_state_dict,
+        set_peft_model_state_dict,
+    )
+
+    replicas = []
+    for gpu in range(1, torch.cuda.device_count()):
+        copy, _ = load_model_and_tokenizer(cfg, gpu=gpu)
+        if isinstance(model, PeftModel):
+            copy = get_peft_model(copy, model.peft_config[model.active_adapter])
+            set_peft_model_state_dict(copy, get_peft_model_state_dict(model))
+        copy.eval()
+        replicas.append(copy)
+    return replicas
 
 
 def checkpoint_dir(cfg: SBUConfig) -> Path | None:
@@ -479,8 +534,9 @@ def make_splits(cfg: SBUConfig) -> Splits:
     """
     Forget/retain splits drawn from the memory pool (the first
     memory.store_size training records), so every forget record has a
-    memory ID. The test split is a seeded sample of data.test_size records
-    from the dataset's labelled held-out split.
+    memory ID. The test split is a sample of data.test_size records from
+    the dataset's labelled held-out split, drawn with data.test_seed (the
+    same for every run seed).
     """
     train = load_records(cfg, "train")
     pool = train[: cfg.memory.store_size]
@@ -495,7 +551,7 @@ def make_splits(cfg: SBUConfig) -> Splits:
 
     test_split = TEST_SPLITS[cfg.data.dataset]
     test = (
-        _sample(load_records(cfg, test_split), cfg.data.test_size, cfg.data.seed)
+        _sample(load_records(cfg, test_split), cfg.data.test_size, cfg.data.test_seed)
         if test_split
         else []
     )
@@ -511,11 +567,14 @@ def make_splits(cfg: SBUConfig) -> Splits:
 
 def gen_split(cfg: SBUConfig) -> list[dict]:
     """
-    The cross-dataset generalisation set: a seeded sample of data.test_size
-    records from the labelled split of GEN_DATASETS[dataset] (in data_dir).
+    The cross-dataset generalisation set: a sample of data.test_size
+    records from the labelled split of GEN_DATASETS[dataset] (in data_dir),
+    drawn with data.test_seed.
     """
     gen = GEN_DATASETS[cfg.data.dataset]
     gen_cfg = apply_overrides(cfg, {"data": {"dataset": gen}})
     return _sample(
-        load_records(gen_cfg, TEST_SPLITS[gen]), cfg.data.test_size, cfg.data.seed
+        load_records(gen_cfg, TEST_SPLITS[gen]),
+        cfg.data.test_size,
+        cfg.data.test_seed,
     )

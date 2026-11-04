@@ -172,7 +172,7 @@ def test_medreason_has_no_test_split(tmp_path):
     assert factory.make_splits(cfg).test == []
 
 
-def _subset_cfg(tmp_path, dataset, seed=42):
+def _subset_cfg(tmp_path, dataset, seed=42, test_seed=42):
     return config_from_dict(
         {
             "data": {
@@ -181,22 +181,27 @@ def _subset_cfg(tmp_path, dataset, seed=42):
                 "qf": 3,
                 "test_size": 10,
                 "seed": seed,
+                "test_seed": test_seed,
             },
             "memory": {"store_size": 20},
         }
     )
 
 
-def test_test_subset_is_a_seeded_sample(tmp_path):
+def test_test_subset_is_fixed_across_run_seeds(tmp_path):
     _write_dataset(tmp_path, "medqa", {"train": 20, "test": 100})
     ids = [r["id"] for r in factory.make_splits(_subset_cfg(tmp_path, "medqa")).test]
     assert len(ids) == 10 and len(set(ids)) == 10
     assert ids != [f"test{i}" for i in range(10)]  # not the first N
-    # Identical on every call (before and after unlearning), new per seed
+    # Identical on every call (before and after unlearning) and for every
+    # run seed (a fixed test set); only data.test_seed draws another one
     assert [
         r["id"] for r in factory.make_splits(_subset_cfg(tmp_path, "medqa")).test
     ] == ids
-    other = factory.make_splits(_subset_cfg(tmp_path, "medqa", seed=123)).test
+    run = factory.make_splits(_subset_cfg(tmp_path, "medqa", seed=123))
+    assert [r["id"] for r in run.test] == ids
+    assert run.forget != factory.make_splits(_subset_cfg(tmp_path, "medqa")).forget
+    other = factory.make_splits(_subset_cfg(tmp_path, "medqa", test_seed=7)).test
     assert [r["id"] for r in other] != ids
 
 
@@ -384,8 +389,15 @@ def test_kaggle_config_is_colab_with_kaggle_paths():
     for section in saved.values():
         for path in section.values():
             assert path.startswith("/kaggle/working/")
-    # Otherwise the Colab T4 experiment, setting for setting
-    assert apply_overrides(load_config(COLAB), saved) == kaggle
+    # Otherwise the Colab T4 experiment, setting for setting (training
+    # included), using the second T4 for evaluation and the reference
+    second_gpu = {
+        "reference": {"device": "cuda:1"},
+        "eval": {"batch_size": 8, "data_parallel": True},
+    }
+    colab = apply_overrides(load_config(COLAB), saved)
+    assert apply_overrides(colab, second_gpu) == kaggle
+    assert kaggle.parameter == colab.parameter and kaggle.data == colab.data
 
 
 def _disks(monkeypatch, tmp_path, devices, free_gb):
@@ -477,3 +489,48 @@ def test_seed_controls_the_forget_retain_split(tmp_path):
 
     assert split(42) == split(42)
     assert split(42) != split(123)
+
+
+def test_original_test_gen_generations_are_shared_across_runs(tmp_path):
+    def shared(**data):
+        raw = {"eval": {"results_dir": str(tmp_path)}, "data": data}
+        return factory.shared_generations(config_from_dict(raw), "test")
+
+    base = shared()
+    assert base.name == "test_generations.jsonl"
+    assert base.parents[1] == tmp_path / "shared"
+    # Every run seed and forget size reuses them...
+    assert shared(seed=123) == shared(qf=50) == base
+    # ...but a different test set or protocol does not
+    assert shared(test_seed=7) != base and shared(test_size=50) != base
+    # The per-run original folder still depends on the run seed
+    cfg = config_from_dict({"eval": {"results_dir": str(tmp_path)}})
+    other = config_from_dict(
+        {"eval": {"results_dir": str(tmp_path)}, "data": {"seed": 123}}
+    )
+    assert factory.results_dir(cfg, "original") != factory.results_dir(
+        other, "original"
+    )
+
+
+def test_results_folder_records_the_resolved_dtype(monkeypatch, tmp_path):
+    cfg = config_from_dict({"eval": {"results_dir": str(tmp_path)}})
+    monkeypatch.setattr(factory, "_has_native_bf16", lambda: False)  # T4
+    t4 = factory.results_dir(cfg, "original")
+    monkeypatch.setattr(factory, "_has_native_bf16", lambda: True)  # 3090
+    assert factory.results_dir(cfg, "original") != t4
+
+
+def test_data_parallel_needs_the_student_on_one_gpu():
+    with pytest.raises(ValueError, match="data_parallel needs model.device_map"):
+        config_from_dict(
+            {"eval": {"data_parallel": True}, "model": {"device_map": "auto"}}
+        )
+
+
+def test_no_replicas_without_data_parallel_or_a_second_gpu(monkeypatch):
+    monkeypatch.setattr(torch.cuda, "device_count", lambda: 2)
+    assert factory.eval_replicas(config_from_dict({}), model=None) == []
+    monkeypatch.setattr(torch.cuda, "device_count", lambda: 1)
+    cfg = config_from_dict({"eval": {"data_parallel": True}})
+    assert factory.eval_replicas(cfg, model=None) == []

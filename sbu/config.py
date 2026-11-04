@@ -161,14 +161,21 @@ class DataConfig:
     qf: int = 100  # forget-set size (paper: 100 and 1000)
     retain_size: int = 500  # retain samples used in parameter training
     test_size: int = 200  # test / non-member samples used in evaluation
-    # Drives the split, LoRA init, the random reference, batch order and
-    # eval sampling; runs with different seeds get separate folders
+    # Drives the forget/retain split, LoRA init, the random reference, batch
+    # order and eval sampling; runs with different seeds get separate folders
     seed: int = 42
+    # Draws the test and generalisation sets: fixed across run seeds, so
+    # every run is scored on the same questions and the original model's
+    # test/gen answers are generated once (factory.shared_generations)
+    test_seed: int = 42
 
 
 @dataclass
 class EvalConfig:
-    batch_size: int = 8  # sequences generated together
+    batch_size: int = 8  # sequences generated together (per GPU)
+    # True: generate on every visible GPU, one copy of the student per GPU
+    # (factory.eval_replicas); needs the student on one GPU (device_map null)
+    data_parallel: bool = False
     # Reasoning traces are long; a cut-off answer counts as "no answer"
     max_new_tokens: int = 2048
     # Sampling settings of the II-Medical-8B model card (0 = greedy)
@@ -230,6 +237,8 @@ class SBUConfig:
             errors.append("parameter.checkpoint_every must be >= 0")
         if self.parameter.gradient_accumulation_steps < 1:
             errors.append("parameter.gradient_accumulation_steps must be >= 1")
+        if self.eval.data_parallel and self.model.device_map is not None:
+            errors.append("eval.data_parallel needs model.device_map: null")
         if self.eval.temperature < 0:
             errors.append("eval.temperature must be >= 0")
         if not 0 < self.eval.top_p <= 1:

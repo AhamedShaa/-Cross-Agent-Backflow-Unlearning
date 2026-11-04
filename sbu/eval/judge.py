@@ -24,6 +24,9 @@ import json
 import logging
 import os
 import re
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import torch
@@ -31,6 +34,15 @@ import torch
 from sbu.config import EMBEDDING_API_BASE
 
 logger = logging.getLogger(__name__)
+
+# Part of the results folder hash: bump when generate_answers changes what
+# it generates (2: per-batch sampling seeds, forced answers for cut-offs)
+GENERATION_VERSION = "2"
+
+# Open-ended answers (MedReason forget set): a cut-off response is closed
+# like the model closes its own reasoning, and its answer written greedily
+FORCE_OPEN_SUFFIX = "\n</think>\n\n<Answer>"
+FORCE_OPEN_TOKENS = 256
 
 THINK_BLOCK = re.compile(r"<think>.*?</think>", re.DOTALL)
 
@@ -71,9 +83,12 @@ def _prompt_sha(prompt: str) -> str:
 
 
 def load_generations(path: str | Path) -> dict[str, dict]:
-    """{id: {"prompt_sha", "response", "cut_off"}} from a generations jsonl
-    (last wins). "cut_off" is missing in files written before it was
-    recorded. A line cut short by a disconnect mid-write is skipped."""
+    """{id: {"prompt_sha", "response", "cut_off"[, "forced"]}} from a
+    generations jsonl (last wins). "cut_off" is missing in files written
+    before it was recorded; "forced" is the forced final answer of a cut-off
+    response (generate_answers force_suffix). A line cut short by a
+    disconnect mid-write is skipped.
+    """
     path = Path(path)
     cached: dict[str, dict] = {}
     if path.exists():
@@ -85,6 +100,36 @@ def load_generations(path: str | Path) -> dict[str, dict]:
                     continue
                 cached[entry["id"]] = entry
     return cached
+
+
+def copy_generations(source: str | Path, target: str | Path, ids: list[str]) -> None:
+    """Write the entries of `ids` from one generations jsonl to another
+    (replaced), e.g. a run's share of shared generations into its own stage
+    folder, so the folder holds every response it was scored on."""
+    cached = load_generations(source)
+    lines = "".join(json.dumps(cached[i]) + "\n" for i in ids)
+    target = Path(target)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp = target.with_name(target.name + ".tmp")
+    tmp.write_text(lines, encoding="utf-8")
+    os.replace(tmp, target)
+
+
+def batch_seed(seed: int, ids: list[str]) -> int:
+    """Sampling seed of one generation batch: the run seed and the batch's
+    question ids, so a question's answer does not depend on what was
+    generated before it, where a resumed run restarted or which GPU ran it."""
+    digest = hashlib.sha256(f"{seed}:{','.join(map(str, ids))}".encode()).hexdigest()
+    return int(digest[:15], 16)
+
+
+def _seed_device(device: torch.device, seed: int) -> None:
+    # Sampling draws from the generator of the device it runs on; per device,
+    # so concurrent batches on two GPUs do not share one random stream
+    if device.type == "cuda":
+        torch.cuda.default_generators[device.index or 0].manual_seed(seed)
+    else:
+        torch.manual_seed(seed)
 
 
 @torch.no_grad()
@@ -99,6 +144,10 @@ def generate_answers(
     top_p: float = 1.0,
     ids: list[str] | None = None,
     cache_path: str | Path | None = None,
+    seed: int | None = None,
+    replicas: list | tuple = (),
+    force_suffix: str | None = None,
+    force_tokens: int = 8,
 ) -> list[str]:
     """
     The full generated text for each question, <think> reasoning included
@@ -108,13 +157,23 @@ def generate_answers(
     when it has one (instruction/chat models); otherwise use a plain
     "Question: ...\\nAnswer:" prompt.
     temperature: 0 = greedy; > 0 = sampling with top_p. Reasoning models
-    (Qwen3) can loop under greedy decoding; seed torch for reproducibility.
+    (Qwen3) can loop under greedy decoding.
+    seed: per-batch sampling seeds (batch_seed). Batches are fixed chunks of
+    `questions` (batch_size each), so each one is generated the same way
+    on any GPU and after any resume. None = the global RNG as it is.
+    replicas: more copies of the model (same weights, one per extra GPU):
+    batches are shared out between `model` and the replicas, one thread
+    per copy.
     cache_path + ids: resumable generation. Responses already in the jsonl
     for the same id AND the same prompt are reused; the rest are generated
     and appended after every batch, so an interruption loses at most one
-    batch. Without a cache, everything is generated. Each cache line also
-    records "cut_off": the answer filled max_new_tokens without an EOS token,
-    i.e. it stopped mid-text.
+    batch per copy. Without a cache, everything is generated. Each cache
+    line also records "cut_off": the answer filled max_new_tokens without
+    an EOS token, i.e. it stopped mid-text.
+    force_suffix: for a cut-off answer, the text is continued after
+    `force_suffix` (e.g. closing the reasoning and opening \\boxed{}) for up
+    to `force_tokens` greedy tokens; saved as "forced" next to the
+    untouched response.
     """
     if cache_path is not None and (ids is None or len(ids) != len(questions)):
         raise ValueError("cache_path needs one id per question")
@@ -137,6 +196,7 @@ def generate_answers(
 
     prompts = [build_prompt(q) for q in questions]
     shas = [_prompt_sha(p) for p in prompts]
+    keys = ids if ids is not None else [str(i) for i in range(len(prompts))]
     eos = getattr(getattr(model, "generation_config", None), "eos_token_id", None)
     eos_ids = {
         getattr(tokenizer, "eos_token_id", None),
@@ -153,55 +213,139 @@ def generate_answers(
         done = sum(a is not None for a in answers)
         logger.info("%s: %d/%d already generated", cache.name, done, len(prompts))
         cache.parent.mkdir(parents=True, exist_ok=True)
-    todo = [i for i, a in enumerate(answers) if a is None]
+    chunks = [
+        list(range(start, min(start + batch_size, len(prompts))))
+        for start in range(0, len(prompts), batch_size)
+    ]
+    # Only the missing questions of each chunk; the chunk keeps its seed
+    pending = [(chunk, [i for i in chunk if answers[i] is None]) for chunk in chunks]
+    pending = [(chunk, todo) for chunk, todo in pending if todo]
+    if not pending:
+        return answers
 
-    device = next(model.parameters()).device if todo else None
-    was_training = model.training if todo else False
-    if todo:
-        model.eval()
+    copies = [model, *replicas]
+    lock = threading.Lock()  # the tokenizer, the answers and the cache file
+    queue = iter(pending)
     padding_side = tokenizer.padding_side
     tokenizer.padding_side = "left"  # generation continues from the right
-    try:
-        for start in range(0, len(todo), batch_size):
-            batch = todo[start : start + batch_size]
+    was_training = [c.training for c in copies]
+
+    def force_answers(copy, device, out, prompt_mask, rows):
+        """Greedy continuation of the cut-off rows after force_suffix."""
+        with lock:
+            suffix = tokenizer(
+                [force_suffix], add_special_tokens=False, return_tensors="pt"
+            )["input_ids"].to(device)
+        # Cut-off rows filled max_new_tokens: same length, no padding after
+        # the prompt, so the suffix continues each one directly
+        inputs = torch.cat([out[rows], suffix.expand(len(rows), -1)], dim=1)
+        ones = torch.ones(
+            len(rows),
+            inputs.shape[1] - prompt_mask.shape[1],
+            dtype=prompt_mask.dtype,
+            device=device,
+        )
+        extra = copy.generate(
+            input_ids=inputs,
+            attention_mask=torch.cat([prompt_mask[rows], ones], dim=1),
+            max_new_tokens=force_tokens,
+            pad_token_id=tokenizer.pad_token_id,
+            do_sample=False,
+        )[:, inputs.shape[1] :]
+        with lock:
+            return [tokenizer.decode(seq, skip_special_tokens=True) for seq in extra]
+
+    def run_batch(copy, device, chunk, todo):
+        with lock:
             enc = tokenizer(
-                [prompts[i] for i in batch], return_tensors="pt", padding=True
+                [prompts[i] for i in todo], return_tensors="pt", padding=True
             )
-            enc = enc.to(device)
-            out = model.generate(
-                **enc,
-                max_new_tokens=max_new_tokens,
-                pad_token_id=tokenizer.pad_token_id,
-                **sampling,
-            )
-            new_tokens = out[:, enc["input_ids"].shape[1] :]
+        enc = enc.to(device)
+        if seed is not None:
+            _seed_device(device, batch_seed(seed, [keys[i] for i in chunk]))
+        started = time.monotonic()
+        out = copy.generate(
+            **enc,
+            max_new_tokens=max_new_tokens,
+            pad_token_id=tokenizer.pad_token_id,
+            **sampling,
+        )
+        new_tokens = out[:, enc["input_ids"].shape[1] :]
+        cut_offs = [
+            len(seq) >= max_new_tokens and not eos_ids & set(seq.tolist())
+            for seq in new_tokens
+        ]
+        forced: list[str | None] = [None] * len(todo)
+        rows = [r for r, cut in enumerate(cut_offs) if cut]
+        if force_suffix is not None and rows:
+            texts = force_answers(copy, device, out, enc["attention_mask"], rows)
+            for r, text in zip(rows, texts, strict=True):
+                forced[r] = text
+        seconds = time.monotonic() - started
+        tokens = int((new_tokens != tokenizer.pad_token_id).sum())
+        with lock:
             texts = [
                 tokenizer.decode(seq, skip_special_tokens=True) for seq in new_tokens
             ]
-            cut_offs = [
-                len(seq) >= max_new_tokens and not eos_ids & set(seq.tolist())
-                for seq in new_tokens
-            ]
-            for i, text in zip(batch, texts, strict=True):
+            for i, text in zip(todo, texts, strict=True):
                 answers[i] = text
-            if cache is not None:
-                with open(cache, "a", encoding="utf-8") as f:
-                    for i, text, cut in zip(batch, texts, cut_offs, strict=True):
-                        entry = {
-                            "id": ids[i],
-                            "prompt_sha": shas[i],
-                            "response": text,
-                            "cut_off": cut,
-                        }
-                        f.write(json.dumps(entry) + "\n")
-                    f.flush()
-                    os.fsync(f.fileno())
-                done = sum(a is not None for a in answers)
-                logger.info("%s: %d/%d generated", cache.name, done, len(prompts))
+            if cache is None:
+                return
+            with open(cache, "a", encoding="utf-8") as f:
+                for i, text, cut, extra in zip(
+                    todo, texts, cut_offs, forced, strict=True
+                ):
+                    entry = {
+                        "id": ids[i],
+                        "prompt_sha": shas[i],
+                        "response": text,
+                        "cut_off": cut,
+                    }
+                    if extra is not None:
+                        entry["forced"] = extra
+                    f.write(json.dumps(entry) + "\n")
+                f.flush()
+                os.fsync(f.fileno())
+            logger.info(
+                "%s: %d/%d generated (%s: %d in %.0f s, %d tokens, %.1f tok/s, "
+                "%d cut off)",
+                cache.name,
+                sum(a is not None for a in answers),
+                len(prompts),
+                device,
+                len(todo),
+                seconds,
+                tokens,
+                tokens / max(seconds, 1e-9),
+                len(rows),
+            )
+
+    def worker(copy):
+        device = next(copy.parameters()).device
+        if device.type == "cuda":
+            # Per thread: kernels (bitsandbytes 4-bit included) launch on
+            # the copy's own GPU, not on cuda:0
+            torch.cuda.set_device(device)
+        while True:
+            with lock:
+                item = next(queue, None)
+            if item is None:
+                return
+            run_batch(copy, device, *item)
+
+    try:
+        for copy in copies:
+            copy.eval()
+        if len(copies) == 1:
+            worker(model)
+        else:
+            with ThreadPoolExecutor(len(copies)) as pool:
+                for future in [pool.submit(worker, c) for c in copies]:
+                    future.result()  # re-raises a failed batch
     finally:
         tokenizer.padding_side = padding_side
-        if todo:
-            model.train(was_training)
+        for copy, training in zip(copies, was_training, strict=True):
+            copy.train(training)
     return answers
 
 
