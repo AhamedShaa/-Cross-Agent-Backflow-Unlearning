@@ -3,7 +3,7 @@
 # SBU_CONFIG=kaggle). All final reported results come from this config.
 # Same model, LoRA, quantization, training batches and reference as
 # colab_qlora.yaml; differences: the paths, and the second T4: evaluation
-# generates on both (eval.data_parallel, batch 8 per GPU), training puts the
+# generates on both (eval.data_parallel, batch 4 per GPU), training puts the
 # random reference on cuda:1.
 #
 # Disks: results, checkpoints and the judge cache go to /kaggle/working (saved
@@ -18,7 +18,8 @@
 #   training   cuda:0 student + LoRA/Adam + activations (batch 2)
 #              cuda:1 4-bit random reference ~6 GB
 #   evaluation cuda:0 student, cuda:1 a copy of it (factory.eval_replicas,
-#              freed before training); batch 8: ~6.1 + 8 x 0.73 ≈ 12 GB each
+#              freed before training); batch 8 peaked at 12.2 GB, batch 4
+#              at 9.0 GB
 
 model:
   name: "Intelligent-Internet/II-Medical-8B"   # Qwen3-8B based
@@ -93,8 +94,10 @@ data:
 
 eval:
   # Model-card protocol: reason step by step, answer in \boxed{}; sampled
-  batch_size: 8            # per GPU: ~12 GB of the T4 (header); the smoke test
-                           # prints the peak per GPU, above 90%: 4
+  batch_size: 4            # per GPU. The T4 is compute-bound in 4-bit and a
+                           # batch runs as long as its longest answer:
+                           # measured on Kaggle, ~105 s per question at
+                           # batch 4 vs ~160 s at batch 8
   data_parallel: true      # generate on both T4s, one student copy each
   max_new_tokens: 4096     # cut-off reasoning = "no answer"
   temperature: 0.6

@@ -393,7 +393,7 @@ def test_kaggle_config_is_colab_with_kaggle_paths():
     # included), using the second T4 for evaluation and the reference
     second_gpu = {
         "reference": {"device": "cuda:1"},
-        "eval": {"batch_size": 8, "data_parallel": True},
+        "eval": {"data_parallel": True},
     }
     colab = apply_overrides(load_config(COLAB), saved)
     assert apply_overrides(colab, second_gpu) == kaggle

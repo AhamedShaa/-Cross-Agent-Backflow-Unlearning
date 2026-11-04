@@ -118,7 +118,7 @@ With the VS Code Colab extension:
 4-bit random reference, `max_new_tokens` 4096) with Kaggle paths. Kaggle's
 GPU T4 x2 accelerator has two T4s and a run uses both: evaluation
 generates on both (`eval.data_parallel`: one copy of the student per GPU,
-batch 8 each), training keeps the student on the first and puts the random
+batch 4 each), training keeps the student on the first and puts the random
 reference on the second (`reference.device: cuda:1`). Training settings are
 those of `colab_qlora.yaml`.
 
@@ -175,8 +175,8 @@ the datasets the notebook needs into the repo's `data/`.
 **Run**
 1. Smoke test, interactively: leave `SMOKE_TEST = True` and Run All
    (about an hour). Check the setup output, the GPU lines, the `Disk OK`
-   lines, the `cuda:0` / `cuda:1` `peak GPU memory` lines (above 90% of a
-   T4: `OVERRIDES = {"eval": {"batch_size": 4}}`), the per-batch times in
+   lines, the `cuda:0` / `cuda:1` `peak GPU memory` lines (about 9 GB of a
+   T4 at batch 4), the per-batch times in
    the log (both GPUs should appear) and the forced counts; if training
    runs out of memory,
    `OVERRIDES = {"reference": {"mode": "uniform"}}` is the documented
