@@ -458,6 +458,9 @@ def _write_random_checkpoint(config, path: Path, dtype: torch.dtype, seed: int) 
     config = copy.deepcopy(config)
     if hasattr(config, "quantization_config"):  # a 4-bit student's settings
         del config.quantization_config
+    # Set by bitsandbytes loading (a torch.dtype); transformers drops it on
+    # save only together with quantization_config, else JSON fails
+    config.__dict__.pop("_pre_quantization_dtype", None)
     with init_empty_weights():
         skeleton = AutoModelForCausalLM.from_config(config)
     generator = torch.Generator().manual_seed(seed)

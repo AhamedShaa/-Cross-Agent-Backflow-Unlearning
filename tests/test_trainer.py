@@ -1,3 +1,4 @@
+import json
 from pathlib import Path
 
 import pytest
@@ -397,6 +398,21 @@ def test_random_checkpoint_has_the_from_config_init(tmp_path):
         torch.equal(p, q)
         for p, q in zip(model.parameters(), same.parameters(), strict=True)
     )  # same seed, same reference
+
+
+def test_random_checkpoint_from_a_4bit_students_config(tmp_path):
+    # A bitsandbytes-loaded student's config carries a torch.dtype that is
+    # not JSON serializable once quantization_config is removed
+    from sbu.parameter.trainer import _write_random_checkpoint
+
+    config = tiny_qwen2().config
+    config.quantization_config = {"load_in_4bit": True}
+    config._pre_quantization_dtype = torch.float16
+    _write_random_checkpoint(config, tmp_path, torch.float32, seed=7)
+    saved = json.loads((tmp_path / "config.json").read_text("utf-8"))
+    assert "quantization_config" not in saved
+    assert "_pre_quantization_dtype" not in saved
+    assert config._pre_quantization_dtype == torch.float16  # student untouched
 
 
 def _mean_entropy(logits):
