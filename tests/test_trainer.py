@@ -9,6 +9,7 @@ from transformers import Qwen2Config, Qwen2ForCausalLM
 from sbu.parameter.data import UnlearningDataset, create_dataloader, split_batch
 from sbu.parameter.lora_utils import default_lora_config
 from sbu.parameter.trainer import ParameterUnlearner
+from sbu.session import SessionTimeUp
 
 
 def tiny_qwen2(dtype=torch.float32):
@@ -323,6 +324,28 @@ def test_crash_mid_epoch_resumes_at_the_same_batch(tmp_path):
 
     assert len(calls) == 16 - 4  # only the batches after the checkpoint
     assert len(history) == len(expected_history) == 16
+    expected = _adapters(reference)
+    for name, param in _adapters(resumed).items():
+        torch.testing.assert_close(param, expected[name])
+
+
+def test_time_budget_stops_after_a_checkpoint_and_resumes(tmp_path, monkeypatch):
+    settings = dict(gradient_accumulation_steps=2, checkpoint_every=1)
+    reference = _deterministic_unlearner(**settings)
+    reference.unlearn(_bigger_loader(), epochs=2)
+
+    monkeypatch.setenv("SBU_STOP_AT", "0")  # budget used up from the start
+    stopped = _deterministic_unlearner(checkpoint_dir=tmp_path, **settings)
+    calls = _count_steps(stopped)
+    with pytest.raises(SessionTimeUp):
+        stopped.unlearn(_bigger_loader(), epochs=2)
+    assert len(calls) == 2  # stopped at the first checkpoint (one update)
+
+    monkeypatch.delenv("SBU_STOP_AT")  # the next session
+    resumed = _deterministic_unlearner(checkpoint_dir=tmp_path, **settings)
+    calls = _count_steps(resumed)
+    history = resumed.unlearn(_bigger_loader(), epochs=2)
+    assert len(calls) == 16 - 2 and len(history) == 16
     expected = _adapters(reference)
     for name, param in _adapters(resumed).items():
         torch.testing.assert_close(param, expected[name])

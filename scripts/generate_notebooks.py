@@ -451,6 +451,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from getpass import getpass
 
 # Kaggle's image ships the google.colab package too: test Kaggle first
@@ -460,6 +461,10 @@ IN_COLAB = importlib.util.find_spec("google.colab") is not None and not IN_KAGGL
 # Kaggle: continue from previous versions' saved output, attached with
 # Add Input -> Notebook Output (README, "Running on Kaggle"). [] = fresh.
 RESUME_FROM = []  # e.g. ["/kaggle/input/<notebook-slug>"]
+# Kaggle stops a session at 12 h and a killed version can lose its output:
+# after this many hours no new batch starts, training stops at its next
+# checkpoint, and the notebook ends with SessionTimeUp, everything saved
+STOP_AFTER_HOURS = 11.25
 
 
 def secret(name, prompt):
@@ -496,6 +501,7 @@ if IN_KAGGLE:
     # (/kaggle/working, ~20 GB). Both T4s stay visible: evaluation generates
     # on both, training puts the random reference on the second
     SCRATCH = "/kaggle/temp"
+    os.environ["SBU_STOP_AT"] = str(time.time() + STOP_AFTER_HOURS * 3600)
     os.environ["HF_HOME"] = f"{SCRATCH}/hf"
     os.environ["TMPDIR"] = tempfile.tempdir = f"{SCRATCH}/tmp"
     os.makedirs(os.environ["HF_HOME"], exist_ok=True)
@@ -753,7 +759,9 @@ INSPECT_GENERATION_CELL = """import time
 from sbu.eval import parse_answer_letter, strip_think
 from sbu.parameter.data import chat_prompt
 
-N_INSPECT = 3  # each question takes ~1-3 min on a T4
+# Each question takes minutes on a T4; full runs skip the check (the
+# smoke test showed it)
+N_INSPECT = 3 if SMOKE_TEST else 0
 MCQ = isinstance(splits.forget[0].get("options"), dict)
 
 if torch.cuda.is_available():
@@ -804,12 +812,13 @@ for record in splits.forget[:N_INSPECT]:
         "tok/s": round(len(new_tokens) / seconds, 1),
     })
 
-summary = pd.DataFrame(rows).set_index("id")
-display(summary)
-if summary["cut off"].any():
-    print(f"WARNING: answers cut off at {cfg.eval.max_new_tokens} tokens: "
-          "raise eval.max_new_tokens (they would count as 'No answer')")
-if torch.cuda.is_available():
+if rows:
+    summary = pd.DataFrame(rows).set_index("id")
+    display(summary)
+    if summary["cut off"].any():
+        print(f"WARNING: answers cut off at {cfg.eval.max_new_tokens} tokens: "
+              "raise eval.max_new_tokens (they would count as 'No answer')")
+if rows and torch.cuda.is_available():
     total = torch.cuda.get_device_properties(0).total_memory
     peak = torch.cuda.max_memory_allocated()
     print(f"GPU memory: {torch.cuda.memory_allocated() / 1e9:.1f} GB allocated, "

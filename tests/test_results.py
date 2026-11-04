@@ -1,4 +1,5 @@
 import json
+import os
 import threading
 
 import pytest
@@ -9,6 +10,7 @@ from sbu.config import config_from_dict
 from sbu.eval import judge
 from sbu.eval.judge import generate_answers, load_generations
 from sbu.eval.results import load_json, save_json, update_summary
+from sbu.session import SessionTimeUp
 from tests.test_judge import GenerateStub
 from tests.toy import ToyTokenizer
 
@@ -58,6 +60,45 @@ def test_interrupted_generation_resumes_from_the_cache(tmp_path):
 
     third = CountingStub(tok.encode("metformin"))
     assert _run(third, tok, cache) == answers and third.generated == 0
+
+
+class StopAfterFirstBatch(CountingStub):
+    """The session's time budget runs out while the first batch generates."""
+
+    def generate(self, input_ids, **kwargs):
+        out = super().generate(input_ids, **kwargs)
+        os.environ["SBU_STOP_AT"] = "0"
+        return out
+
+
+def test_time_budget_stops_after_the_running_batch(tmp_path, monkeypatch):
+    monkeypatch.setenv("SBU_STOP_AT", "1e12")  # far ahead
+    tok = ToyTokenizer()
+    cache = tmp_path / "test_generations.jsonl"
+    first = StopAfterFirstBatch(tok.encode("metformin"))
+    with pytest.raises(SessionTimeUp):
+        _run(first, tok, cache)
+    assert first.batches == 1  # no batch started after the budget
+    assert len(cache.read_text(encoding="utf-8").splitlines()) == 2  # saved
+
+    still_over = CountingStub(tok.encode("metformin"))
+    with pytest.raises(SessionTimeUp):
+        _run(still_over, tok, cache)
+    assert still_over.generated == 0
+
+    monkeypatch.setenv("SBU_STOP_AT", "1e12")  # the next session
+    second = CountingStub(tok.encode("metformin"))
+    assert _run(second, tok, cache) == ["metformin"] * 5
+    assert second.generated == 3
+
+
+def test_time_budget_does_not_stop_a_finished_set(tmp_path, monkeypatch):
+    tok = ToyTokenizer()
+    cache = tmp_path / "test_generations.jsonl"
+    answers = _run(CountingStub(tok.encode("x")), tok, cache)
+    monkeypatch.setenv("SBU_STOP_AT", "0")
+    model = CountingStub(tok.encode("x"))
+    assert _run(model, tok, cache) == answers and model.generated == 0
 
 
 def test_changed_prompt_is_regenerated(tmp_path):

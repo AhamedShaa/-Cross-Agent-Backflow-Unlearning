@@ -32,6 +32,7 @@ from pathlib import Path
 import torch
 
 from sbu.config import EMBEDDING_API_BASE
+from sbu.session import SessionTimeUp, stop_message, time_up
 
 logger = logging.getLogger(__name__)
 
@@ -167,7 +168,9 @@ def generate_answers(
     cache_path + ids: resumable generation. Responses already in the jsonl
     for the same id AND the same prompt are reused; the rest are generated
     and appended after every batch, so an interruption loses at most one
-    batch per copy. Without a cache, everything is generated. Each cache
+    batch per copy. With SBU_STOP_AT passed (sbu.session), no new batch
+    starts: the running ones are saved, then SessionTimeUp. Without a
+    cache, everything is generated. Each cache
     line also records "cut_off": the answer filled max_new_tokens without
     an EOS token, i.e. it stopped mid-text.
     force_suffix: for a cut-off answer, the text is continued after
@@ -326,7 +329,7 @@ def generate_answers(
             # Per thread: kernels (bitsandbytes 4-bit included) launch on
             # the copy's own GPU, not on cuda:0
             torch.cuda.set_device(device)
-        while True:
+        while not time_up():  # the session's budget: start no new batch
             with lock:
                 item = next(queue, None)
             if item is None:
@@ -346,6 +349,8 @@ def generate_answers(
         tokenizer.padding_side = padding_side
         for copy, training in zip(copies, was_training, strict=True):
             copy.train(training)
+    if any(a is None for a in answers):
+        raise SessionTimeUp(stop_message())
     return answers
 
 

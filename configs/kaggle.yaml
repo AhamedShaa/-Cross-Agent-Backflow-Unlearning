@@ -93,8 +93,8 @@ data:
 
 eval:
   # Model-card protocol: reason step by step, answer in \boxed{}; sampled
-  batch_size: 8            # per GPU: ~12 GB of the T4 (header); the smoke test
-                           # prints the peak per GPU, above 90%: 4
+  batch_size: 8            # per GPU: peak 12.2 GB of the T4. Measured with both
+                           # GPUs: ~90 s per question (batch 4: ~96 s)
   data_parallel: true      # generate on both T4s, one student copy each
   max_new_tokens: 4096     # cut-off reasoning = "no answer"
   temperature: 0.6

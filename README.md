@@ -186,10 +186,19 @@ the datasets the notebook needs into the repo's `data/`.
    background (you can close the browser) and its `/kaggle/working` becomes
    the version's output. Code changes need a `git push` first: every
    version clones the latest code.
-3. Keep a version within Kaggle's session limit (12 h): e.g. one dataset
-   and one seed per version. Kaggle saves the output when the version
-   finishes; do not rely on a version that hits the time limit having its
-   output saved.
+   Full runs use Save & Run All, not an interactive session: an
+   interactive session stops after about an hour without browser activity
+   and its `/kaggle/working` is gone unless downloaded. The inspect cell
+   (3 questions, several minutes) only runs in the smoke test.
+3. Kaggle stops a session at 12 h, and a version killed by the limit may
+   lose its output. So the setup cell sets `STOP_AFTER_HOURS = 11.25`:
+   after that, no new evaluation batch starts (the running ones finish
+   and are saved), training stops at its next checkpoint, and the notebook
+   ends with `SessionTimeUp`. Everything done is in the version's output:
+   continue with a new version (below). One seed of a dataset takes about
+   two to three versions (~90 s per question on both T4s; ~1000 questions
+   for the first seed, ~600 for later seeds, which reuse the original
+   model's test/gen answers).
 
 **How checkpoints and results are saved.** Everything lives under
 `/kaggle/working`, keyed by the run's settings (not by the path):
@@ -204,6 +213,11 @@ the datasets the notebook needs into the repo's `data/`.
 `/kaggle/working`, so attach the previous output and copy it back:
 1. In the notebook: Add Input (right panel) → **Notebook Output Files** →
    your notebook (e.g. `sbu-03-medqa`) → the version to continue from.
+   From an interactive session instead: interrupt right after a
+   `... generated (cuda:N ...)` log line, `!cd /kaggle/working && zip -qr
+   sbu_results.zip sbu_results`, download the zip (Output panel → ⋮ →
+   Download), upload it as a private dataset (Datasets → New Dataset) and
+   attach that dataset.
 2. Find its path: `!ls /kaggle/input` (e.g. `/kaggle/input/sbu-03-medqa`;
    it must contain `sbu_results/` and/or `sbu_checkpoints/`).
 3. In the setup cell set `RESUME_FROM = ["/kaggle/input/sbu-03-medqa"]` and

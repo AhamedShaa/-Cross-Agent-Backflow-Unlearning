@@ -38,7 +38,9 @@ history are saved every checkpoint_every optimizer updates and at the end of
 every epoch. unlearn() resumes from the exact batch it stopped at (the
 sampler's per-epoch order is reproducible), and returns at once if the run
 already finished, so a disconnect, crash or power loss costs at most
-checkpoint_every updates and a trained run is never retrained.
+checkpoint_every updates and a trained run is never retrained. With
+SBU_STOP_AT passed (sbu.session), training stops after the next checkpoint
+(SessionTimeUp) and the next session resumes from it.
 
 Paper reference: Section 3.2.2, Algorithm 1 Step B
 """
@@ -59,6 +61,8 @@ from peft import (
 )
 from torch.utils.data import DataLoader
 from transformers import AutoModelForCausalLM, BitsAndBytesConfig
+
+from sbu.session import SessionTimeUp, stop_message, time_up
 
 from .data import split_batch
 from .losses import combined_loss
@@ -394,6 +398,8 @@ class ParameterUnlearner:
                     self._update()
                     if self.checkpoint_dir and save_every and i % save_every == 0:
                         self._save_checkpoint(epoch, i, history)
+                        if time_up():
+                            raise SessionTimeUp(stop_message())
 
                 if global_step % log_every == 0:
                     avg_loss = sum(epoch_losses[-log_every:]) / min(
@@ -414,6 +420,8 @@ class ParameterUnlearner:
             print(f"Epoch {epoch+1}/{epochs} | " f"Avg Loss: {avg_epoch_loss:.4f}")
             if self.checkpoint_dir:
                 self._save_checkpoint(epoch + 1, 0, history)
+                if time_up() and epoch + 1 < epochs:
+                    raise SessionTimeUp(stop_message())
 
         return history
 
