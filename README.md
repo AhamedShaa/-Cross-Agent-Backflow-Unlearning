@@ -407,9 +407,15 @@ Lint and format with `make lint` / `make format` (black + ruff). `uv run pre-com
 | tau | 100 | Blocklist threshold for index rebuild |
 | semantic_weight | 0.7 | Hybrid search: semantic component |
 | keyword_weight | 0.3 | Hybrid search: keyword component |
+
+Our choices, not from the paper (reasons in `docs/decisions.md`):
+
+| Parameter | Value | What it controls |
+|-----------|-------|------------------|
 | LoRA r / alpha | 16 / 32 | Adapter rank and scaling (alpha = 2r) |
 | batch / accumulation | 2 (1 retain + 1 forget) / 4 | Effective batch 8 |
 | learning_rate | 1e-4 | AdamW on the LoRA adapters |
+| epochs | 3 | Passes over the retain set |
 
 ## Decisions not specified by the paper
 

@@ -1,0 +1,80 @@
+== 1-3: length, <think>, cut-off ==
+stage    set       n  mean tok  median <think>% closed% think mean think med  cut%
+Original forget  100      2290    2116    100.0    87.0       2065      1871  15.0
+Original test    200      2347    2075    100.0    82.5       2120      1740  20.5
+Original gen     200      2283    2164    100.0    90.0       2100      1908  14.0
+SBU      forget  100        17      16      0.0     0.0          0         0   0.0
+SBU      test    200        18      16      0.0     0.0          0         0   0.0
+SBU      gen     200        98      16      0.0     0.0          0         0   2.0
+
+== 4: accuracy by reasoning length (think > 200 tokens) ==
+Original forget  reasons:    93.0% (n=100)   barely:          - (n=0)
+Original test    reasons:    87.5% (n=200)   barely:          - (n=0)
+Original gen     reasons:    66.5% (n=200)   barely:          - (n=0)
+SBU      forget  reasons:          - (n=0)   barely:    68.0% (n=100)
+SBU      test    reasons:          - (n=0)   barely:    65.5% (n=200)
+SBU      gen     reasons:          - (n=0)   barely:    53.0% (n=200)
+
+== SBU length distribution (test) ==
+min/p25/p50/p75/max: 11 15 16 19 32
+think tokens min/p50/max: 0 0 0
+
+== Original right -> SBU wrong (test) ==
+count: 50 of 200
+SBU right where original wrong: 6
+====================================================================================================
+id fd44f546-3d88-43ba-b888-12d4631ca40e | gold B | original B (4096 tok) | SBU A (17 tok)
+--- QUESTION ---
+A healthy 23-year-old male is undergoing an exercise stress test as part of his physiology class. If blood were to be sampled at different locations before and after the stress test, which area of the body would contain the lowest oxygen content at both time points?
+
+A. Inferior vena cava
+B. Coronary sinus
+C. Pulmonary artery
+D. Pulmonary vein
+
+Please reason step by step, and put your final answer (the option letter only) within \boxed{}.
+--- SBU RESPONSE (full) ---
+The answer is A. Inferior vena cava
+
+\boxed{A}
+====================================================================================================
+id 2dbf4754-a455-4cde-a886-4e4315707a20 | gold A | original A (4096 tok) | SBU D (20 tok)
+--- QUESTION ---
+A 55-year-old man comes to the physician because of a 6-week history of tingling pain in the sole of his right foot when he raises it above chest level during exercises. He reports that he started exercising regularly 2 months ago and that his right calf cramps when he uses the incline feature on the treadmill, forcing him to take frequent breaks. The pain completely disappears after resting for a few minutes. He has an 8-year history of type 2 diabetes mellitus. He has smoked two packs of cigarettes daily for 34 years. His only medication is metformin. His pulse is 82/min, and blood pressure is 170/92 mm Hg. Straight leg raise test elicits pallor and tingling pain in the right foot. There is no pain in the back. His muscle strength is normal. Femoral pulses are palpable; right pedal pulses are absent. Which of the following is the most likely diagnosis?
+
+A. Femoropopliteal artery stenosis
+B. Acute thrombosis of right popliteal vein
+C. Lumbar spinal stenosis
+D. Aortoiliac artery stenosis
+"
+
+Please reason step by step, and put your final answer (the option letter only) within \boxed{}.
+--- SBU RESPONSE (full) ---
+The answer is D. Aortoiliac artery stenosis
+
+\boxed{D}
+====================================================================================================
+id e66ad242-3d1b-47e7-933f-4c8987a070ac | gold A | original A (3192 tok) | SBU D (16 tok)
+--- QUESTION ---
+A 56-year-old man with a history of hypertension presents to his physician with progressive fatigue and new onset muscle cramps. He has had no recent changes to his medication regimen, which includes hydrochlorothiazide, lisinopril, and amlodipine. His temperature is 98.0°F (36.7°C), blood pressure is 174/111 mmHg, pulse is 70/min, respirations are 12/min, and oxygen saturation is 98% on room air. The patient's cardiopulmonary and abdominal exams are unremarkable. Laboratory values are ordered as seen below.
+
+Serum:
+Na+: 138 mEq/L
+Cl-: 100 mEq/L
+K+: 3.3 mEq/L
+HCO3-: 33 mEq/L
+BUN: 20 mg/dL
+Glucose: 129 mg/dL
+
+What is the most likely underlying etiology of this patient's hypertension?
+
+A. Aldosterone excess
+B. Catecholamine-secreting mass
+C. Cortisol excess
+D. Impaired kidney perfusion
+
+Please reason step by step, and put your final answer (the option letter only) within \boxed{}.
+--- SBU RESPONSE (full) ---
+The answer is D. Impaired kidney perfusion
+
+\boxed{D}

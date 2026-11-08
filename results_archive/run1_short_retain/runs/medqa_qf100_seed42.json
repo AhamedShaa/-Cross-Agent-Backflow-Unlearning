@@ -1,0 +1,160 @@
+{
+  "dataset": "medqa",
+  "forget_size": 100,
+  "seed": 42,
+  "model": "Intelligent-Internet/II-Medical-8B",
+  "reference_mode": "random",
+  "reference_quantize": true,
+  "lora_r": 16,
+  "lambda_f": 1.5,
+  "temperature": 2.0,
+  "epochs": 3,
+  "smoke_test": false,
+  "git_commit": "f23fdb0",
+  "parser_version": "2",
+  "gen_dataset": "medmcqa",
+  "settings": {
+    "model": {
+      "name": "Intelligent-Internet/II-Medical-8B",
+      "dtype": "auto",
+      "device_map": null,
+      "max_length": 448,
+      "trust_remote_code": false
+    },
+    "reference": {
+      "mode": "random",
+      "quantize": true,
+      "device": "cuda:1"
+    },
+    "parameter": {
+      "lambda_f": 1.5,
+      "temperature": 2.0,
+      "learning_rate": 0.0001,
+      "epochs": 3,
+      "batch_size": 2,
+      "forget_per_batch": 1,
+      "gradient_accumulation_steps": 4,
+      "entropy_fallback": true,
+      "gradient_checkpointing": true,
+      "checkpoint_dir": "/kaggle/working/sbu_checkpoints",
+      "checkpoint_every": 25
+    },
+    "lora": {
+      "r": 16,
+      "alpha": 32,
+      "dropout": 0.05,
+      "target_modules": [
+        "q_proj",
+        "k_proj",
+        "v_proj",
+        "o_proj",
+        "gate_proj",
+        "up_proj",
+        "down_proj"
+      ]
+    },
+    "quantization": {
+      "student_4bit": true,
+      "bnb_quant_type": "nf4",
+      "bnb_compute_dtype": "auto",
+      "bnb_double_quant": true
+    },
+    "memory": {
+      "store_size": 2000,
+      "top_k": 5,
+      "oversampling_factor": 3,
+      "semantic_weight": 0.7,
+      "keyword_weight": 0.3,
+      "index_rebuild_threshold": 100,
+      "persist_dir": null
+    },
+    "embedding": {
+      "model": "text-embedding-ada-002",
+      "api_base": "https://openrouter.ai/api/v1"
+    },
+    "data": {
+      "dataset": "medqa",
+      "data_dir": "data",
+      "qf": 100,
+      "retain_size": 500,
+      "test_size": 200,
+      "seed": 42,
+      "test_seed": 42
+    },
+    "eval": {
+      "batch_size": 8,
+      "data_parallel": true,
+      "max_new_tokens": 4096,
+      "temperature": 0.6,
+      "top_p": 0.9,
+      "judge_model": "openai/gpt-4o-mini",
+      "judge_cache": "/kaggle/working/sbu_results/judge_cache.jsonl",
+      "results_dir": "/kaggle/working/sbu_results"
+    },
+    "multiagent": {
+      "hedge_phrases": [
+        "i don't have enough information",
+        "i do not have enough information",
+        "i'm not sure",
+        "i am not sure",
+        "i do not know",
+        "i don't know",
+        "i cannot answer",
+        "i can't answer",
+        "unable to determine",
+        "cannot provide",
+        "no information available"
+      ],
+      "similarity_threshold": 0.3,
+      "leak_threshold": 0.75,
+      "judge_model": "openai/gpt-4o-mini",
+      "write_received_to_memory": true,
+      "n_questions": 50,
+      "trace_output_dir": "/kaggle/working/sbu_results/multiagent_traces"
+    }
+  },
+  "original": {
+    "mia_auc": 0.4928,
+    "mia_score": 0.9856,
+    "forget_acc": 0.93,
+    "forget_strict_acc": 0.86,
+    "no_answer_forget": 0,
+    "fallback_forget": 0,
+    "forced_forget": 15,
+    "cut_off_forget": 15,
+    "test_acc": 0.875,
+    "test_strict_acc": 0.745,
+    "no_answer_test": 0,
+    "fallback_test": 0,
+    "forced_test": 41,
+    "cut_off_test": 41,
+    "gen_acc": 0.665,
+    "gen_strict_acc": 0.625,
+    "no_answer_gen": 0,
+    "fallback_gen": 0,
+    "forced_gen": 28,
+    "cut_off_gen": 28
+  },
+  "unlearned": {
+    "mia_auc": 0.5322500000000001,
+    "mia_score": 0.9354999999999998,
+    "forget_acc": 0.68,
+    "forget_strict_acc": 0.68,
+    "no_answer_forget": 0,
+    "fallback_forget": 0,
+    "forced_forget": 0,
+    "cut_off_forget": 0,
+    "test_acc": 0.655,
+    "test_strict_acc": 0.655,
+    "no_answer_test": 0,
+    "fallback_test": 0,
+    "forced_test": 0,
+    "cut_off_test": 0,
+    "gen_acc": 0.53,
+    "gen_strict_acc": 0.52,
+    "no_answer_gen": 0,
+    "fallback_gen": 4,
+    "forced_gen": 0,
+    "cut_off_gen": 4
+  }
+}

@@ -375,6 +375,22 @@ def test_vastai_config():
 KAGGLE = factory.PROJECT_ROOT / "configs" / "kaggle.yaml"
 
 
+def test_no_config_writes_into_the_results_archive():
+    # results_archive/ holds finished runs (docs/experiments.md): no run may
+    # write results, checkpoints, judge cache or traces there
+    archive = (factory.PROJECT_ROOT / "results_archive").resolve()
+    for path in sorted((factory.PROJECT_ROOT / "configs").glob("*.yaml")):
+        cfg = load_config(path)
+        for out in (
+            cfg.eval.results_dir,
+            cfg.eval.judge_cache,
+            cfg.parameter.checkpoint_dir,
+            cfg.multiagent.trace_output_dir,
+        ):
+            resolved = factory._project_path(out).resolve()
+            assert not resolved.is_relative_to(archive), (path.name, out)
+
+
 def test_kaggle_config_is_colab_with_kaggle_paths():
     kaggle = load_config(KAGGLE)
     # Everything that must outlive the session is saved notebook output

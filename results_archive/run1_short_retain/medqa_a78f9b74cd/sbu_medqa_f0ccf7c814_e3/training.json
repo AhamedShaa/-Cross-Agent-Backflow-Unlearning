@@ -1,0 +1,6 @@
+{
+  "checkpoint": "/kaggle/working/sbu_checkpoints/medqa_f0ccf7c814",
+  "epochs": 3,
+  "final_loss": 6.201591491699219,
+  "steps": 1500
+}

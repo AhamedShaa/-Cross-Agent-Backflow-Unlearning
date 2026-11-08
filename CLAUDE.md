@@ -63,6 +63,10 @@ sbu-project/
 │   └── local_4gpu.yaml         # same model/LoRA/eval on 4 x 11 GB GPUs, fp16 random reference
 ├── data/                       # Downloaded datasets — gitignored
 ├── tests/                      # pytest suite (offline: no GPU / API key)
+├── docs/
+│   ├── experiments.md          # One entry per finished run: setup, results, diagnostics, finding
+│   └── decisions.md            # One entry per design decision: what, paper, why, evidence, status
+├── results_archive/            # Frozen copies of finished runs (never written by a run)
 ├── pyproject.toml              # Dependencies + black/ruff/pytest config
 ├── uv.lock                     # Locked dependency versions
 ├── Makefile                    # install / test / lint / format shortcuts
@@ -127,6 +131,10 @@ uv run pytest tests/ -v
 # 8. Enable git hooks (black, ruff, notebook output stripping)
 uv run pre-commit install
 ```
+
+## Research log
+
+After every run or design change, update `docs/experiments.md` and `docs/decisions.md` in the same commit. A finished run is also archived: its results folder goes to `results_archive/<run name>/` with a README (what, config, commit, dates), and its commit gets a git tag. Archived folders are never edited or overwritten (`test_no_config_writes_into_the_results_archive`). Values come from the code, configs, results files and git history; anything not found is written "UNKNOWN, please fill".
 
 ## Development workflow
 

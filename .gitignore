@@ -9,6 +9,8 @@ outputs/
 results/
 wandb/
 vast_backup/
+# Archived finished runs ARE committed (docs/experiments.md)
+!results_archive/**
 
 # Python
 __pycache__/
