@@ -11,6 +11,8 @@ wandb/
 vast_backup/
 # Archived finished runs ARE committed (docs/experiments.md)
 !results_archive/**
+# Local copies of the papers: never committed (docs/paper_facts.md)
+papers/
 
 # Python
 __pycache__/

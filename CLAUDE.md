@@ -65,6 +65,7 @@ sbu-project/
 ├── tests/                      # pytest suite (offline: no GPU / API key)
 ├── docs/
 │   ├── experiments.md          # One entry per finished run: setup, results, diagnostics, finding
+│   ├── paper_facts.md          # What the paper specifies / does not, with sections (verified)
 │   └── decisions.md            # One entry per design decision: what, paper, why, evidence, status
 ├── results_archive/            # Frozen copies of finished runs (never written by a run)
 ├── pyproject.toml              # Dependencies + black/ruff/pytest config
@@ -135,6 +136,8 @@ uv run pre-commit install
 ## Research log
 
 After every run or design change, update `docs/experiments.md` and `docs/decisions.md` in the same commit. A finished run is also archived: its results folder goes to `results_archive/<run name>/` with a README (what, config, commit, dates), and its commit gets a git tag. Archived folders are never edited or overwritten (`test_no_config_writes_into_the_results_archive`). Values come from the code, configs, results files and git history; anything not found is written "UNKNOWN, please fill".
+
+Before implementing or documenting anything described as "following the paper", check `papers/` and `docs/paper_facts.md` and cite the section. If the paper does not state it, write "not specified by the paper; our choice" and record the reason in `docs/decisions.md`. Never present our choices as the paper's. (`papers/` holds local text copies of the papers and is gitignored: never commit or publish it.)
 
 ## Development workflow
 
