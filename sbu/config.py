@@ -201,6 +201,9 @@ class EvalConfig:
     # Dev questions generated after training to check that the model still
     # reasons (the gate), before the full evaluation
     gate_size: int = 20
+    # The gate passes when at least this share of those answers reasons
+    # (contains <think>; docs/decisions.md)
+    gate_think_share: float = 0.8
     # True: generate on every visible GPU, one copy of the student per GPU
     # (factory.eval_replicas); needs the student on one GPU (device_map null)
     data_parallel: bool = False
@@ -282,6 +285,8 @@ class SBUConfig:
             errors.append('parameter.eval_update must be "rule" or an update number')
         if self.parameter.micro_batch_size not in (None, 1):
             errors.append("parameter.micro_batch_size must be 1 or null")
+        if not 0 <= self.eval.gate_think_share <= 1:
+            errors.append("eval.gate_think_share must be in [0, 1]")
         if self.data.dev_size < 0:
             errors.append("data.dev_size must be >= 0")
         if self.data.qf + self.data.dev_size >= self.memory.store_size:

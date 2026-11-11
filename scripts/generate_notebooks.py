@@ -1427,10 +1427,11 @@ if POOL is not None:
     display(pd.DataFrame(rows).T)
     think = rows["SBU (dev)"]["<think> share"]
     ratio = rows["SBU (dev)"]["mean tokens"] / rows["Original (pool)"]["mean tokens"]
-    passed = think >= 0.8
+    passed = think >= cfg.eval.gate_think_share
     save_json(stage_dir("sbu") / "gate.json",
               {"update": EVAL_UPDATE, "rows": rows, "length_ratio": ratio, "passed": passed})
-    print(f"GATE {'PASS' if passed else 'FAIL'}: <think> share {think:.0%} (pass >= 80%); "
+    print(f"GATE {'PASS' if passed else 'FAIL'}: <think> share {think:.0%} "
+          f"(pass >= {cfg.eval.gate_think_share:.0%}); "
           f"mean length x{ratio:.2f} of the original's (judge: comparable?)")
     if not passed:
         raise RuntimeError("Gate failed: the unlearned model does not reason; "

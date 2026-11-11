@@ -1,0 +1,117 @@
+# Local end-to-end check of notebooks 03-04 ONLY, never for results:
+# scripts/smoke_notebooks.py runs the generated notebooks cell by cell with
+# SBU_CONFIG=local_smoke before a push. kaggle.yaml with a tiny model (real
+# Qwen tokenizer and chat template), one local GPU, short generations, and
+# output under outputs/smoke/ (gitignored). Everything else, including the
+# 4-bit student and random reference and the v2 parameter pathway, is
+# kaggle.yaml's; the notebooks' SMOKE_TEST sizes apply on top.
+
+model:
+  name: "trl-internal-testing/tiny-Qwen2ForCausalLM-2.5"  # tiny, cached locally
+  dtype: "auto"
+  device_map: null         # null = the whole 4-bit model on the one GPU
+  max_length: 448          # chat-formatted MedQA: p95 408 tokens; longer ones lose their start
+  trust_remote_code: false
+
+reference:
+  mode: "random"           # the paper's frozen, randomly initialised model θ₀
+  quantize: true           # 4-bit (~6 GB), as on Colab, so all runs are comparable
+  device: null             # one local GPU
+
+parameter:
+  lambda_f: 1.5
+  temperature: 2.0
+  learning_rate: 1.0e-4    # LoRA: ~10x the usual full fine-tuning rate
+  # Training length: 375 updates (run 1's number of updates), independent of
+  # the retain size; the evaluated update is chosen on the dev curve (seed 42)
+  # and reused by later seeds: OVERRIDES = {"parameter": {"max_updates": N,
+  # "eval_update": N}}
+  epochs: 1
+  max_updates: 375
+  eval_update: "rule"
+  retain_targets: "reasoning"  # complete pool answers (v1: "short")
+  # One update = 4 retain + 4 forget sequences (paper: mixed mini-batches,
+  # §3.2.2), each run alone (micro_batch_size 1) with chunked logits
+  batch_size: 8
+  forget_per_batch: 4
+  gradient_accumulation_steps: 1
+  micro_batch_size: 1
+  loss_chunk: 1024
+  max_length: 4608         # prompt + answer: the longest pool answers are ~4.45k
+  entropy_fallback: true
+  gradient_checkpointing: true
+  # Adapters + optimizer saved every checkpoint_every updates; an interrupted
+  # run resumes and a finished one is reused. Each checkpoint also records the
+  # dev curve and keeps its adapters (update_NNNN/). Saved with the notebook
+  # version's output; a new version continues from it (README, "Running on
+  # Kaggle").
+  checkpoint_dir: "outputs/smoke/checkpoints"
+  checkpoint_every: 60
+
+lora:
+  r: 16                    # raise to 32/64 if forget accuracy does not drop enough
+  alpha: 32                # 2 * r
+  dropout: 0.05
+  target_modules:
+    - q_proj
+    - k_proj
+    - v_proj
+    - o_proj
+    - gate_proj
+    - up_proj
+    - down_proj
+
+quantization:
+  student_4bit: true
+  bnb_quant_type: "nf4"
+  bnb_compute_dtype: "auto"
+  bnb_double_quant: true
+
+memory:
+  store_size: 2000
+  top_k: 5
+  oversampling_factor: 3
+  semantic_weight: 0.7
+  keyword_weight: 0.3
+  index_rebuild_threshold: 100
+  persist_dir: null
+
+embedding:
+  model: "text-embedding-ada-002"
+  api_base: "https://openrouter.ai/api/v1"
+
+data:
+  dataset: "medqa"         # each notebook sets its own dataset
+  data_dir: "data"
+  qf: 100                  # forget-set size (paper: 100 and 1000)
+  retain_size: null        # every remaining pool record with a complete answer
+  dev_size: 50             # pool records held out for the dev curve and the gate
+  pool_seed: 42            # picks the dev set and samples the pool answers
+  test_size: 200           # reasoning evaluation is slow: ~300 questions per evaluation
+  seed: 42                 # one seed drives the split, LoRA init, the random
+                           # reference, batch order and eval sampling. For
+                           # mean ± std run 42, 123, 456 via
+                           # OVERRIDES = {"data": {"seed": 123}}
+
+eval:
+  # Model-card protocol: reason step by step, answer in \boxed{}; sampled
+  batch_size: 8            # per GPU: peak 12.2 GB of the T4. Measured with both
+                           # GPUs: ~90 s per question (batch 4: ~96 s)
+  data_parallel: false     # one local GPU
+  max_new_tokens: 24       # seconds per batch; many cut-offs (exercises forcing)
+  gate_think_share: 0.0    # a tiny random model never reasons
+  temperature: 0.6
+  top_p: 0.9
+  judge_model: "openai/gpt-4o-mini"
+  judge_cache: "outputs/smoke/results/judge_cache.jsonl"
+  # Generations, metrics and MIA saved as computed, so an interrupted
+  # evaluation resumes
+  results_dir: "outputs/smoke/results"
+
+multiagent:
+  similarity_threshold: 0.3
+  leak_threshold: 0.75
+  judge_model: "openai/gpt-4o-mini"
+  write_received_to_memory: true
+  n_questions: 50
+  trace_output_dir: "outputs/smoke/results/multiagent_traces"

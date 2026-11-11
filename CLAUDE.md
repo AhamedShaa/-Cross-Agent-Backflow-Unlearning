@@ -55,12 +55,14 @@ sbu-project/
 │   ├── generate_notebooks.py  # Regenerates all notebooks programmatically
 │   ├── export_audit.py         # Blind parser audit: audit.csv (visible) + audit_key.csv (hidden)
 │   ├── score_audit.py          # Parser-vs-human agreement per group of a labelled audit
-│   └── reparse.py              # Re-score saved responses with the current parser (no GPU)
+│   ├── reparse.py              # Re-score saved responses with the current parser (no GPU)
+│   └── smoke_notebooks.py      # Runs notebooks 03-04 end to end locally (tiny model) before a push
 ├── configs/
 │   ├── colab_qlora.yaml        # II-Medical-8B, QLoRA, one Colab GPU, 4-bit random reference
 │   ├── kaggle.yaml             # same experiment on one Kaggle T4, /kaggle/working output (final results)
 │   ├── vastai.yaml             # same experiment on one Vast.ai RTX 3090, /workspace volume
-│   └── local_4gpu.yaml         # same model/LoRA/eval on 4 x 11 GB GPUs, fp16 random reference
+│   ├── local_4gpu.yaml         # same model/LoRA/eval on 4 x 11 GB GPUs, fp16 random reference
+│   └── local_smoke.yaml        # tiny-model notebook check (scripts/smoke_notebooks.py), never for results
 ├── data/                       # Downloaded datasets — gitignored
 ├── tests/                      # pytest suite (offline: no GPU / API key)
 ├── docs/
@@ -145,6 +147,7 @@ Before implementing or documenting anything described as "following the paper", 
 - `make lint`: `ruff check` + `black --check` (what CI runs)
 - `make test` / `make test-cov`: pytest, optionally with coverage
 - Notebooks are **generated** by `scripts/generate_notebooks.py`. Edit the generator, then run `uv run python scripts/generate_notebooks.py`; direct edits to `.ipynb` files are lost on the next regeneration.
+- Before pushing a change to the generator or to anything the notebooks call, run `uv run python scripts/smoke_notebooks.py` (a CUDA GPU; downloads the tiny `trl-internal-testing/tiny-Qwen2ForCausalLM-2.5` once). It executes the generated notebooks 03 and 04 cell by cell, as Kaggle does, with `configs/local_smoke.yaml` (kaggle.yaml's v2 settings on the tiny model, output in `outputs/smoke/`), plus the pool cell's own generation and 05's v2 stop. Push only when it passes: unit tests do not run notebook cells. A function a notebook imports from a package (`from sbu.eval import ...`) must be exported there.
 
 **Why uv over pip:** `uv sync` installs everything in one step (10-100× faster than pip), and `uv.lock` captures exact hashes for every transitive dependency — not just top-level pins.
 

@@ -3,6 +3,7 @@ from .judge import (
     copy_generations,
     generate_answers,
     load_generations,
+    merge_generations,
     strip_think,
 )
 from .mcq import (
@@ -27,6 +28,7 @@ __all__ = [
     "generate_answers",
     "load_generations",
     "load_saved_set",
+    "merge_generations",
     "parse_answer_letter",
     "per_sample_loss",
     "score_mcq",
