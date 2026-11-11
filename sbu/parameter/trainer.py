@@ -42,35 +42,112 @@ checkpoint_every updates and a trained run is never retrained. With
 SBU_STOP_AT passed (sbu.session), training stops after the next checkpoint
 (SessionTimeUp) and the next session resumes from it.
 
+Long sequences (v2: prompt + the original model's reasoning answer, up to
+~4.5k tokens): with micro_batch_size 1 each sequence of a batch runs alone
+and its logits and loss are computed in chunks of loss_chunk answer
+positions (torch.utils.checkpoint), so the full (sequence x vocabulary)
+logits never exist. Losses are averaged over the tokens of a sequence, then
+over the sequences of the batch: Alg. 1 lines 11-12, 1/|B| Σ_x.
+
+Dev curve: with dev_sets ({name: encoding with loss_mask}, e.g. the forget
+and dev answers), every checkpoint (and update 0) records the mean
+per-token log-likelihood of each set under the student and keeps that
+update's adapters (update_NNNN/), so choose_update can pick one without
+retraining.
+
 Paper reference: Section 3.2.2, Algorithm 1 Step B
 """
 
 import copy
 import json
+import math
 import shutil
 import tempfile
 from collections import Counter
 from pathlib import Path
 
 import torch
+import torch.nn.functional as F
 from peft import (
     LoraConfig,
     get_peft_model,
     load_peft_weights,
     set_peft_model_state_dict,
 )
+from torch.utils.checkpoint import checkpoint
 from torch.utils.data import DataLoader
 from transformers import AutoModelForCausalLM, BitsAndBytesConfig
 
 from sbu.session import SessionTimeUp, stop_message, time_up
 
 from .data import split_batch
-from .losses import combined_loss
+from .losses import combined_loss, forget_loss_entropy, forget_loss_kl
 
 REFERENCE_MODES = ("random", "uniform")
 
 # Written last, so a checkpoint folder holding it is complete
 TRAINER_STATE = "trainer_state.pt"
+DEV_CURVE = "dev_curve.json"
+# Checkpoint selection (choose_update): the forget log-likelihood has made
+# >= 90% of its total drop, and dev perplexity rose by at most 5%
+FORGET_DROP_SHARE = 0.9
+DEV_PERPLEXITY_RISE = 1.05
+
+
+def update_dir(checkpoint_dir: str | Path, update: int) -> Path:
+    """The adapters saved at one update (dev curve checkpoints)."""
+    return Path(checkpoint_dir) / f"update_{update:04d}"
+
+
+def choose_update(
+    curve: list[dict], forget_key: str = "forget", dev_key: str = "dev"
+) -> dict:
+    """
+    The checkpoint to evaluate, fixed before training (docs/decisions.md):
+    the earliest update u > 0 whose forget log-likelihood has made >= 90%
+    of its largest drop from update 0, with the dev log-likelihood at most
+    ln(1.05) below its update-0 value (dev perplexity +5% at most). If no
+    update meets the dev condition: the one with the largest forget drop -
+    dev drop, flagged. Returns {"update", "rule_met", "reason", "points"}.
+    """
+    points = sorted(curve, key=lambda p: p["update"])
+    if not points or points[0]["update"] != 0 or len(points) < 2:
+        raise ValueError("the dev curve needs update 0 and at least one more")
+    f0, d0 = points[0][forget_key], points[0][dev_key]
+    rows = [
+        {
+            "update": p["update"],
+            "forget_drop": f0 - p[forget_key],
+            "dev_drop": d0 - p[dev_key],
+        }
+        for p in points[1:]
+    ]
+    total = max(r["forget_drop"] for r in rows)
+    for r in rows:
+        if total > 0 and r["forget_drop"] >= FORGET_DROP_SHARE * total:
+            if r["dev_drop"] <= math.log(DEV_PERPLEXITY_RISE):
+                return {
+                    "update": r["update"],
+                    "rule_met": True,
+                    "reason": (
+                        f"earliest update with >= {FORGET_DROP_SHARE:.0%} of the "
+                        f"forget drop ({r['forget_drop']:.4f} of {total:.4f}) and "
+                        f"dev perplexity x{math.exp(r['dev_drop']):.3f}"
+                    ),
+                    "points": rows,
+                }
+    best = max(rows, key=lambda r: r["forget_drop"] - r["dev_drop"])
+    why = (
+        "the forget log-likelihood never dropped"
+        if total <= 0
+        else f"no update kept dev perplexity within x{DEV_PERPLEXITY_RISE}"
+    )
+    return {
+        "update": best["update"],
+        "rule_met": False,
+        "reason": f"{why}: largest forget drop - dev drop instead",
+        "points": rows,
+    }
 
 
 class ParameterUnlearner:
@@ -100,6 +177,8 @@ class ParameterUnlearner:
         checkpoint_every: int = 0,
         reference_quantization: BitsAndBytesConfig | None = None,
         seed: int | None = None,
+        micro_batch_size: int | None = None,
+        loss_chunk: int = 1024,
     ):
         """
         Args:
@@ -135,6 +214,10 @@ class ParameterUnlearner:
                               reference (None = the student's dtype)
             seed:             seeds the random reference and the LoRA init,
                               so both depend only on it (None = global RNG)
+            micro_batch_size: 1 = each sequence of a batch alone, losses in
+                              chunks of loss_chunk positions (long answers);
+                              None = the whole batch in one forward pass
+            loss_chunk:       answer positions per lm_head + loss chunk
         """
         if reference_mode not in REFERENCE_MODES:
             raise ValueError(f"reference_mode must be one of {REFERENCE_MODES}")
@@ -142,6 +225,8 @@ class ParameterUnlearner:
             raise ValueError("gradient_accumulation_steps must be >= 1")
         if checkpoint_every < 0:
             raise ValueError("checkpoint_every must be >= 0")
+        if micro_batch_size not in (None, 1):
+            raise ValueError("micro_batch_size must be 1 or None")
 
         self.lambda_f = lambda_f
         self.temperature = temperature
@@ -150,6 +235,12 @@ class ParameterUnlearner:
         self.checkpoint_dir = Path(checkpoint_dir) if checkpoint_dir else None
         self.gradient_accumulation_steps = gradient_accumulation_steps
         self.checkpoint_every = checkpoint_every
+        self.micro_batch_size = micro_batch_size
+        self.loss_chunk = loss_chunk
+        # {name: encoding with input_ids, attention_mask, loss_mask}: the
+        # sets of the dev curve (set by the caller before unlearn)
+        self.dev_sets: dict[str, dict] = {}
+        self.dev_curve: list[dict] = []
 
         # Student model (the one we are modifying). A model dispatched with
         # device_map (always the case for 4-bit) must not be moved with .to().
@@ -251,6 +342,8 @@ class ParameterUnlearner:
         Returns:
             loss_dict with breakdown for logging (the unscaled loss)
         """
+        if self.micro_batch_size == 1:
+            return self._train_step_per_sequence(batch)
         retain_batch, forget_batch = split_batch(batch)
 
         # --- Retain forward pass ---
@@ -268,9 +361,7 @@ class ParameterUnlearner:
                 forget_reference_logits = forget_reference_logits.to(
                     forget_student_logits.device
                 )
-            forget_mask = forget_batch["attention_mask"].to(
-                forget_student_logits.device
-            )
+            forget_mask = forget_batch["loss_mask"].to(forget_student_logits.device)
 
         # --- Combined loss (Equation 3) ---
         total_loss, loss_dict = combined_loss(
@@ -288,6 +379,174 @@ class ParameterUnlearner:
         (total_loss / self.gradient_accumulation_steps).backward()
 
         return loss_dict
+
+    # --- One sequence at a time, chunked logits (micro_batch_size 1) ---
+
+    @staticmethod
+    def _decoder_and_head(model: torch.nn.Module):
+        """The transformer body and the lm_head of a (peft) causal LM. A
+        peft model's LoRA layers sit inside the body, so they stay active."""
+        base = model.get_base_model() if hasattr(model, "get_base_model") else model
+        return base.base_model, base.get_output_embeddings()
+
+    def _hidden(self, model, ids, mask) -> torch.Tensor:
+        body, _ = self._decoder_and_head(model)
+        return body(input_ids=ids, attention_mask=mask).last_hidden_state[0]
+
+    def _chunks(self, positions: torch.Tensor) -> list[torch.Tensor]:
+        return list(torch.split(positions, self.loss_chunk))
+
+    def _retain_sequence_loss(self, ids, mask, labels) -> torch.Tensor:
+        """Mean CE over the answer tokens of one sequence (labels != -100)."""
+        ids, mask, labels = (t.to(self.device) for t in (ids, mask, labels))
+        positions = (labels[0, 1:] != -100).nonzero().flatten()  # predict t + 1
+        hidden = self._hidden(self.student, ids, mask)
+        _, head = self._decoder_and_head(self.student)
+        targets = labels[0, positions + 1]
+        total = hidden.new_zeros((), dtype=torch.float32)
+        for chunk in self._chunks(torch.arange(len(positions), device=self.device)):
+
+            def ce(h, t):
+                return F.cross_entropy(head(h).float(), t, reduction="sum")
+
+            total = total + checkpoint(
+                ce, hidden[positions[chunk]], targets[chunk], use_reentrant=False
+            )
+        return total / max(len(positions), 1)
+
+    def _forget_sequence_loss(self, ids, mask, loss_mask) -> tuple[torch.Tensor, bool]:
+        """Mean KL-to-reference (x T²) over the loss_mask positions of one
+        sequence; the entropy loss instead if the KL is not finite."""
+        positions = loss_mask[0].nonzero().flatten().to(self.device)
+        hidden = self._hidden(self.student, ids.to(self.device), mask.to(self.device))
+        _, head = self._decoder_and_head(self.student)
+        reference_hidden = ref_head = None
+        if self.reference is not None:
+            with torch.no_grad():
+                reference_hidden = self._hidden(
+                    self.reference,
+                    ids.to(self.reference_device),
+                    mask.to(self.reference_device),
+                )[positions.to(self.reference_device)]
+            _, ref_head = self._decoder_and_head(self.reference)
+
+        def kl(h, ref_h):
+            reference_logits = None
+            if ref_h is not None:
+                with torch.no_grad():
+                    reference_logits = ref_head(ref_h).to(h.device)[None]
+            mean = forget_loss_kl(head(h)[None], reference_logits, self.temperature)
+            return mean * h.shape[0]
+
+        def entropy(h):
+            return forget_loss_entropy(head(h)[None]) * h.shape[0]
+
+        chunks = self._chunks(torch.arange(len(positions), device=self.device))
+        total = hidden.new_zeros((), dtype=torch.float32)
+        for chunk in chunks:
+            ref_h = None if reference_hidden is None else reference_hidden[chunk.cpu()]
+            total = total + checkpoint(
+                kl, hidden[positions[chunk]], ref_h, use_reentrant=False
+            )
+        if torch.isfinite(total) or not self.entropy_fallback:
+            return total / max(len(positions), 1), False
+        total = sum(
+            checkpoint(entropy, hidden[positions[c]], use_reentrant=False)
+            for c in chunks
+        )
+        return total / max(len(positions), 1), True
+
+    def _train_step_per_sequence(self, batch: dict) -> dict:
+        """train_step with every sequence alone: L = mean_r CE_r + λ_F mean_f
+        KL_f (each already x T²), backpropagated sequence by sequence."""
+        retain_rows = (~batch["is_forget"]).nonzero().flatten().tolist()
+        forget_rows = batch["is_forget"].nonzero().flatten().tolist()
+        scale = 1 / self.gradient_accumulation_steps
+        retain_ce = forget = 0.0
+        fallback_used = False
+        for row in retain_rows:
+            width = int(batch["attention_mask"][row].sum())
+            loss = self._retain_sequence_loss(
+                *(
+                    batch[k][row : row + 1, :width]
+                    for k in ("input_ids", "attention_mask", "labels")
+                )
+            )
+            (loss * scale / len(retain_rows)).backward()
+            retain_ce += loss.item() / len(retain_rows)
+        for row in forget_rows:
+            width = int(batch["attention_mask"][row].sum())
+            loss, fell_back = self._forget_sequence_loss(
+                *(
+                    batch[k][row : row + 1, :width]
+                    for k in ("input_ids", "attention_mask", "loss_mask")
+                )
+            )
+            (loss * self.lambda_f * scale / len(forget_rows)).backward()
+            forget += loss.item() / len(forget_rows)
+            fallback_used |= fell_back
+        return {
+            "total": retain_ce + self.lambda_f * forget,
+            "retain_ce": retain_ce,
+            "forget": forget,
+            "lambda_f": self.lambda_f,
+            "temperature": self.temperature,
+            "entropy_fallback_used": fallback_used,
+        }
+
+    @torch.no_grad()
+    def mean_log_likelihood(self, encoding: dict) -> float:
+        """Mean per-token log-likelihood under the student of the loss_mask
+        positions' next tokens (e.g. answer tokens), over all sequences."""
+        was_training = self.student.training
+        self.student.eval()
+        _, head = self._decoder_and_head(self.student)
+        total, count = 0.0, 0
+        try:
+            for row in range(len(encoding["input_ids"])):
+                width = int(encoding["attention_mask"][row].sum())
+                ids = encoding["input_ids"][row : row + 1, :width].to(self.device)
+                mask = encoding["attention_mask"][row : row + 1, :width].to(self.device)
+                positions = encoding["loss_mask"][row, :width].nonzero().flatten()
+                positions = positions.to(self.device)
+                hidden = self._hidden(self.student, ids, mask)
+                for chunk in self._chunks(positions):
+                    logp = F.log_softmax(head(hidden[chunk]).float(), dim=-1)
+                    targets = ids[0, chunk + 1]
+                    total += logp.gather(1, targets[:, None]).sum().item()
+                    count += len(chunk)
+        finally:
+            self.student.train(was_training)
+        return total / max(count, 1)
+
+    def _dev_check(self, update: int) -> None:
+        """Record the dev curve at `update` and keep its adapters."""
+        if not self.dev_sets or any(p["update"] == update for p in self.dev_curve):
+            return
+        point = {"update": update}
+        for name, encoding in self.dev_sets.items():
+            point[name] = self.mean_log_likelihood(encoding)
+        self.dev_curve.append(point)
+        print(
+            "  Dev curve: "
+            + " | ".join(
+                f"{k} {v:.4f}" if k != "update" else f"update {v}"
+                for k, v in point.items()
+            )
+        )
+        if self.checkpoint_dir:
+            self.student.save_pretrained(update_dir(self.checkpoint_dir, update))
+            path = self.checkpoint_dir / DEV_CURVE
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(json.dumps(self.dev_curve, indent=2), encoding="utf-8")
+
+    def load_update(self, update: int) -> None:
+        """Load the adapters saved at `update` (dev curve checkpoints)."""
+        folder = update_dir(self.checkpoint_dir, update)
+        set_peft_model_state_dict(
+            self.student, load_peft_weights(str(folder), device=self.device)
+        )
+        print(f"Loaded the adapters of update {update}: {folder}")
 
     def _update(self) -> None:
         """Apply the accumulated gradients and clear them."""
@@ -364,7 +623,9 @@ class ParameterUnlearner:
         Args:
             dataloader: DataLoader yielding mixed batches (its batch sampler's
                         set_epoch, if any, fixes each epoch's order)
-            epochs: total number of training epochs (paper uses ~3-5)
+            epochs: total number of training epochs (not specified by the
+                    paper; our choice). With a fixed number of batches per
+                    epoch (MixedBatchSampler num_batches): 1
             log_every: print loss every N steps
 
         Returns:
@@ -380,6 +641,9 @@ class ParameterUnlearner:
         global_step = len(history)
         save_every = self.checkpoint_every * self.gradient_accumulation_steps
         sampler = getattr(dataloader, "batch_sampler", None)
+        if self.checkpoint_dir and (self.checkpoint_dir / DEV_CURVE).exists():
+            self.dev_curve = json.loads((self.checkpoint_dir / DEV_CURVE).read_text())
+        self._dev_check(len(history) // self.gradient_accumulation_steps)
 
         for epoch in range(start_epoch, epochs):
             if hasattr(sampler, "set_epoch"):
@@ -398,6 +662,9 @@ class ParameterUnlearner:
                     self._update()
                     if self.checkpoint_dir and save_every and i % save_every == 0:
                         self._save_checkpoint(epoch, i, history)
+                        self._dev_check(
+                            len(history) // self.gradient_accumulation_steps
+                        )
                         if time_up():
                             raise SessionTimeUp(stop_message())
 
@@ -420,6 +687,9 @@ class ParameterUnlearner:
             print(f"Epoch {epoch+1}/{epochs} | " f"Avg Loss: {avg_epoch_loss:.4f}")
             if self.checkpoint_dir:
                 self._save_checkpoint(epoch + 1, 0, history)
+                self._dev_check(
+                    math.ceil(len(history) / self.gradient_accumulation_steps)
+                )
                 if time_up() and epoch + 1 < epochs:
                     raise SessionTimeUp(stop_message())
 

@@ -1,10 +1,18 @@
 # II-Medical-8B with QLoRA on Kaggle (GPU T4 x2). Picked automatically by
 # notebooks 03-05 and 08 when KAGGLE_KERNEL_RUN_TYPE is set (or
 # SBU_CONFIG=kaggle). All final reported results come from this config.
-# Same model, LoRA, quantization, training batches and reference as
-# colab_qlora.yaml; differences: the paths, and the second T4: evaluation
-# generates on both (eval.data_parallel, batch 8 per GPU), training puts the
-# random reference on cuda:1.
+# Same model, LoRA, quantization and reference as colab_qlora.yaml;
+# differences: the paths, the second T4 (evaluation generates on both,
+# eval.data_parallel, batch 8 per GPU; training puts the random reference on
+# cuda:1), and the v2 parameter pathway (docs/decisions.md):
+# - a reasoning pool: the original model's answers to the memory pool
+#   (factory.pool_generations), with a dev set of 50;
+# - retain = complete pool answers, forget KL on the answer tokens only;
+# - one sequence at a time with chunked logits;
+# - a fixed number of updates with a dev curve, and the evaluated checkpoint
+#   chosen by factory/trainer.choose_update.
+# Run 1 (v1: short retain targets) is results_archive/run1_short_retain,
+# tag run1-short-retain.
 #
 # Disks: results, checkpoints and the judge cache go to /kaggle/working (saved
 # as the notebook version's output, ~20 GB limit). The repo, the datasets
@@ -15,7 +23,9 @@
 #
 # Memory (T4 15.6 GB each; measured on Kaggle: student 6.1 GB, eval peak
 # 9.0 GB at batch 4, i.e. ~0.73 GB per sequence):
-#   training   cuda:0 student + LoRA/Adam + activations (batch 2)
+#   training   cuda:0 student + LoRA/Adam + activations of one sequence of
+#              up to parameter.max_length tokens (the smoke test's memory test
+#              prints the peak for the longest pool sequence)
 #              cuda:1 4-bit random reference ~6 GB
 #   evaluation cuda:0 student, cuda:1 a copy of it (factory.eval_replicas,
 #              freed before training); batch 8: ~6.1 + 8 x 0.73 ≈ 12 GB each
@@ -36,17 +46,31 @@ parameter:
   lambda_f: 1.5
   temperature: 2.0
   learning_rate: 1.0e-4    # LoRA: ~10x the usual full fine-tuning rate
-  epochs: 3
-  batch_size: 2            # sequences per step: the T4 memory limit (4 fits on L4/A100)
-  forget_per_batch: 1      # every batch = 1 retain + 1 forget (paper: mixed batches)
-  gradient_accumulation_steps: 4   # update every 4 batches: effective batch 8
+  # Training length: 375 updates (run 1's number of updates), independent of
+  # the retain size; the evaluated update is chosen on the dev curve (seed 42)
+  # and reused by later seeds: OVERRIDES = {"parameter": {"max_updates": N,
+  # "eval_update": N}}
+  epochs: 1
+  max_updates: 375
+  eval_update: "rule"
+  retain_targets: "reasoning"  # complete pool answers (v1: "short")
+  # One update = 4 retain + 4 forget sequences (paper: mixed mini-batches,
+  # §3.2.2), each run alone (micro_batch_size 1) with chunked logits
+  batch_size: 8
+  forget_per_batch: 4
+  gradient_accumulation_steps: 1
+  micro_batch_size: 1
+  loss_chunk: 1024
+  max_length: 4608         # prompt + answer: the longest pool answers are ~4.45k
   entropy_fallback: true
   gradient_checkpointing: true
-  # Adapters + optimizer saved every epoch; an interrupted run resumes and a
-  # finished one is reused. Saved with the notebook version's output; a new
-  # version continues from it (README, "Running on Kaggle").
+  # Adapters + optimizer saved every checkpoint_every updates; an interrupted
+  # run resumes and a finished one is reused. Each checkpoint also records the
+  # dev curve and keeps its adapters (update_NNNN/). Saved with the notebook
+  # version's output; a new version continues from it (README, "Running on
+  # Kaggle").
   checkpoint_dir: "/kaggle/working/sbu_checkpoints"
-  checkpoint_every: 25     # also save every 25 optimizer updates (~10 min)
+  checkpoint_every: 60
 
 lora:
   r: 16                    # raise to 32/64 if forget accuracy does not drop enough
@@ -84,7 +108,9 @@ data:
   dataset: "medqa"         # each notebook sets its own dataset
   data_dir: "data"         # in the repo, cloned to /kaggle/temp
   qf: 100                  # forget-set size (paper: 100 and 1000)
-  retain_size: 500
+  retain_size: null        # every remaining pool record with a complete answer
+  dev_size: 50             # pool records held out for the dev curve and the gate
+  pool_seed: 42            # picks the dev set and samples the pool answers
   test_size: 200           # reasoning evaluation is slow: ~300 questions per evaluation
   seed: 42                 # one seed drives the split, LoRA init, the random
                            # reference, batch order and eval sampling. For

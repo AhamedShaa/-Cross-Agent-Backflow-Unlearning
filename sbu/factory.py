@@ -13,7 +13,7 @@ import json
 import os
 import shutil
 import tempfile
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
 import numpy as np
@@ -32,7 +32,7 @@ from sbu.memory import (
     MemoryUnlearner,
     MemoryWriter,
 )
-from sbu.parameter.data import create_dataloader, prepare_data
+from sbu.parameter.data import create_dataloader, encode_answers, prepare_data
 from sbu.parameter.lora_utils import default_lora_config
 from sbu.parameter.trainer import ParameterUnlearner
 
@@ -134,10 +134,15 @@ def load_model_and_tokenizer(cfg: SBUConfig, gpu: int = 0):
 
 
 def _run_settings(cfg: SBUConfig) -> dict:
-    """Every setting that changes the trained adapters (not epochs)."""
+    """Every setting that changes the trained adapters (not the training
+    length: a run trains further under the same id, and each saved update
+    is evaluated in its own results folder)."""
     parameter = asdict(cfg.parameter)
     for key in (
         "epochs",
+        "max_updates",
+        "eval_update",
+        "loss_chunk",
         "checkpoint_dir",
         "checkpoint_every",
         "gradient_checkpointing",
@@ -155,6 +160,8 @@ def _run_settings(cfg: SBUConfig) -> dict:
         "retain_size": cfg.data.retain_size,
         "seed": cfg.data.seed,
         "store_size": cfg.memory.store_size,  # the pool forget/retain come from
+        "dev_size": cfg.data.dev_size,
+        "pool_seed": cfg.data.pool_seed,
     }
 
 
@@ -191,21 +198,26 @@ def _eval_settings(cfg: SBUConfig) -> dict:
         "test_seed": cfg.data.test_seed,
         "seed": cfg.data.seed,
         "store_size": cfg.memory.store_size,
+        # The dev set is taken out of the pool before forget/retain are drawn
+        "dev_size": cfg.data.dev_size,
+        "pool_seed": cfg.data.pool_seed,
     }
 
 
-def results_dir(cfg: SBUConfig, stage: str) -> Path:
+def results_dir(cfg: SBUConfig, stage: str, update: int | None = None) -> Path:
     """
     Where a stage's evaluation results go (no I/O):
 
         <eval.results_dir>/<dataset>_<eval hash>/original
         <eval.results_dir>/<dataset>_<eval hash>/sbu_<training run>_e<epochs>
+        <eval.results_dir>/<dataset>_<eval hash>/sbu_<training run>_u<update>
 
     The eval hash covers the model and every setting that changes the
     evaluation, so new training settings reuse the Original evaluation and
     changed eval settings never mix with old generations. The training run
-    is the same id as the checkpoint folder; epochs are part of the name
-    because more epochs give a different model.
+    is the same id as the checkpoint folder; the training length is part of
+    the name: epochs, or with parameter.max_updates the evaluated update
+    (`update`, the chosen checkpoint).
     """
     if stage not in ("original", "sbu"):
         raise ValueError("stage must be 'original' or 'sbu'")
@@ -215,7 +227,11 @@ def results_dir(cfg: SBUConfig, stage: str) -> Path:
     if stage == "original":
         return folder / "original"
     run = f"{cfg.data.dataset}_{_digest(_run_settings(cfg))}"
-    return folder / f"sbu_{run}_e{cfg.parameter.epochs}"
+    if cfg.parameter.max_updates is None:
+        return folder / f"sbu_{run}_e{cfg.parameter.epochs}"
+    if update is None:
+        raise ValueError("with parameter.max_updates, pass the evaluated update")
+    return folder / f"sbu_{run}_u{update}"
 
 
 def shared_generations(cfg: SBUConfig, split: str) -> Path:
@@ -228,7 +244,7 @@ def shared_generations(cfg: SBUConfig, split: str) -> Path:
     settings = {
         k: v
         for k, v in _eval_settings(cfg).items()
-        if k not in ("seed", "qf", "store_size")
+        if k not in ("seed", "qf", "store_size", "dev_size", "pool_seed")
     }
     folder = f"{cfg.data.dataset}_{_digest(settings)}"
     return (
@@ -236,6 +252,26 @@ def shared_generations(cfg: SBUConfig, split: str) -> Path:
         / "shared"
         / folder
         / f"{split}_generations.jsonl"
+    )
+
+
+def pool_generations(cfg: SBUConfig) -> Path:
+    """
+    The original model's answers to the whole memory pool (dev set
+    included), sampled with data.pool_seed and the evaluation settings:
+    generated once and shared by every run seed and forget size. They are
+    the retain targets (retain_targets "reasoning"), the forget sequences
+    (forget KL on the answer tokens), the dev answers of the dev curve, and
+    the Original evaluation's forget answers.
+    """
+    settings = {
+        k: v
+        for k, v in _eval_settings(cfg).items()
+        if k not in ("seed", "qf", "dev_size", "test_size", "test_subset", "test_seed")
+    }
+    folder = f"{cfg.data.dataset}_{_digest(settings)}"
+    return (
+        _project_path(cfg.eval.results_dir) / "pool" / folder / "pool_generations.jsonl"
     )
 
 
@@ -398,7 +434,27 @@ def build_parameter_unlearner(cfg: SBUConfig, model) -> ParameterUnlearner:
         checkpoint_every=p.checkpoint_every,
         reference_quantization=bnb_config(cfg) if cfg.reference.quantize else None,
         seed=cfg.data.seed,
+        micro_batch_size=p.micro_batch_size,
+        loss_chunk=p.loss_chunk,
     )
+
+
+def dev_sets(
+    cfg: SBUConfig,
+    tokenizer,
+    forget: list[dict],
+    dev: list[dict],
+    answers: dict[str, dict],
+) -> dict[str, dict]:
+    """The dev curve's sets (ParameterUnlearner.dev_sets): the forget and
+    the dev records with their pool answers, log-likelihood on the answer
+    tokens."""
+    return {
+        name: encode_answers(
+            tokenizer, answer_items(records, answers), training_max_length(cfg)
+        )
+        for name, records in (("forget", forget), ("dev", dev))
+    }
 
 
 def user_prompt(record: dict) -> str:
@@ -420,21 +476,83 @@ def target_answer(record: dict) -> str:
     return record["answer"]
 
 
-def build_dataloader(
-    cfg: SBUConfig, tokenizer, retain: list[dict], forget: list[dict]
-) -> DataLoader:
-    """Mixed retain/forget DataLoader for the parameter pathway."""
-    dataset = prepare_data(
-        tokenizer,
-        [{"prompt": user_prompt(r), "answer": target_answer(r)} for r in retain],
-        [{"prompt": user_prompt(r)} for r in forget],
-        max_length=cfg.model.max_length,
+def complete_answer(entry: dict) -> bool:
+    """A pool answer usable as a retain target: not cut off, the reasoning
+    closed (</think>) and a \\boxed{} answer after it. Right or wrong."""
+    text = entry["response"]
+    return (
+        not entry.get("cut_off")
+        and "</think>" in text
+        and "\\boxed{" in text.rsplit("</think>", 1)[-1]
     )
+
+
+def answer_items(records: list[dict], answers: dict[str, dict]) -> list[dict]:
+    """{"prompt", "answer"} items: each record's user prompt and the original
+    model's pool answer as generated (cut off or not)."""
+    missing = [r["id"] for r in records if r["id"] not in answers]
+    if missing:
+        raise ValueError(
+            f"{len(missing)} records have no pool answer (e.g. {missing[0]}): "
+            "generate the pool answers first (factory.pool_generations)"
+        )
+    return [
+        {"prompt": user_prompt(r), "answer": answers[r["id"]]["response"]}
+        for r in records
+    ]
+
+
+def training_max_length(cfg: SBUConfig) -> int:
+    return cfg.parameter.max_length or cfg.model.max_length
+
+
+def build_dataloader(
+    cfg: SBUConfig,
+    tokenizer,
+    retain: list[dict],
+    forget: list[dict],
+    answers: dict[str, dict] | None = None,
+) -> DataLoader:
+    """
+    Mixed retain/forget DataLoader for the parameter pathway.
+
+    answers: the original model's pool answers ({id: entry} of
+    pool_generations). With them, each forget sample is its prompt + the
+    answer as generated, and the forget KL covers the answer tokens only
+    (v2). retain_targets "reasoning" trains the retain set on its complete
+    answers (complete_answer; the others are left out), "short" on
+    target_answer (v1). Without answers (v1, notebook 08): forget = the
+    prompt, retain = target_answer. With parameter.max_updates, one epoch is
+    exactly max_updates x gradient_accumulation_steps batches.
+    """
+    if cfg.parameter.retain_targets == "reasoning":
+        if answers is None:
+            raise ValueError('retain_targets "reasoning" needs the pool answers')
+        complete = [r for r in retain if complete_answer(answers[r["id"]])]
+        retain_items = answer_items(complete, answers)
+    else:
+        retain_items = [
+            {"prompt": user_prompt(r), "answer": target_answer(r)} for r in retain
+        ]
+    forget_items = (
+        [{"prompt": user_prompt(r)} for r in forget]
+        if answers is None
+        else answer_items(forget, answers)
+    )
+    dataset = prepare_data(
+        tokenizer, retain_items, forget_items, max_length=training_max_length(cfg)
+    )
+    max_updates = cfg.parameter.max_updates
     return create_dataloader(
         dataset,
         batch_size=cfg.parameter.batch_size,
         forget_per_batch=cfg.parameter.forget_per_batch,
         seed=cfg.data.seed,
+        num_batches=(
+            None
+            if max_updates is None
+            else max_updates * cfg.parameter.gradient_accumulation_steps
+        ),
     )
 
 
@@ -521,6 +639,8 @@ class Splits:
     retain: list[dict]  # D_R, drawn from the memory pool
     test: list[dict]  # held-out labelled split ([] if the dataset has none)
     forget_ids: list[str]  # memory IDs of the forget records
+    # data.dev_size pool records (data.pool_seed), never trained on
+    dev: list[dict] = field(default_factory=list)
 
 
 def _sample(records: list[dict], n: int, seed: int) -> list[dict]:
@@ -534,18 +654,24 @@ def make_splits(cfg: SBUConfig) -> Splits:
     """
     Forget/retain splits drawn from the memory pool (the first
     memory.store_size training records), so every forget record has a
-    memory ID. The test split is a sample of data.test_size records from
-    the dataset's labelled held-out split, drawn with data.test_seed (the
-    same for every run seed).
+    memory ID. First data.dev_size pool records are set aside as the dev set
+    with data.pool_seed (the same for every run seed); forget and retain are
+    drawn from the rest with data.seed. The test split is a sample of
+    data.test_size records from the dataset's labelled held-out split, drawn
+    with data.test_seed (the same for every run seed).
     """
     train = load_records(cfg, "train")
     pool = train[: cfg.memory.store_size]
-    if cfg.data.qf >= len(pool):
+    if cfg.data.qf + cfg.data.dev_size >= len(pool):
         raise ValueError(
-            f"data.qf={cfg.data.qf} must be < memory pool size {len(pool)}"
+            f"data.qf + data.dev_size = {cfg.data.qf + cfg.data.dev_size} must "
+            f"be < memory pool size {len(pool)}"
         )
 
-    order = np.random.default_rng(cfg.data.seed).permutation(len(pool))
+    dev_idx = np.random.default_rng(cfg.data.pool_seed).permutation(len(pool))
+    dev_idx = dev_idx[: cfg.data.dev_size]
+    rest = np.setdiff1d(np.arange(len(pool)), dev_idx)  # pool order
+    order = rest[np.random.default_rng(cfg.data.seed).permutation(len(rest))]
     forget_idx = order[: cfg.data.qf]
     retain_idx = order[cfg.data.qf :][: cfg.data.retain_size]
 
@@ -562,6 +688,7 @@ def make_splits(cfg: SBUConfig) -> Splits:
         retain=[pool[i] for i in retain_idx],
         test=test,
         forget_ids=[memory_id(int(i)) for i in forget_idx],
+        dev=[pool[i] for i in dev_idx],
     )
 
 

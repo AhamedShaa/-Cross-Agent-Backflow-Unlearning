@@ -116,6 +116,30 @@ def copy_generations(source: str | Path, target: str | Path, ids: list[str]) -> 
     os.replace(tmp, target)
 
 
+def merge_generations(
+    sources: list[str | Path], target: str | Path, ids: list[str]
+) -> int:
+    """Append to `target` the entries of `ids` it lacks, taken from earlier
+    generations files (e.g. run 1's forget answers into the pool cache).
+    The sources are only read. generate_answers still reuses an entry only
+    for the same prompt hash. Returns the number of entries added."""
+    target = Path(target)
+    have = load_generations(target)
+    wanted = [i for i in ids if i not in have]
+    found: dict[str, dict] = {}
+    for source in sources:
+        for qid, entry in load_generations(source).items():
+            if qid in wanted and qid not in found:
+                found[qid] = entry
+    if found:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with open(target, "a", encoding="utf-8") as f:
+            for qid in wanted:
+                if qid in found:
+                    f.write(json.dumps(found[qid]) + "\n")
+    return len(found)
+
+
 def batch_seed(seed: int, ids: list[str]) -> int:
     """Sampling seed of one generation batch: the run seed and the batch's
     question ids, so a question's answer does not depend on what was

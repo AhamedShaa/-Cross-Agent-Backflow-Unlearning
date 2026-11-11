@@ -42,6 +42,9 @@ COLLECTION_NAME = "sbu_memory"
 
 DTYPES = ("auto", "float32", "bfloat16", "float16")
 REFERENCE_MODES = ("random", "uniform")
+# Retain targets: "short" = "The answer is X. text \boxed{X}" (v1, run 1);
+# "reasoning" = the original model's own complete answer from the pool (v2)
+RETAIN_TARGETS = ("short", "reasoning")
 BNB_QUANT_TYPES = ("nf4", "fp4")
 # Attention + MLP projections of Qwen2/Qwen3 (and most Llama-style models)
 LORA_TARGET_MODULES = (
@@ -101,11 +104,26 @@ class ReferenceConfig:
 
 @dataclass
 class ParameterConfig:
-    lambda_f: float = 1.5  # forgetting coefficient (paper Eq. 3)
+    lambda_f: float = 1.5  # forgetting coefficient (paper Eq. 3, value §4.3)
     temperature: float = 2.0  # softmax temperature T
     learning_rate: float = 1.0e-4  # LoRA rate (Biderman et al. 2024)
     epochs: int = 3
-    batch_size: int = 2  # sequences per forward pass (GPU memory)
+    # Fixed training length in optimizer updates, independent of the retain
+    # size (one "epoch" of max_updates x gradient_accumulation_steps batches;
+    # needs epochs: 1). None = epochs over the retain set
+    max_updates: int | None = None
+    # The update whose adapters are evaluated: "rule" = factory.choose_update
+    # on the dev curve (seed 42), or a number (later seeds use seed 42's)
+    eval_update: str | int = "rule"
+    retain_targets: str = "short"
+    batch_size: int = 2  # sequences per optimizer batch (sampler)
+    # Sequences per forward pass within a batch; None = the whole batch. With
+    # 1, each sequence runs alone and the logits and losses are computed in
+    # chunks of loss_chunk answer positions (long reasoning answers)
+    micro_batch_size: int | None = None
+    loss_chunk: int = 1024
+    # Training sequence length (prompt + answer); None = model.max_length
+    max_length: int | None = None
     forget_per_batch: int = 1  # forget samples in every batch; the rest retain
     gradient_accumulation_steps: int = 4  # effective batch = batch_size x this
     entropy_fallback: bool = True  # use -H(p) when the KL is NaN/inf
@@ -159,7 +177,9 @@ class DataConfig:
     dataset: str = "medqa"
     data_dir: str = "data"  # relative to the project root
     qf: int = 100  # forget-set size (paper: 100 and 1000)
-    retain_size: int = 500  # retain samples used in parameter training
+    # Retain samples used in parameter training; None = every remaining
+    # pool record (with retain_targets "reasoning": every complete answer)
+    retain_size: int | None = 500
     test_size: int = 200  # test / non-member samples used in evaluation
     # Drives the forget/retain split, LoRA init, the random reference, batch
     # order and eval sampling; runs with different seeds get separate folders
@@ -168,11 +188,19 @@ class DataConfig:
     # every run is scored on the same questions and the original model's
     # test/gen answers are generated once (factory.shared_generations)
     test_seed: int = 42
+    # The dev set: dev_size records of the pool picked with pool_seed (fixed
+    # across run seeds), never trained on or reported; forget and retain come
+    # from the rest. 0 = no dev set
+    dev_size: int = 0
+    pool_seed: int = 42
 
 
 @dataclass
 class EvalConfig:
     batch_size: int = 8  # sequences generated together (per GPU)
+    # Dev questions generated after training to check that the model still
+    # reasons (the gate), before the full evaluation
+    gate_size: int = 20
     # True: generate on every visible GPU, one copy of the student per GPU
     # (factory.eval_replicas); needs the student on one GPU (device_map null)
     data_parallel: bool = False
@@ -243,6 +271,21 @@ class SBUConfig:
             errors.append("eval.temperature must be >= 0")
         if not 0 < self.eval.top_p <= 1:
             errors.append("eval.top_p must be in (0, 1]")
+        if self.parameter.retain_targets not in RETAIN_TARGETS:
+            errors.append(f"parameter.retain_targets must be one of {RETAIN_TARGETS}")
+        if self.parameter.max_updates is not None and self.parameter.epochs != 1:
+            errors.append("parameter.max_updates needs parameter.epochs: 1")
+        eval_update = self.parameter.eval_update
+        if eval_update != "rule" and not (
+            isinstance(eval_update, int) and not isinstance(eval_update, bool)
+        ):
+            errors.append('parameter.eval_update must be "rule" or an update number')
+        if self.parameter.micro_batch_size not in (None, 1):
+            errors.append("parameter.micro_batch_size must be 1 or null")
+        if self.data.dev_size < 0:
+            errors.append("data.dev_size must be >= 0")
+        if self.data.qf + self.data.dev_size >= self.memory.store_size:
+            errors.append("data.qf + data.dev_size must be < memory.store_size")
         if self.parameter.lambda_f < 0:
             errors.append("parameter.lambda_f must be >= 0")
         if self.memory.semantic_weight < 0 or self.memory.keyword_weight < 0:
@@ -259,12 +302,24 @@ class SBUConfig:
             "parameter.batch_size",
             "data.qf",
             "eval.batch_size",
+            "eval.gate_size",
             "memory.top_k",
             "lora.r",
+            "parameter.loss_chunk",
         ):
             section, key = name.split(".")
             if getattr(getattr(self, section), key) < 1:
                 errors.append(f"{name} must be >= 1")
+        for name in (
+            "parameter.max_updates",
+            "parameter.micro_batch_size",
+            "parameter.max_length",
+            "data.retain_size",
+        ):
+            section, key = name.split(".")
+            value = getattr(getattr(self, section), key)
+            if value is not None and value < 1:
+                errors.append(f"{name} must be >= 1 (or null)")
         if errors:
             raise ValueError("Invalid config:\n  " + "\n  ".join(errors))
 

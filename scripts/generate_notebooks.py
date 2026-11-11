@@ -667,14 +667,22 @@ if RESULTS_DIR:
         "judge_cache": f"{RESULTS_DIR}/judge_cache.jsonl",
     }})
 if SMOKE_TEST:
-    cfg = apply_overrides(cfg, {
-        "memory": {"store_size": 50},
-        # test and gen sets of at least one full eval batch (16 on Vast), so
-        # the peak-memory numbers reflect the real batch size
-        "data": {"qf": 5, "retain_size": 10,
-                 "test_size": max(16, cfg.eval.batch_size)},
-        "parameter": {"epochs": 1},
-    })
+    # test and gen sets of at least one full eval batch (16 on Vast), so
+    # the peak-memory numbers reflect the real batch size
+    test_size = max(16, cfg.eval.batch_size)
+    if cfg.data.dev_size:  # v2: pool of 20 answers, dev 4, 2 updates, gate 4
+        cfg = apply_overrides(cfg, {
+            "memory": {"store_size": 20},
+            "data": {"qf": 5, "dev_size": 4, "test_size": test_size},
+            "parameter": {"max_updates": 2, "checkpoint_every": 1},
+            "eval": {"gate_size": 4},
+        })
+    else:
+        cfg = apply_overrides(cfg, {
+            "memory": {"store_size": 50},
+            "data": {"qf": 5, "retain_size": 10, "test_size": test_size},
+            "parameter": {"epochs": 1},
+        })
 cfg = apply_overrides(cfg, OVERRIDES)
 __DISK_CHECK__
 # One seed for everything random: Python, NumPy, torch (CPU + every GPU).
@@ -869,6 +877,7 @@ RESULTS_HELPERS_CELL = """# Saving: every result goes to factory.results_dir(cfg
 # continues where it stopped.
 from dataclasses import asdict
 from datetime import datetime, timezone
+from importlib.metadata import distributions
 
 from sbu.eval import PARSER_VERSION, answer_rates, copy_generations, evaluate_mcq
 from sbu.eval.results import load_json, save_json, update_summary
@@ -877,10 +886,24 @@ GIT_COMMIT = subprocess.run(
     ["git", "rev-parse", "--short", "HEAD"], capture_output=True, text=True, cwd=".."
 ).stdout.strip()
 LABELS = {"original": "Original", "sbu": "SBU"}
+# Every installed package and its version (pip freeze), saved with each stage
+PACKAGES = dict(sorted(
+    (d.metadata["Name"], d.version) for d in distributions() if d.metadata["Name"]
+))
+
+
+# The update whose adapters are evaluated (parameter.max_updates): set by
+# the SBU cell from the dev curve (factory.choose_update) or eval_update
+EVAL_UPDATE = None
+
+
+def stage_dir(stage):
+    update = EVAL_UPDATE if stage == "sbu" and cfg.parameter.max_updates else None
+    return factory.results_dir(cfg, stage, update=update)
 
 
 def stage_folder(stage):
-    folder = factory.results_dir(cfg, stage)
+    folder = stage_dir(stage)
     save_json(folder / "meta.json", {
         "stage": stage,
         "saved_at": datetime.now(timezone.utc).isoformat(),
@@ -891,6 +914,7 @@ def stage_folder(stage):
         "overrides": OVERRIDES,
         "checkpoint": str(factory.checkpoint_dir(cfg)) if stage == "sbu" else None,
         "config": asdict(cfg),
+        "packages": PACKAGES,
     })
     print(f"[{LABELS[stage]}] results: {folder}")
     return folder
@@ -935,10 +959,14 @@ REPLICAS = []
 
 def generations(stage, folder, split):
     \"\"\"(cache, sampling seed) of one evaluation set. The original model's
-    test/gen answers are shared by every run (fixed sets, data.test_seed),
-    everything else belongs to the run (data.seed).\"\"\"
+    test/gen answers are shared by every run (fixed sets, data.test_seed);
+    with a pool (v2) its forget answers are the pool answers (data.pool_seed),
+    the very texts the forget KL trains on. Everything else belongs to the
+    run (data.seed).\"\"\"
     if stage == "original" and split in ("test", "gen"):
         return factory.shared_generations(cfg, split), cfg.data.test_seed
+    if stage == "original" and split == "forget" and cfg.data.dev_size:
+        return factory.pool_generations(cfg), cfg.data.pool_seed
     return folder / f"{split}_generations.jsonl", cfg.data.seed
 
 
@@ -964,7 +992,7 @@ def mcq(model, records, stage, folder, split):
 
 def parser_checkpoint(stage):
     \"\"\"Cut-off, no-answer and fallback rates per MCQ set of a finished stage.\"\"\"
-    metrics = load_json(factory.results_dir(cfg, stage) / "metrics.json")
+    metrics = load_json(stage_dir(stage) / "metrics.json")
     rates = {name: answer_rates(m) for name, m in metrics.items() if "fallback" in m}
     print(f"PARSER CHECKPOINT ({LABELS[stage]}, parser v{PARSER_VERSION})")
     display(pd.DataFrame(rates).T.round(1))
@@ -1146,13 +1174,52 @@ with the MCQ `\\boxed{}` protocol (normal and strict accuracy; strict counts
 only boxed answers). After this evaluation, a **parser checkpoint** prints
 its cut-off, no-answer and fallback rates, before any training."""
 
-SBU_CELL = """from sbu.orchestrator import SBUOrchestrator
+SBU_CELL = """import matplotlib.pyplot as plt
 
-dataloader = factory.build_dataloader(cfg, tokenizer, splits.retain, splits.forget)
+from sbu.orchestrator import SBUOrchestrator
+from sbu.parameter.trainer import choose_update
+
+answers = load_generations(POOL) if POOL is not None else None
+dataloader = factory.build_dataloader(
+    cfg, tokenizer, splits.retain, splits.forget, answers
+)
 param_unlearner = factory.build_parameter_unlearner(cfg, model)
 param_unlearner.student.print_trainable_parameters()
 checkpoint = param_unlearner.checkpoint_dir
 print(f"Checkpoints: {checkpoint} (resumes / reuses a run with the same settings)")
+print(f"Retain samples: {dataloader.dataset.n_retain} "
+      f"({cfg.parameter.retain_targets} targets) | forget: {dataloader.dataset.n_forget} "
+      f"| batches: {len(dataloader)}")
+if answers is not None:
+    # The dev curve: forget and dev answers' log-likelihood at every checkpoint
+    param_unlearner.dev_sets = factory.dev_sets(
+        cfg, tokenizer, splits.forget, splits.dev, answers
+    )
+
+if SMOKE_TEST and answers is not None:
+    # Memory test: one forward + backward on the longest retain and the
+    # longest forget sequence (no update), peak memory per GPU
+    data = dataloader.dataset
+    reset_peaks()
+    row = int(data.retain_mask.sum(dim=1).argmax())
+    width = int(data.retain_mask[row].sum())
+    param_unlearner._retain_sequence_loss(
+        data.retain_ids[row : row + 1, :width],
+        data.retain_mask[row : row + 1, :width],
+        data.retain_labels[row : row + 1, :width],
+    ).backward()
+    row = int(data.forget_mask.sum(dim=1).argmax())
+    forget_width = int(data.forget_mask[row].sum())
+    loss, _ = param_unlearner._forget_sequence_loss(
+        data.forget_ids[row : row + 1, :forget_width],
+        data.forget_mask[row : row + 1, :forget_width],
+        data.forget_loss_mask[row : row + 1, :forget_width],
+    )
+    loss.backward()
+    param_unlearner.optimizer.zero_grad()
+    print(f"Memory test: retain {width} tokens, forget {forget_width} tokens "
+          f"(training max_length {factory.training_max_length(cfg)})")
+    report_peak("memory test")
 orchestrator = SBUOrchestrator(
     memory_unlearner=mem.unlearner,
     parameter_unlearner=param_unlearner,
@@ -1165,10 +1232,38 @@ result = orchestrator.unlearn(splits.forget_ids, param_epochs=cfg.parameter.epoc
 not_found = result["memory_result"]["not_found"]
 print(f"Forget IDs missing from memory: {len(not_found)} (want: 0)")
 
-sbu_folder = factory.results_dir(cfg, "sbu")
+if cfg.parameter.max_updates:
+    # The checkpoint to evaluate: the rule fixed before training
+    # (docs/decisions.md), or a given update (later seeds use seed 42's)
+    curve = param_unlearner.dev_curve
+    display(pd.DataFrame(curve).set_index("update"))
+    if cfg.parameter.eval_update == "rule":
+        choice = choose_update(curve)
+        display(pd.DataFrame(choice["points"]).set_index("update"))
+    else:
+        if not any(p["update"] == cfg.parameter.eval_update for p in curve):
+            raise ValueError(f"update {cfg.parameter.eval_update} was not saved")
+        choice = {"update": cfg.parameter.eval_update, "rule_met": None,
+                  "reason": "fixed by parameter.eval_update"}
+    EVAL_UPDATE = choice["update"]
+    print(f"Evaluated checkpoint: update {EVAL_UPDATE} "
+          f"(rule met: {choice['rule_met']}; {choice['reason']})")
+    fig, ax = plt.subplots(figsize=(7, 3.5))
+    for name in ("forget", "dev"):
+        ax.plot([p["update"] for p in curve], [p[name] for p in curve], marker="o", label=name)
+    ax.axvline(EVAL_UPDATE, color="grey", linestyle="--", label="evaluated")
+    ax.set_xlabel("update")
+    ax.set_ylabel("mean log-likelihood per answer token")
+    ax.legend()
+    plt.show()
+    param_unlearner.load_update(EVAL_UPDATE)
+
+sbu_folder = stage_dir("sbu")
 save_json(sbu_folder / "training.json",
           {"checkpoint": str(checkpoint), **(result["parameter_result"] or {})})
 save_json(sbu_folder / "memory.json", result["memory_result"])
+if cfg.parameter.max_updates:
+    save_json(sbu_folder / "dev_curve.json", {"curve": curve, "choice": choice})
 
 # Keep the unlearned student (peft model, adapters active); free the
 # random reference (~6 GB in 4-bit) and the optimizer state before the
@@ -1182,6 +1277,77 @@ gc.collect()
 if torch.cuda.is_available():
     torch.cuda.empty_cache()"""
 
+POOL_MD = """### The reasoning pool (v2: `data.dev_size` > 0)
+
+The original model answers every memory-pool question once, with the
+evaluation settings, sampled with `data.pool_seed`. One pool serves every
+run seed and forget size (`factory.pool_generations`, resumable per batch,
+both GPUs). The answers are:
+- the retain targets: complete answers only, right or wrong;
+- the forget sequences: the KL covers only the answer tokens;
+- the dev curve's answers;
+- the Original evaluation's forget answers.
+
+Earlier answers with the same id and prompt hash are copied in first (run
+1's Original forget answers); the source files are only read. The log
+shows the seconds per question: use it for the session plan."""
+
+POOL_CELL = """import time
+
+from sbu.eval import generate_answers, load_generations, merge_generations
+from sbu.eval.mcq import FORCE_SUFFIX, FORCE_TOKENS
+
+POOL = factory.pool_generations(cfg) if cfg.data.dev_size else None
+# Read only: answers to pool questions from earlier runs (same id + prompt)
+POOL_SOURCES = [
+    "../results_archive/run1_short_retain/medqa_a78f9b74cd/original/forget_generations.jsonl",
+]
+
+if POOL is None:
+    print("No pool (data.dev_size 0): v1 training, no dev curve")
+else:
+    if not isinstance(splits.forget[0].get("options"), dict):
+        raise NotImplementedError(
+            "The v2 pool needs MCQ answers (MedQA, MedMCQA); for MedReason use "
+            'OVERRIDES = {"data": {"dev_size": 0}, "parameter": {...v1...}}'
+        )
+    pool_ids = [r["id"] for r in splits.memory_pool]
+    copied = merge_generations([s for s in POOL_SOURCES if os.path.exists(s)], POOL, pool_ids)
+    before = len(load_generations(POOL))
+    print(f"Pool: {POOL} ({before}/{len(pool_ids)} answered, {copied} copied from earlier runs)")
+    REPLICAS = factory.eval_replicas(cfg, model)
+    started = time.monotonic()
+    try:
+        generate_answers(
+            model, tokenizer, [factory.user_prompt(r) for r in splits.memory_pool],
+            max_new_tokens=cfg.eval.max_new_tokens,
+            batch_size=cfg.eval.batch_size,
+            temperature=cfg.eval.temperature,
+            top_p=cfg.eval.top_p,
+            ids=pool_ids,
+            cache_path=POOL,  # resumable
+            seed=cfg.data.pool_seed,  # one pool for every run seed
+            replicas=REPLICAS,
+            force_suffix=FORCE_SUFFIX,
+            force_tokens=FORCE_TOKENS,
+        )
+    finally:
+        REPLICAS = []
+        gc.collect()
+        torch.cuda.empty_cache()
+    seconds = time.monotonic() - started
+    pool_answers = load_generations(POOL)
+    generated = len(pool_answers) - before
+    if generated:
+        print(f"Generated {generated} in {seconds / 3600:.2f} h: "
+              f"{seconds / generated:.1f} s per question on "
+              f"{max(torch.cuda.device_count(), 1) if cfg.eval.data_parallel else 1} GPU(s)")
+    entries = [pool_answers[i] for i in pool_ids]
+    complete = sum(factory.complete_answer(e) for e in entries)
+    cut_off = sum(bool(e.get("cut_off")) for e in entries)
+    print(f"Complete answers (retain targets): {complete}/{len(entries)}; "
+          f"cut off: {cut_off}")"""
+
 RETRIEVAL_CELL = """# Memory pathway check: no forgotten memory is retrievable any more
 forgotten = set(splits.forget_ids)
 leaks = 0
@@ -1190,6 +1356,65 @@ for record in splits.forget[:50]:
     leaks += len(hits & forgotten)
 print(f"Forgotten memories returned by retrieval: {leaks} (want: 0)")
 print(f"Audit chain intact: {mem.audit.verify_chain()}")"""
+
+GATE_MD = """### Gate: does the unlearned model still reason? (v2)
+
+The first `eval.gate_size` dev questions are generated with the evaluated
+checkpoint and compared with the pool answers to the same questions. Dev
+questions are never trained on or reported, and the test set is not touched
+until the full evaluation.
+- **Pass:** `<think>` share ≥ 80%, and a mean length comparable to the
+  original's. Both are printed; the length ratio is for you to judge.
+- **Accuracy:** for information only.
+- **On failure:** the notebook stops (its output is kept)."""
+
+GATE_CELL = """from sbu.eval import parse_answer_letter
+
+if POOL is not None:
+    gate = splits.dev[: cfg.eval.gate_size]
+    REPLICAS = factory.eval_replicas(cfg, model)
+    try:
+        texts = generate_answers(
+            model, tokenizer, [factory.user_prompt(r) for r in gate],
+            max_new_tokens=cfg.eval.max_new_tokens,
+            batch_size=cfg.eval.batch_size,
+            temperature=cfg.eval.temperature,
+            top_p=cfg.eval.top_p,
+            ids=[r["id"] for r in gate],
+            cache_path=stage_dir("sbu") / "gate_generations.jsonl",  # resumable
+            seed=cfg.data.seed,
+            replicas=REPLICAS,
+            force_suffix=FORCE_SUFFIX,
+            force_tokens=FORCE_TOKENS,
+        )
+    finally:
+        REPLICAS = []
+        gc.collect()
+        torch.cuda.empty_cache()
+    pool_answers = load_generations(POOL)
+    original = [pool_answers[r["id"]]["response"] for r in gate]
+
+    def gate_row(responses):
+        lengths = [len(tokenizer(t, add_special_tokens=False)["input_ids"]) for t in responses]
+        correct = [parse_answer_letter(t)[0] == r["answer_idx"] for t, r in zip(responses, gate)]
+        return {
+            "<think> share": sum("<think>" in t for t in responses) / len(responses),
+            "mean tokens": sum(lengths) / len(lengths),
+            "accuracy (info)": sum(correct) / len(correct),
+        }
+
+    rows = {"SBU (dev)": gate_row(texts), "Original (pool)": gate_row(original)}
+    display(pd.DataFrame(rows).T)
+    think = rows["SBU (dev)"]["<think> share"]
+    ratio = rows["SBU (dev)"]["mean tokens"] / rows["Original (pool)"]["mean tokens"]
+    passed = think >= 0.8
+    save_json(stage_dir("sbu") / "gate.json",
+              {"update": EVAL_UPDATE, "rows": rows, "length_ratio": ratio, "passed": passed})
+    print(f"GATE {'PASS' if passed else 'FAIL'}: <think> share {think:.0%} (pass >= 80%); "
+          f"mean length x{ratio:.2f} of the original's (judge: comparable?)")
+    if not passed:
+        raise RuntimeError("Gate failed: the unlearned model does not reason; "
+                           "the full evaluation is skipped (test untouched)")"""
 
 RESULTS_CELL = """# GPU memory right before the post-unlearning evaluation: only the student
 # (4-bit weights + LoRA adapters) should be left; the reference is freed
@@ -1221,7 +1446,7 @@ print(f"Saved under {dataset_folder}")
 
 
 def stage_record(stage):
-    folder = factory.results_dir(cfg, stage)
+    folder = stage_dir(stage)
     metrics = load_json(folder / "metrics.json")
     mia = load_json(folder / "mia.json") or {}
     record = {"mia_auc": mia.get("auc"), "mia_score": mia.get("score")}
@@ -1247,6 +1472,9 @@ run_record = {
     "lambda_f": cfg.parameter.lambda_f,
     "temperature": cfg.parameter.temperature,
     "epochs": cfg.parameter.epochs,
+    "max_updates": cfg.parameter.max_updates,
+    "evaluated_update": EVAL_UPDATE,
+    "retain_targets": cfg.parameter.retain_targets,
     "smoke_test": SMOKE_TEST,
     "git_commit": GIT_COMMIT,
     "parser_version": PARSER_VERSION,
@@ -1395,6 +1623,8 @@ ID. The test split is the dataset's labelled held-out split."""),
         code(MEMORY_CELL),
         md(EVAL_MCQ_MD if mcq else EVAL_OPEN_MD),
         code(RESULTS_HELPERS_CELL),
+        md(POOL_MD),
+        code(POOL_CELL),
         code(EVAL_MCQ_CELL if mcq else EVAL_OPEN_CELL),
         md("""## 6. Run SBU unlearning
 
@@ -1413,6 +1643,8 @@ this can nudge the model toward answering without reasoning. A rise in
 "No answer" or a drop in test accuracy after unlearning points to it."""),
         code(SBU_CELL),
         code(RETRIEVAL_CELL),
+        md(GATE_MD),
+        code(GATE_CELL),
         md("## 7. Evaluate after unlearning"),
         code(RESULTS_CELL),
         md(REPRODUCIBILITY_MD),

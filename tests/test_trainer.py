@@ -8,7 +8,8 @@ from transformers import Qwen2Config, Qwen2ForCausalLM
 
 from sbu.parameter.data import UnlearningDataset, create_dataloader, split_batch
 from sbu.parameter.lora_utils import default_lora_config
-from sbu.parameter.trainer import ParameterUnlearner
+from sbu.parameter.losses import forget_loss_kl, retain_loss
+from sbu.parameter.trainer import ParameterUnlearner, choose_update
 from sbu.session import SessionTimeUp
 
 
@@ -521,3 +522,217 @@ def test_seed_fixes_lora_init_and_reference():
         )
     lora_a = [n for n in _adapters(a) if "lora_A" in n]
     assert any(not torch.equal(_adapters(a)[n], _adapters(c)[n]) for n in lora_a)
+
+
+# ─── v2: one sequence at a time, chunked logits, dev curve ───────────
+
+
+def _answer_dataset(n_retain=4, n_forget=4, length=12):
+    """Retain labels and forget loss masks on the answer positions."""
+    gen = torch.Generator().manual_seed(3)
+    ids = torch.randint(1, 50, (n_retain + n_forget, length), generator=gen)
+    mask = torch.ones_like(ids)
+    mask[1, 10:] = 0  # one shorter sequence
+    labels = torch.full_like(ids, -100)
+    labels[:, 5:] = ids[:, 5:]
+    labels[mask == 0] = -100
+    loss_mask = torch.zeros_like(ids)
+    loss_mask[:, 4:-1] = 1  # the logits that predict tokens 5 ... 11
+    r, f = slice(0, n_retain), slice(n_retain, None)
+    return UnlearningDataset(
+        {"input_ids": ids[r], "attention_mask": mask[r], "labels": labels[r]},
+        {"input_ids": ids[f], "attention_mask": mask[f], "loss_mask": loss_mask[f]},
+    )
+
+
+def _v2_unlearner(**kwargs):
+    return ParameterUnlearner(
+        tiny_qwen2(),
+        default_lora_config(r=4, dropout=0.0),
+        reference_mode="random",
+        learning_rate=1e-2,
+        device="cpu",
+        seed=0,
+        **kwargs,
+    )
+
+
+def _row(item, keys):
+    return [item[k][None] for k in keys]
+
+
+def test_chunked_sequence_losses_equal_the_full_logit_losses():
+    unlearner = _v2_unlearner(micro_batch_size=1, loss_chunk=3)
+    ds = _answer_dataset()
+    retain, forget = ds[0], ds[5]
+    with torch.no_grad():
+        args = {k: retain[k][None] for k in ("input_ids", "attention_mask")}
+        expected_ce = retain_loss(
+            unlearner.student(**args).logits, retain["labels"][None]
+        )
+        args = {k: forget[k][None] for k in ("input_ids", "attention_mask")}
+        expected_kl = forget_loss_kl(
+            unlearner.student(**args).logits,
+            unlearner.reference(**args).logits,
+            2.0,
+            attention_mask=forget["loss_mask"][None],
+        )
+        ce = unlearner._retain_sequence_loss(
+            *_row(retain, ("input_ids", "attention_mask", "labels"))
+        )
+        kl, fell_back = unlearner._forget_sequence_loss(
+            *_row(forget, ("input_ids", "attention_mask", "loss_mask"))
+        )
+    torch.testing.assert_close(ce, expected_ce)
+    torch.testing.assert_close(kl, expected_kl)
+    assert not fell_back
+
+
+def _v2_batch():
+    loader = create_dataloader(_answer_dataset(), batch_size=8, forget_per_batch=4)
+    return next(iter(loader))
+
+
+def test_chunk_size_does_not_change_the_gradients():
+    batch = _v2_batch()
+    grads = []
+    for chunk in (2, 1024):
+        unlearner = _v2_unlearner(micro_batch_size=1, loss_chunk=chunk)
+        unlearner.train_step(batch)
+        grads.append(
+            {
+                n: p.grad.clone()
+                for n, p in unlearner.student.named_parameters()
+                if p.grad is not None
+            }
+        )
+    assert grads[0] and grads[0].keys() == grads[1].keys()
+    for name in grads[0]:
+        torch.testing.assert_close(grads[0][name], grads[1][name])
+
+
+def test_per_sequence_loss_averages_sequences_not_tokens():
+    unlearner = _v2_unlearner(micro_batch_size=1)
+    batch = _v2_batch()
+    losses = unlearner.train_step(batch)
+    keys = ("input_ids", "attention_mask", "labels")
+    per_sequence = []
+    with torch.no_grad():
+        for row in range(8):
+            if batch["is_forget"][row]:
+                continue
+            width = int(batch["attention_mask"][row].sum())
+            args = [batch[k][row : row + 1, :width] for k in keys]
+            per_sequence.append(unlearner._retain_sequence_loss(*args).item())
+    assert losses["retain_ce"] == pytest.approx(
+        sum(per_sequence) / len(per_sequence), rel=1e-4
+    )
+    assert losses["total"] == pytest.approx(
+        losses["retain_ce"] + 1.5 * losses["forget"]
+    )
+
+
+def _dev_sets(ds):
+    forget = {
+        "input_ids": ds.forget_ids,
+        "attention_mask": ds.forget_mask,
+        "loss_mask": ds.forget_loss_mask,
+    }
+    return {"forget": forget, "dev": forget}
+
+
+def test_dev_curve_and_adapters_saved_at_every_checkpoint(tmp_path):
+    ds = _answer_dataset()
+    loader = create_dataloader(ds, batch_size=8, forget_per_batch=4, num_batches=5)
+    unlearner = _v2_unlearner(
+        micro_batch_size=1, checkpoint_dir=tmp_path, checkpoint_every=2
+    )
+    unlearner.dev_sets = _dev_sets(ds)
+    unlearner.unlearn(loader, epochs=1)
+    curve = json.loads((tmp_path / "dev_curve.json").read_text())
+    assert [p["update"] for p in curve] == [0, 2, 4, 5]  # start, checkpoints, end
+    assert all(p["forget"] < 0 and p["forget"] == p["dev"] for p in curve)
+    assert curve[-1]["forget"] < curve[0]["forget"]  # the forget KL works
+    for update in (0, 2, 4, 5):
+        assert (tmp_path / f"update_{update:04d}").is_dir()
+    # A chosen update's adapters come back exactly
+    final = _adapters(unlearner)
+    unlearner.load_update(2)
+    assert any(not torch.equal(final[n], p) for n, p in _adapters(unlearner).items())
+    unlearner.load_update(5)
+    for name, param in _adapters(unlearner).items():
+        torch.testing.assert_close(param, final[name])
+
+
+def test_fixed_updates_resume_mid_run(tmp_path):
+    def loader():
+        return create_dataloader(
+            _answer_dataset(), batch_size=8, forget_per_batch=4, num_batches=6
+        )
+
+    reference = _v2_unlearner(micro_batch_size=1)
+    reference.unlearn(loader(), epochs=1)
+    crashed = _v2_unlearner(
+        micro_batch_size=1, checkpoint_dir=tmp_path, checkpoint_every=2
+    )
+    _crash_after(crashed, 3)  # checkpoint after batch 2, crash in batch 4
+    with pytest.raises(Crash):
+        crashed.unlearn(loader(), epochs=1)
+    resumed = _v2_unlearner(
+        micro_batch_size=1, checkpoint_dir=tmp_path, checkpoint_every=2
+    )
+    calls = _count_steps(resumed)
+    history = resumed.unlearn(loader(), epochs=1)
+    assert len(calls) == 4 and len(history) == 6
+    expected = _adapters(reference)
+    for name, param in _adapters(resumed).items():
+        torch.testing.assert_close(param, expected[name])
+
+
+@pytest.mark.parametrize(
+    "forget, dev, chosen, met",
+    [
+        # Forget drops 1.0 in total; 90% is first reached at update 120
+        ([-1.0, -1.5, -1.95, -2.0], [-0.5, -0.51, -0.52, -0.6], 120, True),
+        # At 120 dev perplexity is up ~8% (> 5%); at 180 only 2%
+        ([-1.0, -1.5, -1.95, -2.0], [-0.5, -0.51, -0.58, -0.52], 180, True),
+        # The dev condition is never met: largest forget drop - dev drop
+        # (0.4, 0.45, 0.0 at updates 60, 120, 180)
+        ([-1.0, -1.5, -1.95, -2.0], [-0.5, -0.6, -1.0, -1.5], 120, False),
+    ],
+)
+def test_choose_update(forget, dev, chosen, met):
+    curve = [
+        {"update": u, "forget": f, "dev": d}
+        for u, f, d in zip((0, 60, 120, 180), forget, dev, strict=True)
+    ]
+    choice = choose_update(curve)
+    assert (choice["update"], choice["rule_met"]) == (chosen, met)
+    assert len(choice["points"]) == 3
+
+
+def test_choose_update_flags_no_forgetting():
+    curve = [
+        {"update": 0, "forget": -1.0, "dev": -0.5},
+        {"update": 60, "forget": -0.9, "dev": -0.5},
+    ]
+    choice = choose_update(curve)
+    assert not choice["rule_met"] and "never dropped" in choice["reason"]
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a CUDA GPU")
+def test_per_sequence_step_on_the_gpu_reports_peak_memory():
+    # The real check runs in the Kaggle smoke test (the longest pool
+    # sequence on II-Medical-8B); here the chunked path runs on CUDA
+    unlearner = ParameterUnlearner(
+        tiny_qwen2(),
+        default_lora_config(r=4, dropout=0.0),
+        reference_mode="random",
+        device="cuda",
+        micro_batch_size=1,
+        loss_chunk=4,
+    )
+    torch.cuda.reset_peak_memory_stats()
+    losses = unlearner.train_step(_v2_batch())
+    assert torch.cuda.max_memory_allocated() > 0
+    assert all(torch.isfinite(torch.tensor(losses[k])) for k in ("retain_ce", "forget"))

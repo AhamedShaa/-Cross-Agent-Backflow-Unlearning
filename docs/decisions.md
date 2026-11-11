@@ -162,10 +162,10 @@ our choice". Runs and their numbers are in [experiments.md](experiments.md).
 - **Note:** README's table "Key hyperparameters (from the paper)" used to
   list LoRA r/alpha, batch and learning rate. They are our choices and now
   sit in a separate table.
-- **Status:**
-  - learning rate and batch size: done;
-  - epochs: changed (planned): to be replaced by a number of updates
-    chosen on a held-out dev set (see "Fixed training length" below).
+- **Status:** changed for v2 (`kaggle.yaml`): epochs → a fixed number of
+  updates with a dev curve, and batch 2 × accumulation 4 → 8 sequences
+  (4 + 4) per update, one at a time (see the entries below). The v1 values
+  stay in the other configs and in run 1.
 
 ## Compute: Colab → local 4-GPU → Vast.ai → Kaggle
 - **What:**
@@ -192,20 +192,27 @@ our choice". Runs and their numbers are in [experiments.md](experiments.md).
 
 ## Retain targets v1 → v2
 - **What:**
-  - **v1:** `factory.target_answer`, "The answer is X. <option
-    text>\n\n\boxed{X}": no reasoning, CE on the answer tokens only.
-  - **v2:** the original model's own full reasoning answers, complete
-    answers only (not cut off), CE on the answer tokens.
+  - **v1** (`parameter.retain_targets: short`): `factory.target_answer`,
+    "The answer is X. <option text>\n\n\boxed{X}". No reasoning; CE on the
+    answer tokens only.
+  - **v2** (`reasoning`, `kaggle.yaml`): the original model's own pool
+    answer, kept only if complete (`factory.complete_answer`: not cut off,
+    `</think>` closed, a `\boxed{}` after it). Right or wrong. CE on the
+    answer tokens + end of turn.
+  - v1 stays available by config, for the short-retain ablation.
 - **Paper:** not specified by the paper; our choice. Eq. 3 gives
   CE(y, f_θ(x)) for (x, y) ∈ D_R without saying what y looks like (§3.2.2,
-  Alg. 1 line 11).
+  Alg. 1 line 11). Using the model's own answer as y, right or wrong, is
+  not a gold y; we record it as our interpretation.
 - **Why:**
   - the risk was noted when v1 was introduced: "short retain answers
     discourage reasoning" (bcf56e5);
   - run 1 confirmed it.
-- **Evidence:** run 1 SBU: 0% of responses contain `<think>`, the median
-  answer is 16 tokens in the v1 form, and test fell 22 points.
-- **Status:** planned.
+- **Evidence:**
+  - run 1 SBU: 0% of responses contain `<think>`, the median answer is 16
+    tokens in the v1 form, and test fell 22 points;
+  - 85 of run 1's 100 Original forget answers are complete.
+- **Status:** done (v2 implemented). Its run is pending (Run 2).
 
 ## Forget KL tokens v1 → v2
 - **What:**
@@ -213,33 +220,159 @@ our choice". Runs and their numbers are in [experiments.md](experiments.md).
     temperature 2 over every non-padding token of the forget input. That
     input is the chat template, question, options, instruction and
     assistant header; it contains no answer tokens.
-  - **v2:** the input is the question plus the original model's reasoning
-    answer, and the KL covers only the answer tokens.
+  - **v2:** the input is the chat prompt + the original model's pool answer
+    exactly as generated (cut-offs included, no end of turn). The KL covers
+    only the positions that predict an answer token (`data.encode_answers`
+    `loss_mask`); the prompt is masked.
+  - Without pool answers (notebook 08) the v1 input is used.
 - **Paper:**
   - L_KL = E_{x∈D_F}[KL(p_θ ‖ p_θ0)], scaled by λ_F T² (Eq. 3), with
-    p = softmax(z/T) (Eq. 4);
-  - which token positions it covers is not specified by the paper (§3.2.2,
-    Alg. 1 line 12). The choice of positions is ours.
+    p = softmax(z/T) (Eq. 4).
+  - Which token positions it covers is not specified by the paper (§3.2.2,
+    Alg. 1 line 12). Evaluating p(·|x) along the original model's own
+    answer is our choice.
 - **Why:** averaging over every question token pushes the model towards
   uncertainty on medical question text in general, not only on the answers.
   This may hurt test and gen.
 - **Evidence:** not separable in run 1 (masked by the loss of reasoning).
-- **Status:** planned.
+- **Status:** done (implemented). Its run is pending (Run 2).
 
-## Fixed training length and the 2000-question reasoning pool
-- **What now:** an epoch is one pass over the retain set (500 batches) and
-  the forget set is cycled, so training length scales with `retain_size`
-  (run 1: 3 epochs = 1500 steps).
-- **Planned:**
-  - a fixed number of optimizer updates, not tied to the retain size;
-  - retain samples drawn from a 2000-question reasoning pool: the original
-    model's answers, generated once and shared by all seeds and QF sizes;
-  - about 50 pool questions held out as a dev set for choosing the number
-    of updates.
-  - This pool is separate from the paper's 2000-entry memory store (§4.1).
+## Reasoning pool = the memory pool, with a dev set
+- **What:**
+  - the pool is the first `memory.store_size` (2000) MedQA train records,
+    `m_0000`…: the memory pool;
+  - `data.pool_seed` (42) picks a dev set of `data.dev_size` (50), never
+    trained on or reported;
+  - forget and retain are drawn from the other 1950 with the run seed
+    (`factory.make_splits`; with `dev_size` 0 the v1 split is unchanged);
+  - the original model answers the whole pool once with the evaluation
+    settings, sampled with `pool_seed` (`factory.pool_generations`, shared
+    by every run seed and forget size, resumable);
+  - existing answers with the same id and prompt hash are copied in first
+    (`judge.merge_generations`; run 1's 100 Original forget answers). The
+    source files are only read.
+  - The Original evaluation's forget answers are the pool answers.
+- **Paper:** D_F ⊆ M, the forget request is a subset of the raw memories
+  (§3.2.1, the formalization before Eq. 2), and the memory system stores 2000 entries (§4.1). The
+  pool must therefore be the memory pool. The dev set and the pool answers
+  are not specified by the paper; our choice.
+- **Why:**
+  - one set of reasoning answers serves retain targets, forget sequences,
+    the dev curve and the Original forget evaluation;
+  - the forget KL trains on the very answers the Original row is scored on.
+- **Evidence:** [pool_check.md](pool_check.md): the first 2000 records are
+  representative of MedQA train:
+  - answer letters: χ² p = 0.48;
+  - question and option lengths: KS p = 0.77 and 0.69;
+  - no drift with file position.
+- **Status:** done.
+
+## One sequence at a time, chunked logits
+- **What:**
+  - one update = a batch of 8: 4 retain + 4 forget (`batch_size` 8,
+    `forget_per_batch` 4, `gradient_accumulation_steps` 1);
+  - each sequence runs alone (`micro_batch_size` 1). Its loss is computed
+    over chunks of `loss_chunk` (1024) answer positions with
+    `torch.utils.checkpoint`, from the transformer's hidden states, so the
+    full (sequence × vocabulary) logits never exist;
+  - gradient checkpointing stays on;
+  - training sequences up to `parameter.max_length` 4608 (the longest pool
+    answers are ~4.45k tokens). `model.max_length` (448) stays the MIA
+    length, so the eval hash and the shared answers are unchanged.
+- **Paper:** each mini-batch contains both retain and forget samples
+  (§3.2.2, Alg. 1 line 10): kept at the update level (each forward pass
+  holds one sequence).
+  - L_CE = 1/|B_R| Σ CE and L_KL = 1/|B_F| Σ KL (Alg. 1 lines 11-12). We
+    average over the tokens of each sequence, then over the sequences of
+    the update, which matches the per-sample sums. v1 pooled all tokens of
+    a sub-batch.
+  - Batch size and chunking are not specified by the paper; our choice.
+- **Why:** the T4's 15.6 GB cannot hold the logits of a 4.5k-token sequence
+  over a 152k vocabulary for the student and the reference.
+- **Evidence:**
+  - tests: chunked losses equal the full-logit losses, and the chunk size
+    does not change the gradients;
+  - peak memory: the Kaggle smoke test's memory test (longest pool
+    sequence): pending.
+- **Status:** done.
+
+## Fixed training length and the dev curve
+- **What:**
+  - `parameter.max_updates` 375 (run 1's number of updates): one epoch of
+    exactly 375 batches (`MixedBatchSampler` `num_batches`; retain and
+    forget cycled). This does not depend on the retain size;
+  - every `checkpoint_every` (60) updates, at update 0 and at the end, the
+    student's mean per-token log-likelihood of (a) the forget answers and
+    (b) the dev answers is recorded (no generation) in `dev_curve.json`;
+  - each of those updates' adapters is kept (`update_NNNN/`).
 - **Paper:** not specified by the paper; our choice. Alg. 1 has "iterations
-  T_max" without a value.
+  T_max" without a value. Its outer loop repeats memory and parameter
+  unlearning T_max times; our orchestrator runs memory unlearning once and
+  then trains. That existing difference is unchanged.
 - **Why:** the number of updates is chosen on held-out dev data, instead of
   the unjustified 3 epochs, and no longer depends on the retain size.
-- **Evidence:** none yet.
+- **Evidence:** none yet (Run 2).
+- **Status:** done (implemented).
+
+## Checkpoint selection rule (fixed before training)
+- **What:** `trainer.choose_update(curve)`.
+  - Drops are measured from update 0: forget drop(u) = LL_f(0) − LL_f(u);
+    dev drop(u) = LL_d(0) − LL_d(u).
+  - Choose the earliest u > 0 with forget drop(u) ≥ 90% of the largest
+    forget drop, and dev drop(u) ≤ ln(1.05), i.e. dev perplexity up by at
+    most 5%.
+  - If no update meets the dev condition, report it and take the u with
+    the largest forget drop − dev drop. A forget log-likelihood that never
+    drops is reported the same way.
+  - The CHOSEN checkpoint is evaluated, not automatically the final one. It
+    is printed with the curve and saved in the SBU folder
+    (`dev_curve.json`), whose name carries it (`sbu_<run>_u<update>`).
+  - The rule is applied on seed 42. Seeds 123 and 456 use the same number
+    of updates: `parameter.max_updates` and `eval_update` set to seed 42's
+    choice.
+- **Paper:** not specified by the paper; our choice.
+- **Why:**
+  - a rule fixed in advance, so the evaluated checkpoint is not picked by
+    looking at test results;
+  - the dev condition is a perplexity band: the per-token LL of the model's
+    own answers is near zero, so a relative band on LL would be far too
+    narrow.
+- **Evidence:** unit tests (`test_choose_update`); Run 2 pending.
+- **Status:** done (implemented).
+
+## Gate before the full evaluation
+- **What:**
+  - the first `eval.gate_size` (20) dev questions are generated with the
+    evaluated checkpoint (evaluation settings, `gate_generations.jsonl`) and
+    compared with their pool answers;
+  - **pass:** `<think>` share ≥ 80% and a mean length comparable to the
+    original's. Both are reported; the length ratio is judged by us;
+  - accuracy is printed for information only;
+  - on failure the notebook stops before the test set is touched (`gate.json`
+    in the SBU folder).
+- **Paper:** not specified by the paper; our choice.
+- **Why:** the full evaluation costs ~5 h. Run 1's failure (no reasoning)
+  shows on a few dev questions.
+- **Evidence:** Run 2 pending.
+- **Status:** done (implemented).
+
+## Package versions
+- **What:** every stage's `meta.json` records every installed package and
+  its version (`packages`, `importlib.metadata`, i.e. pip freeze). Kaggle
+  installs `requirements-colab.txt` (ranges) on its image.
+- **Paper:** not specified by the paper; our choice.
+- **Why:** run 1's two sessions installed fresh from ranges, and their
+  versions were not recorded.
+- **Status:**
+  - logging: done;
+  - exact `==` pins for Kaggle: planned, from the smoke run's recorded
+    versions (no pin is written without a measured version).
+
+## Scope of v2
+- **What:** v2 needs MCQ pool answers: notebooks 03 (MedQA) and 04
+  (MedMCQA). Not yet adapted:
+  - notebook 05 (MedReason, open answers): its pool cell stops with a
+    message; v1 runs via `OVERRIDES` (`data.dev_size` 0, v1 parameters);
+  - notebook 08 (cross-agent): it has no pool answers, so
+    `retain_targets: reasoning` stops it with a clear error.
 - **Status:** planned.

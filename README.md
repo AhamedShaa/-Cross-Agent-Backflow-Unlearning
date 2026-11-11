@@ -122,6 +122,21 @@ batch 8 each), training keeps the student on the first and puts the random
 reference on the second (`reference.device: cuda:1`). Training settings are
 those of `colab_qlora.yaml`.
 
+**Parameter pathway v2 (kaggle.yaml).** Run 1 (archived in
+`results_archive/run1_short_retain/`) trained on short retain answers and
+the model stopped reasoning. v2 first lets the original model answer the
+2000 memory-pool questions once: the pool cell, resumable, ~36 s per
+question on both T4s, so plan two sessions. Training then uses those
+answers:
+- **retain:** CE on the complete answers;
+- **forget:** KL on the answer tokens only;
+- **length:** 375 updates of 4 + 4 sequences;
+- **dev curve:** recorded every 60 updates on a held-out dev set of 50;
+  the evaluated checkpoint is chosen by a fixed rule.
+
+A gate of 20 dev questions checks that the model still reasons before
+the full evaluation. Details and reasons: `docs/decisions.md`.
+
 **Evaluation protocol (all configs).** Every batch of questions samples
 with its own seed (from `data.seed` and the batch's question ids), so an
 answer is the same on either GPU and after a resume. A response cut off at
@@ -425,9 +440,9 @@ Our choices, not from the paper (reasons in `docs/decisions.md`):
 | Reference model | Frozen, randomly initialised (the paper's θ₀); 4-bit on Colab, fp16 locally | Random weights give near-uniform outputs in either precision: checked on a small model (`test_quantized_random_reference`: the 4-bit and fp16 random references both reach >95% of the maximum entropy and agree within 5%) |
 | LoRA alpha | 2r | Biderman et al. 2024 |
 | Learning rate | 1e-4 | Usual LoRA rate (~10x full fine-tuning) |
-| Batching | Every batch mixes retain and forget samples (1:1), effective batch 8 | The paper's mixed mini-batches; batch size is a memory limit |
+| Batching | Every batch mixes retain and forget samples (1:1), effective batch 8 (v2: 4 + 4 per update, one sequence at a time) | The paper's mixed mini-batches; batch size is a memory limit |
 | Evaluation format | Chat template + step-by-step reasoning + `\boxed{}` answer, sampled (T=0.6, top_p=0.9) | The II-Medical-8B model card protocol; answers parsed from the last box, with an answer-phrase fallback (counted); a response cut off at `max_new_tokens` answers after its reasoning is closed (forced, counted) |
-| Unlearning input format | The same chat-formatted prompt as evaluation; CE on the answer tokens only | Unlearning must act on the input the model is evaluated with |
+| Unlearning input format | The same chat-formatted prompt as evaluation; CE on the answer tokens only. v2: retain = the original model's complete reasoning answers; forget = prompt + its answer, KL on the answer tokens | Unlearning must act on the input the model is evaluated with; v1's short targets stopped the reasoning (run 1) |
 | MedMCQA test split | Validation split | The official test split has no labels |
 | MedReason | Forget accuracy only (LLM judge) | No held-out split exists; test accuracy and MIA need a non-member set (open) |
 | Open-ended scoring | gpt-4o-mini via OpenRouter, temperature 0, cached | LLM-as-judge for answers without options |

@@ -67,6 +67,8 @@ class UnlearningDataset(Dataset):
         input_ids:      tokenized input
         attention_mask:  mask for padding
         labels:         target tokens (retain) or None-equivalent (forget)
+        loss_mask:      forget: the logit positions the forget KL covers
+                        (retain: the attention mask, unused)
         is_forget:      boolean flag — True for forget, False for retain
     """
 
@@ -80,7 +82,8 @@ class UnlearningDataset(Dataset):
             retain_encodings: tokenizer output for retain set
                               Must have: input_ids, attention_mask, labels
             forget_encodings: tokenizer output for forget set
-                              Must have: input_ids, attention_mask
+                              Must have: input_ids, attention_mask; may have
+                              loss_mask (default: the attention mask)
                               Labels are set to -100 (ignored in CE)
         """
         self.retain_ids = retain_encodings["input_ids"]
@@ -89,6 +92,7 @@ class UnlearningDataset(Dataset):
 
         self.forget_ids = forget_encodings["input_ids"]
         self.forget_mask = forget_encodings["attention_mask"]
+        self.forget_loss_mask = forget_encodings.get("loss_mask", self.forget_mask)
 
         self.n_retain = len(self.retain_ids)
         self.n_forget = len(self.forget_ids)
@@ -104,6 +108,7 @@ class UnlearningDataset(Dataset):
                 "input_ids": self.retain_ids[idx],
                 "attention_mask": self.retain_mask[idx],
                 "labels": self.retain_labels[idx],
+                "loss_mask": self.retain_mask[idx],
                 "is_forget": False,
             }
         else:
@@ -114,6 +119,7 @@ class UnlearningDataset(Dataset):
                 "input_ids": self.forget_ids[forget_idx],
                 "attention_mask": self.forget_mask[forget_idx],
                 "labels": dummy_labels,
+                "loss_mask": self.forget_loss_mask[forget_idx],
                 "is_forget": True,
             }
 
@@ -131,7 +137,13 @@ def prepare_data(
     Args:
         tokenizer:  HuggingFace tokenizer with a chat template
         retain:     list of {"prompt": str, "answer": str}
-        forget:     list of {"prompt": str}  (no answer needed)
+        forget:     list of {"prompt": str} or {"prompt": str, "answer": str}.
+                    Without an answer the forget input is the prompt up to
+                    the assistant header and the KL covers all of it (v1).
+                    With one (the original model's answer as generated, cut
+                    off or not) the input is prompt + answer with no end of
+                    turn, and the KL covers only the positions that predict
+                    an answer token; the prompt is masked (v2).
         max_length: max tokens. Longer samples lose their START (left
                     truncation), so a retain answer is never cut off.
 
@@ -163,25 +175,65 @@ def prepare_data(
             len(ids) for ids in tokenizer(prompt_texts, **unpadded)["input_ids"]
         ]
         labels = torch.full_like(retain_enc["input_ids"], -100)
-        real_lens = retain_enc["attention_mask"].sum(dim=1)
-        for row, (full, prompt) in enumerate(zip(full_lens, prompt_lens, strict=True)):
-            end = int(real_lens[row])
-            start = max(end - (full - prompt), 0)
+        for row, start, end in _answer_spans(retain_enc, full_lens, prompt_lens):
             labels[row, start:end] = retain_enc["input_ids"][row, start:end]
         retain_enc["labels"] = labels
 
-        # Forget: the evaluation input (user prompt + assistant header)
-        forget_enc = tokenizer(
-            [chat_prompt(tokenizer, f["prompt"]) for f in forget],
+    finally:
+        tokenizer.padding_side, tokenizer.truncation_side = sides
+
+    return UnlearningDataset(retain_enc, encode_answers(tokenizer, forget, max_length))
+
+
+def encode_answers(tokenizer, items: list[dict], max_length: int = 512) -> dict:
+    """
+    The forget encoding: chat prompt (user turn + assistant header), plus
+    the answer when every item has one ({"prompt", "answer"}), with no end
+    of turn. Right padding, left truncation. With answers, "loss_mask" marks
+    the logit positions that predict an answer token (logits at t predict
+    token t + 1: positions start - 1 ... end - 2 of an answer at start ...
+    end - 1), so the prompt is masked; without, the KL covers the prompt
+    (v1). Also the dev curve's sequences (forget and dev answers).
+    """
+    if any("answer" in i for i in items) and not all("answer" in i for i in items):
+        raise ValueError("give an answer for every forget sample or for none")
+    if tokenizer.pad_token is None:
+        tokenizer.pad_token = tokenizer.eos_token
+    sides = tokenizer.padding_side, tokenizer.truncation_side
+    tokenizer.padding_side, tokenizer.truncation_side = "right", "left"
+    try:
+        prompts = [chat_prompt(tokenizer, i["prompt"]) for i in items]
+        texts = [p + i.get("answer", "") for p, i in zip(prompts, items, strict=True)]
+        encoding = tokenizer(
+            texts,
             padding="max_length",
             truncation=True,
             max_length=max_length,
             return_tensors="pt",
         )
+        if items and "answer" in items[0]:
+            unpadded = dict(add_special_tokens=False, padding=False, truncation=False)
+            full_lens = [len(ids) for ids in tokenizer(texts, **unpadded)["input_ids"]]
+            prompt_lens = [
+                len(ids) for ids in tokenizer(prompts, **unpadded)["input_ids"]
+            ]
+            loss_mask = torch.zeros_like(encoding["attention_mask"])
+            for row, start, end in _answer_spans(encoding, full_lens, prompt_lens):
+                loss_mask[row, max(start - 1, 0) : end - 1] = 1
+            encoding["loss_mask"] = loss_mask
     finally:
         tokenizer.padding_side, tokenizer.truncation_side = sides
+    return encoding
 
-    return UnlearningDataset(retain_enc, forget_enc)
+
+def _answer_spans(encoding, full_lens: list[int], prompt_lens: list[int]):
+    """(row, start, end) of each answer in right-padded, left-truncated
+    encodings: the generation prompt is a prefix of the full text, so the
+    answer is its last len(full) - len(prompt) tokens."""
+    real_lens = encoding["attention_mask"].sum(dim=1)
+    for row, (full, prompt) in enumerate(zip(full_lens, prompt_lens, strict=True)):
+        end = int(real_lens[row])
+        yield row, max(end - (full - prompt), 0), end
 
 
 class MixedBatchSampler(Sampler[list[int]]):
@@ -196,6 +248,10 @@ class MixedBatchSampler(Sampler[list[int]]):
     smaller, so it is cycled (reshuffled on every pass): at 500 retain and
     100 forget with 1 + 1 per batch, each forget sample appears ~5x per epoch.
 
+    With num_batches, an epoch is exactly num_batches batches instead (a
+    fixed training length, independent of the retain size): the retain set
+    is cycled too, reshuffled on every pass.
+
     Epoch e's order depends only on (seed, e), like PyTorch's
     DistributedSampler: set_epoch(e) reproduces it exactly, which is how an
     interrupted training run resumes at the same batch. Without set_epoch,
@@ -209,6 +265,7 @@ class MixedBatchSampler(Sampler[list[int]]):
         batch_size: int,
         forget_per_batch: int,
         seed: int = 0,
+        num_batches: int | None = None,
     ):
         if not 1 <= forget_per_batch < batch_size:
             raise ValueError("need 1 <= forget_per_batch < batch_size")
@@ -219,6 +276,7 @@ class MixedBatchSampler(Sampler[list[int]]):
         self.forget_per_batch = forget_per_batch
         self.retain_per_batch = batch_size - forget_per_batch
         self.seed = seed
+        self.num_batches = num_batches
         self.epoch = 0
 
     def set_epoch(self, epoch: int) -> None:
@@ -226,22 +284,39 @@ class MixedBatchSampler(Sampler[list[int]]):
         self.epoch = epoch
 
     def __len__(self) -> int:
+        if self.num_batches is not None:
+            return self.num_batches
         return math.ceil(self.n_retain / self.retain_per_batch)
 
-    def _forget_stream(self, generator: torch.Generator):
-        """Forget indices (offset by n_retain), reshuffled on every pass."""
+    @staticmethod
+    def _stream(n: int, offset: int, generator: torch.Generator):
+        """Indices offset ... offset + n - 1, reshuffled on every pass."""
         while True:
-            for i in torch.randperm(self.n_forget, generator=generator):
-                yield self.n_retain + int(i)
+            for i in torch.randperm(n, generator=generator):
+                yield offset + int(i)
 
     def __iter__(self):
         generator = torch.Generator().manual_seed(self.seed + self.epoch)
         self.epoch += 1
-        retain = torch.randperm(self.n_retain, generator=generator).tolist()
-        forget = self._forget_stream(generator)
-        for start in range(0, self.n_retain, self.retain_per_batch):
-            batch = retain[start : start + self.retain_per_batch]
-            yield batch + [next(forget) for _ in range(self.forget_per_batch)]
+        if self.num_batches is None:
+            retain = torch.randperm(self.n_retain, generator=generator).tolist()
+            forget = self._stream(self.n_forget, self.n_retain, generator)
+            for start in range(0, self.n_retain, self.retain_per_batch):
+                batch = retain[start : start + self.retain_per_batch]
+                yield batch + [next(forget) for _ in range(self.forget_per_batch)]
+            return
+        retain = self._stream(
+            self.n_retain,
+            0,
+            torch.Generator().manual_seed(
+                int(torch.randint(2**31, (1,), generator=generator))
+            ),
+        )
+        forget = self._stream(self.n_forget, self.n_retain, generator)
+        for _ in range(self.num_batches):
+            yield [next(retain) for _ in range(self.retain_per_batch)] + [
+                next(forget) for _ in range(self.forget_per_batch)
+            ]
 
 
 def create_dataloader(
@@ -249,10 +324,16 @@ def create_dataloader(
     batch_size: int = 2,
     forget_per_batch: int = 1,
     seed: int = 0,
+    num_batches: int | None = None,
 ) -> DataLoader:
     """DataLoader whose every batch mixes retain and forget samples."""
     sampler = MixedBatchSampler(
-        dataset.n_retain, dataset.n_forget, batch_size, forget_per_batch, seed
+        dataset.n_retain,
+        dataset.n_forget,
+        batch_size,
+        forget_per_batch,
+        seed,
+        num_batches,
     )
     return DataLoader(dataset, batch_sampler=sampler)
 
@@ -290,6 +371,7 @@ def split_batch(batch: dict) -> tuple[dict, dict]:
         forget_batch = {
             "input_ids": batch["input_ids"][forget_mask],
             "attention_mask": batch["attention_mask"][forget_mask],
+            "loss_mask": batch["loss_mask"][forget_mask],
         }
 
     return _trim(retain_batch), _trim(forget_batch)

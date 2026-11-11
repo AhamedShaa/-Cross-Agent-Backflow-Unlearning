@@ -169,3 +169,57 @@ def test_set_epoch_reproduces_an_epoch_order():
     assert list(again) == epochs[2]  # resume straight into epoch 2
     again.set_epoch(0)
     assert list(again) == epochs[0]
+
+
+def _v2_dataset(max_length=20):
+    tok = TinyTokenizer()
+    retain = [{"prompt": "what is x", "answer": ANSWER}]
+    # The real generation prompt ends with a newline; the toy one needs a space
+    forget = [
+        {"prompt": "forget me", "answer": " think a b"},  # cut off: no <end>
+        {"prompt": "and me too", "answer": " think c"},
+    ]
+    return prepare_data(tok, retain, forget, max_length=max_length)
+
+
+def test_forget_with_answers_covers_only_the_answer_tokens():
+    ds = _v2_dataset()
+    item = ds[1]  # "<user> forget me <assistant> think a b": answer = tokens 4-6
+    real = int(item["attention_mask"].sum())
+    assert real == 7  # prompt + answer, no end of turn
+    # Logits at 3, 4, 5 predict the answer tokens 4, 5, 6; the prompt
+    # positions 0-2 and the last position (predicts past the end) are masked
+    assert item["loss_mask"].nonzero().flatten().tolist() == [3, 4, 5]
+    assert (item["labels"] == -100).all()
+    retain, forget = split_batch(
+        next(iter(create_dataloader(ds, batch_size=3, forget_per_batch=2)))
+    )
+    assert forget["loss_mask"].shape == forget["input_ids"].shape
+
+
+def test_forget_without_answers_keeps_the_v1_mask():
+    _, ds = _dataset()
+    item = ds[1]
+    assert (item["loss_mask"] == item["attention_mask"]).all()
+
+
+def test_forget_answers_for_all_or_none():
+    tok = TinyTokenizer()
+    forget = [{"prompt": "a", "answer": "b"}, {"prompt": "c"}]
+    with pytest.raises(ValueError, match="every forget sample or for none"):
+        prepare_data(tok, [{"prompt": "q", "answer": "a"}], forget, max_length=8)
+
+
+def test_fixed_number_of_batches_cycles_the_retain_set():
+    sampler = MixedBatchSampler(
+        n_retain=5, n_forget=3, batch_size=8, forget_per_batch=4, num_batches=6
+    )
+    batches = list(sampler)
+    assert len(batches) == len(sampler) == 6  # independent of the retain size
+    for batch in batches:
+        assert sum(i < 5 for i in batch) == 4 and sum(i >= 5 for i in batch) == 4
+    retain = [i for b in batches for i in b if i < 5]
+    assert sorted(retain[:5]) == list(range(5))  # each pass covers the set
+    again = MixedBatchSampler(5, 3, 8, 4, num_batches=6)
+    again.set_epoch(0)
+    assert list(again) == batches  # reproducible, so a run resumes mid-way

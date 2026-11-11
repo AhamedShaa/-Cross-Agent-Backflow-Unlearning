@@ -1,6 +1,7 @@
 import json
 from pathlib import Path
 
+import numpy as np
 import pytest
 import torch
 
@@ -247,6 +248,85 @@ def test_dataloader_from_config():
     assert batch["is_forget"].sum() == 2
 
 
+def _v2_cfg(**parameter):
+    return config_from_dict(
+        {
+            "model": {"max_length": 12},
+            "parameter": {
+                "batch_size": 4,
+                "forget_per_batch": 2,
+                "max_length": 30,
+                "max_updates": 3,
+                "epochs": 1,
+                "gradient_accumulation_steps": 1,
+                **parameter,
+            },
+        }
+    )
+
+
+V2_RETAIN = [
+    {"id": "r0", "question": "what is x", "answer": "y"},
+    {"id": "r1", "question": "what is z", "answer": "w"},
+]
+V2_FORGET = [{"id": "f0", "question": "forget me", "answer": "a"}]
+V2_ANSWERS = {
+    "r0": {"response": " <think> so </think> \\boxed{y}", "cut_off": False},
+    "r1": {"response": " <think> still thinking", "cut_off": True},
+    "f0": {"response": " <think> long", "cut_off": True},
+}
+
+
+def test_v2_dataloader_trains_on_the_pool_answers():
+    loader = factory.build_dataloader(
+        _v2_cfg(retain_targets="reasoning"),
+        TinyTokenizer(),
+        V2_RETAIN,
+        V2_FORGET,
+        V2_ANSWERS,
+    )
+    ds = loader.dataset
+    assert len(loader) == 3  # max_updates x gradient_accumulation_steps
+    assert ds.n_retain == 1  # the cut-off retain answer is left out
+    assert ds.forget_loss_mask.sum() == 2  # the forget answer: " <think> long"
+    assert int(ds.forget_mask.sum()) == 6  # no end of turn after a cut-off
+    assert int((ds.retain_labels != -100).sum()) == 5  # answer (4) + <end>
+
+
+def test_short_retain_targets_keep_v1_retain_with_v2_forget():
+    loader = factory.build_dataloader(
+        _v2_cfg(), TinyTokenizer(), V2_RETAIN, V2_FORGET, V2_ANSWERS
+    )
+    ds = loader.dataset
+    assert ds.n_retain == 2  # target_answer for every retain record
+    assert ds.forget_loss_mask.sum() == 2
+
+
+def test_reasoning_targets_need_the_pool_answers():
+    with pytest.raises(ValueError, match="needs the pool answers"):
+        factory.build_dataloader(
+            _v2_cfg(retain_targets="reasoning"), TinyTokenizer(), V2_RETAIN, V2_FORGET
+        )
+    with pytest.raises(ValueError, match="no pool answer"):
+        factory.build_dataloader(
+            _v2_cfg(), TinyTokenizer(), V2_RETAIN, V2_FORGET, {"r0": V2_ANSWERS["r0"]}
+        )
+
+
+@pytest.mark.parametrize(
+    "response, cut_off, complete",
+    [
+        ("<think> a </think> \\boxed{B}", False, True),
+        ("<think> a \\boxed{B} </think> so B", False, False),  # no final box
+        ("<think> a </think> \\boxed{B}", True, False),
+        ("no reasoning \\boxed{B}", False, False),
+    ],
+)
+def test_complete_answer(response, cut_off, complete):
+    entry = {"response": response, "cut_off": cut_off}
+    assert factory.complete_answer(entry) is complete
+
+
 def test_checkpoint_dir_per_run_settings(tmp_path):
     def folder(**overrides):
         raw = {"parameter": {"checkpoint_dir": str(tmp_path)}}
@@ -405,15 +485,32 @@ def test_kaggle_config_is_colab_with_kaggle_paths():
     for section in saved.values():
         for path in section.values():
             assert path.startswith("/kaggle/working/")
-    # Otherwise the Colab T4 experiment, setting for setting (training
-    # included), using the second T4 for evaluation and the reference
-    second_gpu = {
+    # Otherwise the Colab T4 experiment, setting for setting, using the second
+    # T4 for evaluation and the reference, with the v2 parameter pathway
+    # (reasoning pool, fixed updates, one sequence at a time)
+    second_gpu_v2 = {
         "reference": {"device": "cuda:1"},
         "eval": {"batch_size": 8, "data_parallel": True},
+        "data": {"retain_size": None, "dev_size": 50, "pool_seed": 42},
+        "parameter": {
+            "epochs": 1,
+            "max_updates": 375,
+            "eval_update": "rule",
+            "retain_targets": "reasoning",
+            "batch_size": 8,
+            "forget_per_batch": 4,
+            "gradient_accumulation_steps": 1,
+            "micro_batch_size": 1,
+            "max_length": 4608,
+            "checkpoint_every": 60,
+        },
     }
     colab = apply_overrides(load_config(COLAB), saved)
-    assert apply_overrides(colab, second_gpu) == kaggle
-    assert kaggle.parameter == colab.parameter and kaggle.data == colab.data
+    assert apply_overrides(colab, second_gpu_v2) == kaggle
+    # The same model, LoRA, quantization, memory and loss weights
+    for section in ("model", "lora", "quantization", "memory"):
+        assert getattr(kaggle, section) == getattr(colab, section)
+    assert (kaggle.parameter.lambda_f, kaggle.parameter.temperature) == (1.5, 2.0)
 
 
 def _disks(monkeypatch, tmp_path, devices, free_gb):
@@ -527,6 +624,108 @@ def test_original_test_gen_generations_are_shared_across_runs(tmp_path):
     assert factory.results_dir(cfg, "original") != factory.results_dir(
         other, "original"
     )
+
+
+def _pool_cfg(tmp_path, seed=42, pool_seed=42, qf=5, retain_size=None):
+    return config_from_dict(
+        {
+            "data": {
+                "data_dir": str(tmp_path),
+                "qf": qf,
+                "retain_size": retain_size,
+                "dev_size": 8,
+                "seed": seed,
+                "pool_seed": pool_seed,
+            },
+            "memory": {"store_size": 40},
+            "eval": {"results_dir": str(tmp_path)},
+        }
+    )
+
+
+def test_dev_set_is_fixed_by_the_pool_seed_and_never_split(tmp_path):
+    _write_dataset(tmp_path, "medqa", {"train": 60, "test": 5})
+    splits = factory.make_splits(_pool_cfg(tmp_path))
+    dev = [r["id"] for r in splits.dev]
+    assert len(dev) == 8 and len(set(dev)) == 8
+    # From the memory pool, disjoint from forget and retain, which together
+    # cover the rest of the pool (retain_size null)
+    pool = {r["id"] for r in splits.memory_pool}
+    forget, retain = {r["id"] for r in splits.forget}, {r["id"] for r in splits.retain}
+    assert set(dev) <= pool and not set(dev) & (forget | retain)
+    assert len(forget) == 5 and forget | retain | set(dev) == pool
+    for record, mid in zip(splits.forget, splits.forget_ids, strict=True):
+        assert splits.memory_pool[int(mid[2:])] is record  # forget ⊆ memory
+    # The run seed draws another forget set but the same dev set
+    other = factory.make_splits(_pool_cfg(tmp_path, seed=123))
+    assert [r["id"] for r in other.dev] == dev and other.forget != splits.forget
+    new_pool = factory.make_splits(_pool_cfg(tmp_path, pool_seed=7))
+    assert [r["id"] for r in new_pool.dev] != dev
+
+
+def test_no_dev_set_keeps_the_v1_split(tmp_path):
+    _write_dataset(tmp_path, "medqa", {"train": 60, "test": 5})
+    cfg = config_from_dict(
+        {"data": {"data_dir": str(tmp_path), "qf": 5}, "memory": {"store_size": 40}}
+    )
+    order = np.random.default_rng(42).permutation(40)
+    assert factory.make_splits(cfg).forget_ids == [
+        factory.memory_id(int(i)) for i in order[:5]
+    ]
+    assert factory.make_splits(cfg).dev == []
+
+
+def test_pool_answers_are_shared_by_every_run(tmp_path):
+    def pool(**data):
+        raw = {"eval": {"results_dir": str(tmp_path)}, "data": data}
+        return factory.pool_generations(config_from_dict(raw))
+
+    base = pool()
+    assert base.parents[1] == tmp_path / "pool"
+    # Run seed, forget size, dev size and test set do not change the answers
+    assert base == pool(seed=123) == pool(qf=50) == pool(dev_size=50)
+    assert base == pool(test_seed=7) == pool(test_size=50)
+    assert pool(pool_seed=7) != base  # sampled with the pool seed
+
+
+def test_pool_settings_keep_the_shared_answers_but_not_the_original_folder(tmp_path):
+    def cfg(**data):
+        return config_from_dict({"eval": {"results_dir": str(tmp_path)}, "data": data})
+
+    shared = factory.shared_generations(cfg(), "test")
+    assert factory.shared_generations(cfg(dev_size=50, pool_seed=7), "test") == shared
+    original = factory.results_dir(cfg(), "original")
+    assert factory.results_dir(cfg(dev_size=50), "original") != original
+
+
+def test_fixed_updates_name_the_evaluated_update(tmp_path):
+    cfg = config_from_dict(
+        {
+            "eval": {"results_dir": str(tmp_path)},
+            "parameter": {"max_updates": 375, "epochs": 1},
+        }
+    )
+    assert factory.results_dir(cfg, "sbu", update=120).name.endswith("_u120")
+    with pytest.raises(ValueError, match="evaluated update"):
+        factory.results_dir(cfg, "sbu")
+    # The training length is not part of the run id: a run trains further
+    longer = apply_overrides(cfg, {"parameter": {"max_updates": 500}})
+    assert factory.checkpoint_dir(longer) == factory.checkpoint_dir(cfg)
+
+
+@pytest.mark.parametrize(
+    "overrides, message",
+    [
+        ({"parameter": {"max_updates": 10}}, "needs parameter.epochs: 1"),
+        ({"parameter": {"retain_targets": "gold"}}, "retain_targets"),
+        ({"parameter": {"eval_update": "last"}}, "eval_update"),
+        ({"data": {"dev_size": 1990, "qf": 100}}, "qf \\+ data.dev_size"),
+        ({"parameter": {"micro_batch_size": 0}}, "micro_batch_size"),
+    ],
+)
+def test_v2_settings_are_validated(overrides, message):
+    with pytest.raises(ValueError, match=message):
+        config_from_dict(overrides)
 
 
 def test_results_folder_records_the_resolved_dtype(monkeypatch, tmp_path):
