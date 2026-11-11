@@ -835,31 +835,50 @@ if rows and torch.cuda.is_available():
         print("WARNING: peak above 90% of the GPU: lower eval.batch_size for the "
               "batched evaluation")"""
 
-INSPECT_TRAINING_CELL = """# The training inputs for one forget and one retain sample, exactly as the
+INSPECT_TRAINING_CELL = """# The training inputs for one retain and one forget sample, exactly as the
 # parameter unlearner receives them
-loader = factory.build_dataloader(cfg, tokenizer, splits.retain[:1], splits.forget[:1])
-retain_item, forget_item = loader.dataset[0], loader.dataset[1]
 
 
-def real_ids(item):
-    return item["input_ids"][item["attention_mask"] == 1]
+def show_training_inputs(dataset):
+    retain_item, forget_item = dataset[0], dataset[dataset.n_retain]
+
+    def real_ids(item):
+        return item["input_ids"][item["attention_mask"] == 1]
+
+    forget_ids = real_ids(forget_item)
+    covered = forget_item["loss_mask"][forget_item["attention_mask"] == 1].bool()
+    if covered.all():  # v1: the KL covers the whole prompt
+        print(f"FORGET INPUT ({len(forget_ids)} tokens; must end at the assistant header)")
+        print(tokenizer.decode(forget_ids, skip_special_tokens=False))
+    else:  # v2: prompt + the original model's answer, KL on the answer tokens
+        positions = covered.nonzero().flatten()
+        answer = tokenizer.decode(forget_ids[positions + 1], skip_special_tokens=False)
+        prompt = tokenizer.decode(forget_ids[: int(positions[0]) + 1], skip_special_tokens=False)
+        print(f"FORGET INPUT ({len(forget_ids)} tokens; KL on the {len(positions)} answer tokens)")
+        print(f"Prompt (masked; must end at the assistant header):\\n{prompt}")
+        print(f"Answer start: {answer[:300]!r}")
+        print(f"Answer end:   {answer[-300:]!r}")
+
+    retain_ids = real_ids(retain_item)
+    labelled = retain_item["input_ids"][retain_item["labels"] != -100]
+    print(f"\\nRETAIN CHAT ({len(retain_ids)} tokens)")
+    print(tokenizer.decode(retain_ids, skip_special_tokens=False)[:3000])
+    text = tokenizer.decode(labelled, skip_special_tokens=False)
+    print(f"\\nRETAIN LABELS ({len(labelled)} tokens; must be the answer only)")
+    print(repr(text if len(text) < 600 else f"{text[:300]} ... {text[-300:]}"))
+
+    for name, ids in (("forget", forget_ids), ("retain", retain_ids)):
+        if len(ids) >= factory.training_max_length(cfg):
+            print(f"NOTE: {name} sample truncated at "
+                  f"{factory.training_max_length(cfg)} tokens (its start was cut)")
 
 
-forget_ids = real_ids(forget_item)
-print(f"FORGET INPUT ({len(forget_ids)} tokens; must end at the assistant header)")
-print(tokenizer.decode(forget_ids, skip_special_tokens=False))
-
-retain_ids = real_ids(retain_item)
-labelled = retain_item["input_ids"][retain_item["labels"] != -100]
-print(f"\\nRETAIN CHAT ({len(retain_ids)} tokens)")
-print(tokenizer.decode(retain_ids, skip_special_tokens=False))
-print(f"\\nRETAIN LABELS ({len(labelled)} tokens; must be the answer only)")
-print(repr(tokenizer.decode(labelled, skip_special_tokens=False)))
-
-for name, ids in (("forget", forget_ids), ("retain", retain_ids)):
-    if len(ids) >= cfg.model.max_length:
-        print(f"NOTE: {name} sample truncated at model.max_length={cfg.model.max_length} "
-              "(its start was cut)")"""
+if cfg.data.dev_size:
+    print("v2: the training inputs need the pool answers; they are shown in "
+          "the SBU cell, before training")
+else:
+    loader = factory.build_dataloader(cfg, tokenizer, splits.retain[:1], splits.forget[:1])
+    show_training_inputs(loader.dataset)"""
 
 MEMORY_CELL = """from sbu.parameter.data import format_qa_text
 
@@ -1191,6 +1210,7 @@ print(f"Retain samples: {dataloader.dataset.n_retain} "
       f"({cfg.parameter.retain_targets} targets) | forget: {dataloader.dataset.n_forget} "
       f"| batches: {len(dataloader)}")
 if answers is not None:
+    show_training_inputs(dataloader.dataset)  # the real v2 inputs
     # The dev curve: forget and dev answers' log-likelihood at every checkpoint
     param_unlearner.dev_sets = factory.dev_sets(
         cfg, tokenizer, splits.forget, splits.dev, answers
