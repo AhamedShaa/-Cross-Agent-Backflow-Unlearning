@@ -289,6 +289,24 @@ our choice". Runs and their numbers are in [experiments.md](experiments.md).
   - Batch size and chunking are not specified by the paper; our choice.
 - **Why:** the T4's 15.6 GB cannot hold the logits of a 4.5k-token sequence
   over a 152k vocabulary for the student and the reference.
+- **Attention on the T4** (our choice; not specified by the paper):
+  - **The problem:** the first Kaggle smoke run ran out of memory (OOM)
+    in the memory test. On torch ≥ 2.5, transformers calls sdpa with
+    `enable_gqa=True` whenever the mask is None, i.e. one unpadded sequence.
+    On CUDA only the flash and math kernels support that. The T4 has no
+    flash, so the math kernel materialised 32 heads × L² fp32 scores
+    (1.57 GiB for L ≈ 3.6k).
+  - **The fix:** `factory.no_gqa_attention_without_flash` makes
+    transformers repeat K/V itself on GPUs below sm80, so the
+    memory-efficient kernel runs.
+  - The per-sequence path (training, dev curve, memory test) only allows
+    the flash and memory-efficient kernels: a math fallback fails with
+    PyTorch's reason.
+  - `loss_chunk` 256 (forget peak 2.1 GB vs 3.6 GB at 1024).
+  - `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True` on Kaggle.
+  - **Measured at 8B widths:** one layer, a 4400-token sequence: +2.1 GB
+    over the weights; +25 MB per further layer. Expected T4 peak ≈ 10 GB
+    of 14.6.
 - **Evidence:**
   - tests: chunked losses equal the full-logit losses, and the chunk size
     does not change the gradients;

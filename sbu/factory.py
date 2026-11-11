@@ -100,11 +100,31 @@ def bnb_config(cfg: SBUConfig):
     )
 
 
+def no_gqa_attention_without_flash() -> bool:
+    """
+    On GPUs without flash attention (compute capability < 8.0: the T4),
+    stop transformers from calling sdpa with enable_gqa=True. It does so
+    on torch >= 2.5 whenever the attention mask is None (one unpadded
+    sequence, the v2 training path), and on CUDA only the flash and math
+    kernels support GQA: the T4 then falls back to the math kernel, which
+    materialises heads x L x L scores (1.57 GiB for one ~3.6k-token
+    sequence; the Kaggle OOM). With K/V repeated by transformers instead,
+    sdpa runs the memory-efficient kernel. Returns whether it patched.
+    """
+    if not torch.cuda.is_available() or _has_native_bf16():
+        return False
+    from transformers.integrations import sdpa_attention
+
+    sdpa_attention.use_gqa_in_sdpa = lambda *args, **kwargs: False
+    return True
+
+
 def load_model_and_tokenizer(cfg: SBUConfig, gpu: int = 0):
     """Load the pretrained student model and its tokenizer from the config
     (a 4-bit student without device_map goes on GPU `gpu`)."""
     from transformers import AutoModelForCausalLM, AutoTokenizer
 
+    no_gqa_attention_without_flash()
     tokenizer = AutoTokenizer.from_pretrained(
         cfg.model.name, trust_remote_code=cfg.model.trust_remote_code
     )

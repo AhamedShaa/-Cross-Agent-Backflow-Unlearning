@@ -58,6 +58,7 @@ retraining.
 Paper reference: Section 3.2.2, Algorithm 1 Step B
 """
 
+import contextlib
 import copy
 import json
 import math
@@ -343,7 +344,8 @@ class ParameterUnlearner:
             loss_dict with breakdown for logging (the unscaled loss)
         """
         if self.micro_batch_size == 1:
-            return self._train_step_per_sequence(batch)
+            with self._attention_kernels():
+                return self._train_step_per_sequence(batch)
         retain_batch, forget_batch = split_batch(batch)
 
         # --- Retain forward pass ---
@@ -381,6 +383,18 @@ class ParameterUnlearner:
         return loss_dict
 
     # --- One sequence at a time, chunked logits (micro_batch_size 1) ---
+
+    def _attention_kernels(self):
+        """On CUDA, sdpa may only use the flash or the memory-efficient
+        kernel (forward and the recomputing backward): the math fallback
+        materialises heads x L x L scores, ~5 GB for one long answer on a
+        T4, and now fails at once with PyTorch's reason instead.
+        factory.no_gqa_attention_without_flash keeps the T4 eligible."""
+        if not str(self.device).startswith("cuda"):
+            return contextlib.nullcontext()
+        from torch.nn.attention import SDPBackend, sdpa_kernel
+
+        return sdpa_kernel([SDPBackend.FLASH_ATTENTION, SDPBackend.EFFICIENT_ATTENTION])
 
     @staticmethod
     def _decoder_and_head(model: torch.nn.Module):
@@ -503,21 +517,59 @@ class ParameterUnlearner:
         _, head = self._decoder_and_head(self.student)
         total, count = 0.0, 0
         try:
-            for row in range(len(encoding["input_ids"])):
-                width = int(encoding["attention_mask"][row].sum())
-                ids = encoding["input_ids"][row : row + 1, :width].to(self.device)
-                mask = encoding["attention_mask"][row : row + 1, :width].to(self.device)
-                positions = encoding["loss_mask"][row, :width].nonzero().flatten()
-                positions = positions.to(self.device)
-                hidden = self._hidden(self.student, ids, mask)
-                for chunk in self._chunks(positions):
-                    logp = F.log_softmax(head(hidden[chunk]).float(), dim=-1)
-                    targets = ids[0, chunk + 1]
-                    total += logp.gather(1, targets[:, None]).sum().item()
-                    count += len(chunk)
+            with self._attention_kernels():
+                for row in range(len(encoding["input_ids"])):
+                    width = int(encoding["attention_mask"][row].sum())
+                    ids = encoding["input_ids"][row : row + 1, :width].to(self.device)
+                    mask = encoding["attention_mask"][row : row + 1, :width].to(
+                        self.device
+                    )
+                    positions = encoding["loss_mask"][row, :width].nonzero().flatten()
+                    positions = positions.to(self.device)
+                    hidden = self._hidden(self.student, ids, mask)
+                    for chunk in self._chunks(positions):
+                        logp = F.log_softmax(head(hidden[chunk]).float(), dim=-1)
+                        targets = ids[0, chunk + 1]
+                        total += logp.gather(1, targets[:, None]).sum().item()
+                        count += len(chunk)
         finally:
             self.student.train(was_training)
         return total / max(count, 1)
+
+    def memory_test(self, dataset) -> dict:
+        """One forward + backward, no update, on the longest retain and the
+        longest forget sequence of an UnlearningDataset (micro_batch_size
+        1 path): {"retain_tokens", "forget_tokens", "peak_gb": {device: GB}}."""
+
+        def longest(ids, mask, third):
+            row = int(mask.sum(dim=1).argmax())
+            width = int(mask[row].sum())
+            return [t[row : row + 1, :width] for t in (ids, mask, third)]
+
+        retain = longest(dataset.retain_ids, dataset.retain_mask, dataset.retain_labels)
+        forget = longest(
+            dataset.forget_ids, dataset.forget_mask, dataset.forget_loss_mask
+        )
+        cuda = torch.cuda.is_available()
+        if cuda:
+            for i in range(torch.cuda.device_count()):
+                torch.cuda.reset_peak_memory_stats(i)
+        with self._attention_kernels():
+            self._retain_sequence_loss(*retain).backward()
+            loss, _ = self._forget_sequence_loss(*forget)
+            loss.backward()
+        self.optimizer.zero_grad(set_to_none=True)
+        peaks = {}
+        if cuda:
+            peaks = {
+                f"cuda:{i}": torch.cuda.max_memory_allocated(i) / 1e9
+                for i in range(torch.cuda.device_count())
+            }
+        return {
+            "retain_tokens": retain[0].shape[1],
+            "forget_tokens": forget[0].shape[1],
+            "peak_gb": peaks,
+        }
 
     def _dev_check(self, update: int) -> None:
         """Record the dev curve at `update` and keep its adapters."""

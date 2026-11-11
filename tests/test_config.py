@@ -501,6 +501,7 @@ def test_kaggle_config_is_colab_with_kaggle_paths():
             "forget_per_batch": 4,
             "gradient_accumulation_steps": 1,
             "micro_batch_size": 1,
+            "loss_chunk": 256,
             "max_length": 4608,
             "checkpoint_every": 60,
         },
@@ -749,3 +750,17 @@ def test_no_replicas_without_data_parallel_or_a_second_gpu(monkeypatch):
     monkeypatch.setattr(torch.cuda, "device_count", lambda: 1)
     cfg = config_from_dict({"eval": {"data_parallel": True}})
     assert factory.eval_replicas(cfg, model=None) == []
+
+
+def test_no_gqa_attention_only_on_gpus_without_flash(monkeypatch):
+    from transformers.integrations import sdpa_attention
+
+    original = sdpa_attention.use_gqa_in_sdpa
+    monkeypatch.setattr(sdpa_attention, "use_gqa_in_sdpa", original)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *a: (8, 6))
+    assert not factory.no_gqa_attention_without_flash()  # A100/L4/3090: flash
+    assert sdpa_attention.use_gqa_in_sdpa is original
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *a: (7, 5))
+    assert factory.no_gqa_attention_without_flash()  # T4
+    assert sdpa_attention.use_gqa_in_sdpa(None, torch.zeros(1)) is False

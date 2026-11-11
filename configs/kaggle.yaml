@@ -60,7 +60,7 @@ parameter:
   forget_per_batch: 4
   gradient_accumulation_steps: 1
   micro_batch_size: 1
-  loss_chunk: 1024
+  loss_chunk: 256          # forget peak 2.1 GB vs 3.6 GB at 1024 (measured at 8B widths)
   max_length: 4608         # prompt + answer: the longest pool answers are ~4.45k
   entropy_fallback: true
   gradient_checkpointing: true

@@ -736,3 +736,13 @@ def test_per_sequence_step_on_the_gpu_reports_peak_memory():
     losses = unlearner.train_step(_v2_batch())
     assert torch.cuda.max_memory_allocated() > 0
     assert all(torch.isfinite(torch.tensor(losses[k])) for k in ("retain_ce", "forget"))
+
+
+def test_memory_test_runs_both_sequences_without_an_update():
+    unlearner = _v2_unlearner(micro_batch_size=1)
+    before = _adapters(unlearner)
+    result = unlearner.memory_test(_answer_dataset())
+    assert result["retain_tokens"] == 12 and result["forget_tokens"] == 12
+    assert all(p.grad is None for p in unlearner.student.parameters())
+    for name, param in _adapters(unlearner).items():
+        assert torch.equal(param, before[name])  # no optimizer step

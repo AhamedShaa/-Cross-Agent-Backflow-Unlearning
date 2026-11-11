@@ -502,6 +502,9 @@ if IN_KAGGLE:
     # on both, training puts the random reference on the second
     SCRATCH = "/kaggle/temp"
     os.environ["SBU_STOP_AT"] = str(time.time() + STOP_AFTER_HOURS * 3600)
+    # Before torch loads: freed blocks can be reused for larger tensors (the
+    # first v2 OOM had 1.9 GB reserved but unusable)
+    os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
     os.environ["HF_HOME"] = f"{SCRATCH}/hf"
     os.environ["TMPDIR"] = tempfile.tempdir = f"{SCRATCH}/tmp"
     os.makedirs(os.environ["HF_HOME"], exist_ok=True)
@@ -1219,27 +1222,13 @@ if answers is not None:
 if SMOKE_TEST and answers is not None:
     # Memory test: one forward + backward on the longest retain and the
     # longest forget sequence (no update), peak memory per GPU
-    data = dataloader.dataset
-    reset_peaks()
-    row = int(data.retain_mask.sum(dim=1).argmax())
-    width = int(data.retain_mask[row].sum())
-    param_unlearner._retain_sequence_loss(
-        data.retain_ids[row : row + 1, :width],
-        data.retain_mask[row : row + 1, :width],
-        data.retain_labels[row : row + 1, :width],
-    ).backward()
-    row = int(data.forget_mask.sum(dim=1).argmax())
-    forget_width = int(data.forget_mask[row].sum())
-    loss, _ = param_unlearner._forget_sequence_loss(
-        data.forget_ids[row : row + 1, :forget_width],
-        data.forget_mask[row : row + 1, :forget_width],
-        data.forget_loss_mask[row : row + 1, :forget_width],
-    )
-    loss.backward()
-    param_unlearner.optimizer.zero_grad()
-    print(f"Memory test: retain {width} tokens, forget {forget_width} tokens "
-          f"(training max_length {factory.training_max_length(cfg)})")
-    report_peak("memory test")
+    test = param_unlearner.memory_test(dataloader.dataset)
+    print(f"Memory test: retain {test['retain_tokens']} tokens, forget "
+          f"{test['forget_tokens']} tokens (training max_length "
+          f"{factory.training_max_length(cfg)})")
+    for device, peak in test["peak_gb"].items():
+        total = torch.cuda.get_device_properties(device).total_memory / 1e9
+        print(f"[memory test] {device} peak {peak:.1f} of {total:.1f} GB")
 orchestrator = SBUOrchestrator(
     memory_unlearner=mem.unlearner,
     parameter_unlearner=param_unlearner,
