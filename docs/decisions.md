@@ -241,31 +241,83 @@ our choice". Runs and their numbers are in [experiments.md](experiments.md).
 - **What:**
   - the pool is the first `memory.store_size` (2000) MedQA train records,
     `m_0000`…: the memory pool;
-  - `data.pool_seed` (42) picks a dev set of `data.dev_size` (50), never
-    trained on or reported;
-  - forget and retain are drawn from the other 1950 with the run seed
-    (`factory.make_splits`; with `dev_size` 0 the v1 split is unchanged);
-  - the original model answers the whole pool once with the evaluation
-    settings, sampled with `pool_seed` (`factory.pool_generations`, shared
-    by every run seed and forget size, resumable);
+  - **forget first**, exactly as in v1 (run 1): the first `data.qf` (100)
+    of `default_rng(data.seed)`'s order of the whole pool
+    (`factory.make_splits`). Seed 42's forget set is run 1's: all 100 ids
+    are identical (checked against the archived run 1 answers);
+  - then one `pool_seed` order of the pool without this seed's forget set
+    gives the **dev set** (first `data.dev_size`, 50; never trained on or
+    reported) and then the **retain** candidates (next `data.retain_size`,
+    600);
+  - that order has its own random stream (`SeedSequence([pool_seed,
+    POOL_STREAM])`). With `default_rng(pool_seed)`, pool_seed 42 would
+    repeat seed 42's forget order, and seeds 123/456 would get run 1's
+    forget questions as their dev set;
+  - with `dev_size` 0 the v1 split is unchanged;
+  - the original model answers only the questions a run needs (forget +
+    dev + retain), once, with the evaluation settings, sampled with
+    `pool_seed` (`factory.pool_generations`, one file shared by every run
+    seed and forget size, resumable);
   - existing answers with the same id and prompt hash are copied in first
-    (`judge.merge_generations`; run 1's 100 Original forget answers). The
-    source files are only read.
+    (`judge.merge_generations`; all 100 of run 1's Original forget answers
+    are seed 42's forget answers). The source files are only read.
   - The Original evaluation's forget answers are the pool answers.
 - **Paper:** D_F ⊆ M, the forget request is a subset of the raw memories
   (§3.2.1, the formalization before Eq. 2), and the memory system stores 2000 entries (§4.1). The
-  pool must therefore be the memory pool. The dev set and the pool answers
-  are not specified by the paper; our choice.
+  pool must therefore be the memory pool. The size of D_R is not specified
+  by the paper (Eq. 3, Alg. 1); the retain subset, the dev set and the pool
+  answers are our choice.
 - **Why:**
+  - **forget before dev:** a clean run 1 vs run 2 comparison. Both runs
+    unlearn the same 100 questions, and run 1's Original forget answers are
+    reused as they are. The first v2 order (dev first, then forget from the
+    other 1950) kept only 70 of run 1's forget questions;
+  - **the price:** the dev set now depends on the run seed, but only
+    through that seed's forget set, which it never overlaps. Seeds 123 and
+    456 share 45 of their 50 dev questions with seed 42. The dev curve and
+    the gate of different seeds are therefore on nearly, not exactly, the
+    same questions;
   - one set of reasoning answers serves retain targets, forget sequences,
     the dev curve and the Original forget evaluation;
-  - the forget KL trains on the very answers the Original row is scored on.
+  - the forget KL trains on the very answers the Original row is scored on;
+  - **answering the whole pool is too slow.** The Kaggle smoke run (c8a8ae8)
+    measured 98.3 s per question on both T4s, but with 20 questions the
+    batches were mostly partial. Run 1's full-batch Original evaluation on
+    the same hardware (session 2 log) took 6687 s for 92 test questions,
+    about 73 s per question. 1900 new questions would take ~38.5 h, more
+    than a week's Kaggle quota (~30 GPU h) before any training. The earlier
+    estimate (36 s per question) was wrong;
+  - training needs 375 updates × 4 = 1500 retain draws. 600 candidates
+    give ~470 complete answers (78% complete: smoke 15/20, run 1 85/100),
+    each seen ~3.2 times (v1: 3 epochs).
+- **Shared across seeds, and what that means for the seed variance:**
+  seeds 123 and 456 share 566 and 572 of their 600 retain records with seed
+  42; each seed only drops the records in its own forget set. So mean ± std over seeds
+  measures forget-set sampling, LoRA initialisation, the random reference,
+  batch order and evaluation sampling. It **does not include retain
+  sampling**: a different retain subset could move the results by more
+  than the reported std.
+- **Cost:** seed 42 answers 750 questions, 650 of them new (its 100
+  forget answers come from run 1): ~13.2 h at 73 s. Seeds 123 and 456 add
+  64 new answers each (~1.3 h).
 - **Evidence:** [pool_check.md](pool_check.md): the first 2000 records are
   representative of MedQA train:
   - answer letters: χ² p = 0.48;
   - question and option lengths: KS p = 0.77 and 0.69;
   - no drift with file position.
 - **Status:** done.
+
+## Session plan (Kaggle, 12 h sessions, ~30 GPU h per week)
+- **Seed 42:**
+  - S1: pool, ~11 h of the ~13.2 h;
+  - S2: rest of the pool (~2 h) + training (375 updates; time on a T4
+    with reasoning-length sequences not measured yet);
+  - S3: gate + SBU evaluation. 500 answers that now reason, at ~73 s
+    each ≈ 10 h. Run 1's SBU evaluation was quick only because the model
+    had stopped reasoning.
+- **Seeds 123, 456:** ~1.3 h pool + training + ~10 h evaluation each.
+- **Not specified by the paper; our choice.** The estimates are updated
+  from each session's log.
 
 ## One sequence at a time, chunked logits
 - **What:**
@@ -310,8 +362,9 @@ our choice". Runs and their numbers are in [experiments.md](experiments.md).
 - **Evidence:**
   - tests: chunked losses equal the full-logit losses, and the chunk size
     does not change the gradients;
-  - peak memory: the Kaggle smoke test's memory test (longest pool
-    sequence): pending.
+  - the Kaggle smoke run at c8a8ae8 (T4 x2) ran the memory test and 2
+    training updates on real pool answers with no OOM. The peak values
+    were not copied out yet.
 - **Status:** done.
 
 ## Fixed training length and the dev curve
@@ -369,22 +422,38 @@ our choice". Runs and their numbers are in [experiments.md](experiments.md).
   - on failure the notebook stops before the test set is touched (`gate.json`
     in the SBU folder).
 - **Paper:** not specified by the paper; our choice.
-- **Why:** the full evaluation costs ~5 h. Run 1's failure (no reasoning)
-  shows on a few dev questions.
+- **Why:** the full evaluation of a model that still reasons costs ~10 h
+  (500 answers at ~73 s). Run 1's failure (no reasoning) shows on a few dev
+  questions.
 - **Evidence:** Run 2 pending.
 - **Status:** done (implemented).
 
 ## Package versions
-- **What:** every stage's `meta.json` records every installed package and
-  its version (`packages`, `importlib.metadata`, i.e. pip freeze). Kaggle
-  installs `requirements-colab.txt` (ranges) on its image.
+- **What:**
+  - every stage's `meta.json` records every installed package and its
+    version (`packages`, `importlib.metadata`, i.e. pip freeze);
+  - on Kaggle the setup cell installs `requirements-kaggle.txt`: exact `==`
+    pins, taken from the `packages` of the v2 smoke run at c8a8ae8
+    (2026-11-12). They cover what `sbu` and the notebooks import plus the
+    numerics stack (transformers 4.57.6, tokenizers, accelerate, peft
+    0.21.2, bitsandbytes 0.50.2, datasets, numpy, scipy, scikit-learn, ...).
+    Colab still installs `requirements-colab.txt` (ranges).
+  - **torch is asserted, never installed:** the file's line
+    `# assert torch==2.11.0+cu130` is checked by the setup cell before and
+    after `pip install`. A different torch (a new image, or pip pulling one
+    in for a pinned package) stops the notebook with a clear message.
+    Reinstalling torch would mean a ~2 GB download and a CUDA build that may
+    not match the image's drivers.
 - **Paper:** not specified by the paper; our choice.
-- **Why:** run 1's two sessions installed fresh from ranges, and their
-  versions were not recorded.
-- **Status:**
-  - logging: done;
-  - exact `==` pins for Kaggle: planned, from the smoke run's recorded
-    versions (no pin is written without a measured version).
+- **Why:**
+  - one full run spans several 12 h sessions over weeks: seed 42 alone
+    needs 3 sessions, and three seeds exceed a week's quota. Kaggle updates
+    its image in between, and with ranges two sessions of the same run
+    could train and evaluate with different library versions;
+  - run 1's two sessions installed fresh from ranges, and their versions
+    were not recorded.
+- **Status:** done. Each `meta.json` still records the versions, which
+  shows whether a session matched the pins.
 
 ## Scope of v2
 - **What:** v2 needs MCQ pool answers: notebooks 03 (MedQA) and 04

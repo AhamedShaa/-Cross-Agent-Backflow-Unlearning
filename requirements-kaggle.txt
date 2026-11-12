@@ -1,0 +1,34 @@
+# Kaggle install list: exact versions, installed by the setup cell of the
+# experiment notebooks on Kaggle (Colab keeps requirements-colab.txt).
+# Source: the `packages` recorded in meta.json by the v2 smoke run at
+# c8a8ae8 (Kaggle GPU T4 x2, 2026-11-12). A full run spans several sessions
+# over weeks and Kaggle's image changes, so every session must run the same
+# versions (docs/decisions.md, "Package versions").
+# Pinned: what sbu and the notebooks import, plus the libraries that set the
+# numerics of training and generation. Everything else is the image's.
+#
+# torch (and its triton) is not installed: it is the image's CUDA build. The
+# setup cell checks it before and after pip and stops if it differs:
+# assert torch==2.11.0+cu130
+transformers==4.57.6
+tokenizers==0.22.2
+huggingface_hub==0.36.2
+safetensors==0.8.0
+accelerate==1.15.0
+peft==0.21.2
+bitsandbytes==0.50.2
+datasets==4.8.5
+numpy==2.1.3
+scipy==1.16.3
+scikit-learn==1.6.1
+pandas==2.3.3
+PyYAML==6.0.3
+tqdm==4.67.3
+chromadb==0.5.12
+posthog==5.4.0
+rank-bm25==0.2.2
+openai==1.109.1
+httpx==0.28.1
+python-dotenv==1.2.4
+matplotlib==3.10.0
+networkx==3.7

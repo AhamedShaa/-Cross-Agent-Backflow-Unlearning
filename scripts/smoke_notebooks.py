@@ -34,6 +34,11 @@ ROOT = Path(__file__).resolve().parent.parent
 NOTEBOOKS = ROOT / "notebooks"
 OUT = ROOT / "outputs" / "smoke"
 ANSI = re.compile(r"\x1b\[[0-9;]*m")  # colours in tracebacks
+# The pool cell's first lines (an earlier check cell also starts with
+# "import time / from sbu.eval import")
+POOL_CELL_START = (
+    "import time\n\nfrom sbu.eval import generate_answers, load_generations"
+)
 
 FAKE_POOL_CELL = """# smoke_notebooks.py: complete fake pool answers (a tiny model never
 # writes one), so the v2 training path has retain targets
@@ -113,16 +118,14 @@ def main() -> int:
     shutil.rmtree(OUT / "checkpoints", ignore_errors=True)
     name = "03_medqa_experiments.ipynb"
     nb = nbformat.read(NOTEBOOKS / name, as_version=4)
-    nb.cells = nb.cells[: _cell_index(nb, "import time\n\nfrom sbu.eval import") + 1]
+    nb.cells = nb.cells[: _cell_index(nb, POOL_CELL_START) + 1]
     results.append(_run(name, nb, "pool"))
 
     # 3. MedReason stops in the pool cell with its message (needs its data)
     name = "05_medreason_experiments.ipynb"
     if (ROOT / "data" / "medreason").exists():
         nb = nbformat.read(NOTEBOOKS / name, as_version=4)
-        nb.cells = nb.cells[
-            : _cell_index(nb, "import time\n\nfrom sbu.eval import") + 1
-        ]
+        nb.cells = nb.cells[: _cell_index(nb, POOL_CELL_START) + 1]
         expected = "The v2 pool needs MCQ answers"
         results.append(_run(name, nb, "pool", expect_error=expected))
     else:

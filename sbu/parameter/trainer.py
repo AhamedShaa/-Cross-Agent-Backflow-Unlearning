@@ -141,7 +141,10 @@ def choose_update(
     why = (
         "the forget log-likelihood never dropped"
         if total <= 0
-        else f"no update kept dev perplexity within x{DEV_PERPLEXITY_RISE}"
+        else (
+            f"no update had both >= {FORGET_DROP_SHARE:.0%} of the forget drop "
+            f"and dev perplexity within x{DEV_PERPLEXITY_RISE}"
+        )
     )
     return {
         "update": best["update"],

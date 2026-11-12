@@ -23,8 +23,10 @@ the Kaggle log). Design choices behind them are in
 - **Reference:** random θ₀, 4-bit, on `cuda:1`.
 - **Loss:** λ_F 1.5, T 2.0, entropy fallback on.
 - **Training:** learning rate 1e-4, 3 epochs, batch 2 (1 retain + 1 forget),
-  gradient accumulation 4 (effective batch 8). 1500 steps (500 batches per
-  epoch: one pass over the retain set).
+  gradient accumulation 4 (effective batch 8): **375 optimizer updates**
+  (1500 micro-batches; 500 per epoch, one pass over the retain set).
+  `training.json` calls the 1500 micro-batches "steps". v2's `max_updates`
+  375 counts optimizer updates.
 - **Data:** forget 100, retain 500, test 200 (MedQA test), gen 200 (MedMCQA
   validation). Test and gen are drawn with `test_seed` 42; the run seed is 42.
 - **Retain target** (`factory.target_answer`):
@@ -53,6 +55,11 @@ forget n = 100, test n = 200, gen n = 200.
 - Test answers that flipped: 50 from right to wrong, 6 from wrong to right.
 - **Training loss** (epoch averages): 7.48, 5.85, 5.86. Final loss 6.20
   (`training.json`).
+- **Training time:** 5263 s (~88 min) for the 375 updates on the T4s, from
+  the Kaggle log: "[SBU] Step B: Parameter Unlearning" at 21639.6 s to
+  "[SBU] Unlearning complete." at 26903.4 s. That covers building the
+  random reference and the 3 epochs. Run 1's sequences were short (≤ 448
+  tokens), so this does not predict v2's training time.
 - **Memory pathway:**
   - forget IDs missing from memory: 0;
   - forgotten memories returned by retrieval: 0;
@@ -84,21 +91,37 @@ generations (`diagnostics.txt`). Counts match `metrics.json`.
 ### Finding
 Forgetting is **not selective**:
 - Forget fell 25 points, but test fell 22 and gen 13.5.
-- The cause is the retain loss: it trains on short answers without
-  reasoning, so the model stopped reasoning on every question. SBU's 0%
-  `<think>` and 16-token answers show this.
+- The main cause is the retain loss; a contribution from the forget KL
+  at the assistant-header position can't be ruled out. The retain loss
+  trains on short answers without reasoning, and the model stopped
+  reasoning on every question. SBU's 0% `<think>` and 16-token answers
+  show this.
 - So the accuracy drop measures how well the model does *without reasoning*
   on all three sets. It does not measure targeted forgetting.
 - The effect of the forget KL over all prompt tokens can't be separated
   from this run.
 
 Other points:
-- **MIA:** the Original is already at AUC 0.49. II-Medical-8B was trained on
-  decontaminated, MedQA-derived synthetic data (bcf56e5), so this MIA can't
-  show unlearning success. The move to 0.53 means the forget set's loss now
-  differs slightly from the test set's.
+- **MIA:** the Original is already at AUC 0.49, so this MIA can't show
+  unlearning success. The move to 0.53 means the forget set's loss now
+  differs slightly from the test set's. Possible reason, from the
+  [II-Medical-8B model card](https://huggingface.co/Intelligent-Internet/II-Medical-8B):
+  - its training data includes 10,000 MedQA-derived synthetic QA samples
+    (section "IV. Dataset Curation", "2. Synthetic Medical QA Data with
+    QwQ");
+  - its pipeline is "decontaminated with the evaluation datasets" (10-gram
+    matching, then s1k fuzzy matching at 90%; section "IV. Dataset
+    Curation", "Data Decontamination").
+  - **Unverified:** the card does not say which evaluation datasets, or
+    whether MedQA test was among them. So "MedQA test was decontaminated"
+    and "our forget questions (MedQA train) were seen in training" are not
+    established, and the link to the 0.49 AUC is a hypothesis.
 - **Evaluation path:** it uses no memory retrieval, so these numbers
   measure the parameter pathway only.
+- **Limits:**
+  - library versions were not recorded for Run 1 (both sessions installed
+    `requirements-colab.txt` ranges; the `packages` record came later);
+  - the ablation is a single seed (42), with no seed variance.
 
 **Status:** kept as the short-retain ablation. Seeds 123 and 456 are on hold
 until retain targets v2 ([decisions.md](decisions.md#retain-targets-v1--v2)).

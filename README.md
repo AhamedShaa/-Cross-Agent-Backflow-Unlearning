@@ -125,8 +125,9 @@ those of `colab_qlora.yaml`.
 **Parameter pathway v2 (kaggle.yaml).** Run 1 (archived in
 `results_archive/run1_short_retain/`) trained on short retain answers and
 the model stopped reasoning. v2 first lets the original model answer the
-2000 memory-pool questions once: the pool cell, resumable, ~36 s per
-question on both T4s, so plan two sessions. Training then uses those
+memory-pool questions a run needs once (forget, dev and 600 retain
+candidates shared by every seed): the pool cell, resumable, ~73 s per
+question on both T4s, ~13 h for seed 42. Training then uses those
 answers:
 - **retain:** CE on the complete answers;
 - **forget:** KL on the answer tokens only;
@@ -182,7 +183,8 @@ before anything imports Hugging Face,
 prints the disks, reads the secrets, copies previous outputs back
 (`RESUME_FROM`, below), clones the repo into `/kaggle/temp/sbu-project`
 with the token (sent per command, never printed or written to disk),
-installs `requirements-colab.txt` and `pip install -e . --no-deps`. The
+installs `requirements-kaggle.txt` (exact pins, so every session of a run
+has the same versions) and `pip install -e . --no-deps`. The
 next cells print `Environment: detected Kaggle | config:
 ../configs/kaggle.yaml`, both GPUs, the `Disk OK` lines, and download
 the datasets the notebook needs into the repo's `data/`.

@@ -720,6 +720,19 @@ def test_choose_update_flags_no_forgetting():
     assert not choice["rule_met"] and "never dropped" in choice["reason"]
 
 
+def test_choose_update_names_both_conditions_when_the_rule_fails():
+    # Update 60 keeps dev within x1.05 but has only half the forget drop;
+    # update 120 has the whole drop but dev x1.11: neither has both
+    curve = [
+        {"update": 0, "forget": -0.30, "dev": -0.34},
+        {"update": 60, "forget": -0.34, "dev": -0.375},
+        {"update": 120, "forget": -0.39, "dev": -0.425},
+    ]
+    choice = choose_update(curve)
+    assert not choice["rule_met"]
+    assert "no update had both >= 90% of the forget drop" in choice["reason"]
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a CUDA GPU")
 def test_per_sequence_step_on_the_gpu_reports_peak_memory():
     # The real check runs in the Kaggle smoke test (the longest pool

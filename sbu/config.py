@@ -291,6 +291,16 @@ class SBUConfig:
             errors.append("data.dev_size must be >= 0")
         if self.data.qf + self.data.dev_size >= self.memory.store_size:
             errors.append("data.qf + data.dev_size must be < memory.store_size")
+        elif (
+            self.data.dev_size
+            and self.data.retain_size is not None
+            and self.data.qf + self.data.dev_size + self.data.retain_size
+            > self.memory.store_size
+        ):
+            errors.append(
+                "data.qf + data.dev_size + data.retain_size must be <= "
+                "memory.store_size"
+            )
         if self.parameter.lambda_f < 0:
             errors.append("parameter.lambda_f must be >= 0")
         if self.memory.semantic_weight < 0 or self.memory.keyword_weight < 0:

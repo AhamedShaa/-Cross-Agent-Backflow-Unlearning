@@ -84,7 +84,10 @@ data:
   dataset: "medqa"         # each notebook sets its own dataset
   data_dir: "data"
   qf: 100                  # forget-set size (paper: 100 and 1000)
-  retain_size: null        # every remaining pool record with a complete answer
+  # Pool records answered as retain candidates (complete answers train):
+  # the same records for every run seed (pool_seed order minus the forget
+  # set). The full pool would take ~38 h to answer (docs/decisions.md)
+  retain_size: 600
   dev_size: 50             # pool records held out for the dev curve and the gate
   pool_seed: 42            # picks the dev set and samples the pool answers
   test_size: 200           # reasoning evaluation is slow: ~300 questions per evaluation

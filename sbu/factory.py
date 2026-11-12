@@ -670,13 +670,23 @@ def _sample(records: list[dict], n: int, seed: int) -> list[dict]:
     return [records[i] for i in sorted(keep)]
 
 
+# Second SeedSequence word for the v2 pool order (dev, retain), so it is not
+# the forget order of a run seed equal to pool_seed
+POOL_STREAM = 1
+
+
 def make_splits(cfg: SBUConfig) -> Splits:
     """
     Forget/retain splits drawn from the memory pool (the first
     memory.store_size training records), so every forget record has a
-    memory ID. First data.dev_size pool records are set aside as the dev set
-    with data.pool_seed (the same for every run seed); forget and retain are
-    drawn from the rest with data.seed. The test split is a sample of
+    memory ID. Forget is drawn first with data.seed from the whole pool, as
+    in v1, so a seed's forget set does not depend on the dev set. Without a
+    dev set (v1) retain is the rest of that order. With one (v2), a
+    data.pool_seed order of the pool minus this seed's forget set gives the
+    data.dev_size dev records, then the data.retain_size retain records:
+    dev never overlaps the seed's forget set, and every run seed shares
+    nearly all of its dev and retain records and their pool answers. The
+    test split is a sample of
     data.test_size records from the dataset's labelled held-out split, drawn
     with data.test_seed (the same for every run seed).
     """
@@ -688,12 +698,23 @@ def make_splits(cfg: SBUConfig) -> Splits:
             f"be < memory pool size {len(pool)}"
         )
 
-    dev_idx = np.random.default_rng(cfg.data.pool_seed).permutation(len(pool))
-    dev_idx = dev_idx[: cfg.data.dev_size]
-    rest = np.setdiff1d(np.arange(len(pool)), dev_idx)  # pool order
-    order = rest[np.random.default_rng(cfg.data.seed).permutation(len(rest))]
+    # Forget first, exactly as v1 (run 1): the same seed gives the same forget
+    # set with or without a dev set
+    order = np.random.default_rng(cfg.data.seed).permutation(len(pool))
     forget_idx = order[: cfg.data.qf]
-    retain_idx = order[cfg.data.qf :][: cfg.data.retain_size]
+    if cfg.data.dev_size:
+        # v2: one pool_seed order without this seed's forget set: dev, then
+        # retain. Every seed shares nearly all of both (and their answers)
+        # Its own stream: default_rng(pool_seed) would repeat the forget
+        # order of the run seed with the same value (42)
+        pool_rng = np.random.default_rng([cfg.data.pool_seed, POOL_STREAM])
+        shared = pool_rng.permutation(len(pool))
+        shared = shared[~np.isin(shared, forget_idx)]
+        dev_idx = shared[: cfg.data.dev_size]
+        retain_idx = shared[cfg.data.dev_size :][: cfg.data.retain_size]
+    else:
+        dev_idx = order[:0]
+        retain_idx = order[cfg.data.qf :][: cfg.data.retain_size]
 
     test_split = TEST_SPLITS[cfg.data.dataset]
     test = (

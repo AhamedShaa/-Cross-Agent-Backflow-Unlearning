@@ -536,13 +536,34 @@ if IN_COLAB or IN_KAGGLE:
     else:
         print("Cloning the repo...", flush=True)
         git("clone", "__REPO_URL__", repo)
-    # Keeps Colab's own torch/numpy; installs only the missing packages
-    print("Installing packages (1-3 min on a fresh runtime)...", flush=True)
+    # Kaggle: exact versions (a run spans sessions over weeks; the image
+    # changes). Colab: ranges that keep Colab's own torch/numpy
+    requirements = "requirements-kaggle.txt" if IN_KAGGLE else "requirements-colab.txt"
+    # torch is never installed: the image's build must be the asserted one
+    # ("# assert torch==..." in the requirements file), before and after pip
+    asserted = [line[len("# assert "):].strip().split("==")
+                for line in open(f"{repo}/{requirements}", encoding="utf-8")
+                if line.startswith("# assert ")]
+
+    def check_asserted(when):
+        from importlib.metadata import version
+
+        for name, wanted in asserted:
+            if version(name) != wanted:
+                raise RuntimeError(
+                    f"{name} {version(name)} {when}, but {requirements} asserts "
+                    f"{wanted}: Kaggle's image changed. Pick the pinned "
+                    "environment (Notebook options -> Environment) or re-pin "
+                    "from a new smoke run's meta.json (docs/decisions.md)")
+
+    check_asserted("on this image")
+    print(f"Installing {requirements} (1-3 min on a fresh runtime)...", flush=True)
     subprocess.run(
         [sys.executable, "-m", "pip", "install", "-q", "-r",
-         f"{repo}/requirements-colab.txt"],
+         f"{repo}/{requirements}"],
         check=True,
     )
+    check_asserted("after pip install")
     subprocess.run(
         [sys.executable, "-m", "pip", "install", "-q", "-e", repo, "--no-deps"],
         check=True,
@@ -676,7 +697,7 @@ if SMOKE_TEST:
     if cfg.data.dev_size:  # v2: pool of 20 answers, dev 4, 2 updates, gate 4
         cfg = apply_overrides(cfg, {
             "memory": {"store_size": 20},
-            "data": {"qf": 5, "dev_size": 4, "test_size": test_size},
+            "data": {"qf": 5, "dev_size": 4, "retain_size": None, "test_size": test_size},
             "parameter": {"max_updates": 2, "checkpoint_every": 1},
             "eval": {"gate_size": 4},
         })
@@ -1288,10 +1309,12 @@ if torch.cuda.is_available():
 
 POOL_MD = """### The reasoning pool (v2: `data.dev_size` > 0)
 
-The original model answers every memory-pool question once, with the
-evaluation settings, sampled with `data.pool_seed`. One pool serves every
-run seed and forget size (`factory.pool_generations`, resumable per batch,
-both GPUs). The answers are:
+The original model answers the pool questions this run needs once: its
+forget set, the dev set and the `data.retain_size` retain candidates (the
+same for every run seed), with the evaluation settings, sampled with
+`data.pool_seed`. One answer file serves every run seed and forget size
+(`factory.pool_generations`, resumable per batch, both GPUs): a later seed
+only adds its own forget answers. The answers are:
 - the retain targets: complete answers only, right or wrong;
 - the forget sequences: the KL covers only the answer tokens;
 - the dev curve's answers;
@@ -1320,15 +1343,22 @@ else:
             "The v2 pool needs MCQ answers (MedQA, MedMCQA); for MedReason use "
             'OVERRIDES = {"data": {"dev_size": 0}, "parameter": {...v1...}}'
         )
-    pool_ids = [r["id"] for r in splits.memory_pool]
+    # Only what training needs: forget, dev, retain candidates (the full
+    # pool would take ~38 h on the T4s)
+    pool_records = splits.forget + splits.dev + splits.retain
+    pool_ids = [r["id"] for r in pool_records]
     copied = merge_generations([s for s in POOL_SOURCES if os.path.exists(s)], POOL, pool_ids)
-    before = len(load_generations(POOL))
-    print(f"Pool: {POOL} ({before}/{len(pool_ids)} answered, {copied} copied from earlier runs)")
+    existing = load_generations(POOL)
+    before = len(existing)
+    answered = sum(i in existing for i in pool_ids)
+    print(f"Pool: {POOL}: {answered}/{len(pool_ids)} needed answered "
+          f"({len(splits.forget)} forget + {len(splits.dev)} dev + "
+          f"{len(splits.retain)} retain; {copied} copied from earlier runs)")
     REPLICAS = factory.eval_replicas(cfg, model)
     started = time.monotonic()
     try:
         generate_answers(
-            model, tokenizer, [factory.user_prompt(r) for r in splits.memory_pool],
+            model, tokenizer, [factory.user_prompt(r) for r in pool_records],
             max_new_tokens=cfg.eval.max_new_tokens,
             batch_size=cfg.eval.batch_size,
             temperature=cfg.eval.temperature,

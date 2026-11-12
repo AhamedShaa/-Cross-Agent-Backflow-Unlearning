@@ -491,7 +491,7 @@ def test_kaggle_config_is_colab_with_kaggle_paths():
     second_gpu_v2 = {
         "reference": {"device": "cuda:1"},
         "eval": {"batch_size": 8, "data_parallel": True},
-        "data": {"retain_size": None, "dev_size": 50, "pool_seed": 42},
+        "data": {"retain_size": 600, "dev_size": 50, "pool_seed": 42},
         "parameter": {
             "epochs": 1,
             "max_updates": 375,
@@ -644,7 +644,24 @@ def _pool_cfg(tmp_path, seed=42, pool_seed=42, qf=5, retain_size=None):
     )
 
 
-def test_dev_set_is_fixed_by_the_pool_seed_and_never_split(tmp_path):
+def test_v2_forget_set_is_the_v1_forget_set(tmp_path):
+    # Forget is drawn first, as in v1 (run 1): adding a dev set does not
+    # change a seed's forget set
+    _write_dataset(tmp_path, "medqa", {"train": 60, "test": 5})
+    for seed in (42, 123):
+        v1 = factory.make_splits(
+            config_from_dict(
+                {
+                    "data": {"data_dir": str(tmp_path), "qf": 5, "seed": seed},
+                    "memory": {"store_size": 40},
+                }
+            )
+        )
+        v2 = factory.make_splits(_pool_cfg(tmp_path, seed=seed))
+        assert v2.forget_ids == v1.forget_ids
+
+
+def test_dev_set_comes_from_the_pool_seed_and_never_meets_the_forget_set(tmp_path):
     _write_dataset(tmp_path, "medqa", {"train": 60, "test": 5})
     splits = factory.make_splits(_pool_cfg(tmp_path))
     dev = [r["id"] for r in splits.dev]
@@ -657,11 +674,56 @@ def test_dev_set_is_fixed_by_the_pool_seed_and_never_split(tmp_path):
     assert len(forget) == 5 and forget | retain | set(dev) == pool
     for record, mid in zip(splits.forget, splits.forget_ids, strict=True):
         assert splits.memory_pool[int(mid[2:])] is record  # forget ⊆ memory
-    # The run seed draws another forget set but the same dev set
-    other = factory.make_splits(_pool_cfg(tmp_path, seed=123))
-    assert [r["id"] for r in other.dev] == dev and other.forget != splits.forget
+    # Dev = the first dev_size of one pool_seed order without the seed's
+    # forget set: it depends on the seed only through that forget set
+    order = _shared_order(tmp_path)
+    for seed in (42, 123, 456):
+        other = factory.make_splits(_pool_cfg(tmp_path, seed=seed))
+        forget = {r["id"] for r in other.forget}
+        assert [r["id"] for r in other.dev] == [i for i in order if i not in forget][:8]
+        assert not forget & {r["id"] for r in other.dev}
     new_pool = factory.make_splits(_pool_cfg(tmp_path, pool_seed=7))
     assert [r["id"] for r in new_pool.dev] != dev
+
+
+def test_pool_order_is_not_the_forget_order_of_the_same_seed(tmp_path):
+    # default_rng(42) would give the pool order of pool_seed 42 the forget
+    # order of seed 42: another seed's dev set would be seed 42's forget set
+    _write_dataset(tmp_path, "medqa", {"train": 60, "test": 5})
+    seed42 = factory.make_splits(_pool_cfg(tmp_path, seed=42))
+    seed123 = factory.make_splits(_pool_cfg(tmp_path, seed=123))
+    forget42 = {r["id"] for r in seed42.forget}
+    assert not forget42 >= {r["id"] for r in seed123.dev[:5]}
+    assert _shared_order(tmp_path)[:5] != [r["id"] for r in seed42.forget]
+
+
+def test_retain_subset_is_shared_by_every_run_seed(tmp_path):
+    # v2 answers only the retain records it trains on: the same ones for
+    # every run seed (pool_seed order), minus that seed's forget set
+    _write_dataset(tmp_path, "medqa", {"train": 60, "test": 5})
+    runs = [
+        factory.make_splits(_pool_cfg(tmp_path, seed=s, retain_size=12))
+        for s in (42, 123, 456)
+    ]
+    order = _shared_order(tmp_path)
+    for splits in runs:
+        forget = {r["id"] for r in splits.forget}
+        retain = [r["id"] for r in splits.retain]
+        dev = {r["id"] for r in splits.dev}
+        assert len(retain) == 12 == len(set(retain))
+        assert not (set(retain) & forget) and not (set(retain) & dev)
+        # After the dev records in the same order
+        assert retain == [i for i in order if i not in forget][8:20]
+    # A new pool seed draws other retain candidates
+    other = factory.make_splits(_pool_cfg(tmp_path, pool_seed=7, retain_size=12))
+    assert [r["id"] for r in other.retain] != [r["id"] for r in runs[0].retain]
+
+
+def _shared_order(tmp_path, pool_seed=42):
+    """The v2 pool order (pool_seed, own stream), rebuilt independently."""
+    ids = [r["id"] for r in factory.make_splits(_pool_cfg(tmp_path)).memory_pool]
+    rng = np.random.default_rng([pool_seed, factory.POOL_STREAM])
+    return [ids[j] for j in rng.permutation(len(ids))]
 
 
 def test_no_dev_set_keeps_the_v1_split(tmp_path):
@@ -721,6 +783,10 @@ def test_fixed_updates_name_the_evaluated_update(tmp_path):
         ({"parameter": {"retain_targets": "gold"}}, "retain_targets"),
         ({"parameter": {"eval_update": "last"}}, "eval_update"),
         ({"data": {"dev_size": 1990, "qf": 100}}, "qf \\+ data.dev_size"),
+        (
+            {"data": {"dev_size": 50, "qf": 100, "retain_size": 1900}},
+            "data.retain_size must be <=",
+        ),
         ({"parameter": {"micro_batch_size": 0}}, "micro_batch_size"),
     ],
 )

@@ -47,7 +47,7 @@ class _Splits:
 def test_inspect_cell_waits_for_the_pool_under_v2(monkeypatch, capsys):
     cfg = config_from_dict(
         {
-            "data": {"dev_size": 4, "qf": 5},
+            "data": {"dev_size": 4, "qf": 5, "retain_size": None},
             "parameter": {"retain_targets": "reasoning"},
             "memory": {"store_size": 20},
         }
@@ -80,3 +80,18 @@ def test_inspect_cell_shows_the_v1_inputs(capsys):
     cfg = config_from_dict({"model": {"max_length": 12}})
     _, out = _run_inspect(cfg, _Splits, capsys)
     assert "must end at the assistant header" in out and "RETAIN LABELS" in out
+
+
+def test_kaggle_requirements_assert_torch_instead_of_installing_it():
+    root = Path(__file__).resolve().parent.parent
+    lines = (root / "requirements-kaggle.txt").read_text(encoding="utf-8").splitlines()
+    pins = [line for line in lines if line and not line.startswith("#")]
+    # Every installed package has an exact version; torch is never installed
+    assert pins and all("==" in line for line in pins)
+    assert not any(line.split("==")[0] in ("torch", "triton") for line in pins)
+    asserted = [line for line in lines if line.startswith("# assert ")]
+    assert asserted == ["# assert torch==2.11.0+cu130"]
+    setup = (root / "notebooks" / "03_medqa_experiments.ipynb").read_text(
+        encoding="utf-8"
+    )
+    assert "requirements-kaggle.txt" in setup and "check_asserted" in setup
