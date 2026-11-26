@@ -16,7 +16,7 @@ Meets Machine Unlearning", arXiv:2602.17692 v1. The local copy is
 | Training method | Not specified: θ is updated by gradient descent; no LoRA/QLoRA for SBU (LoRA only in the baselines Sequential LoRA and Adapter Merging, §4.1) | §3.2.2, Alg. 1 line 13 | QLoRA, r 16 |
 | Objective | L_weight = L_CE^{D_R} + λ_F T² L_KL^{D_F} | Eq. 3 | Same (`losses.combined_loss`) |
 | Retain CE target y | CE(y, f_θ(x)) for (x, y) ∈ D_R; the format of y is not specified | Eq. 3, Alg. 1 line 11 | v1: "The answer is X. text \boxed{X}"; v2: the original model's complete pool answer |
-| Forget KL positions | E_{x∈D_F}[KL(p_θ ‖ p_θ0)]; which tokens or positions is not specified | Eq. 3, Alg. 1 line 12 | v1: all non-padding prompt tokens; v2: the answer tokens of the original model's answer |
+| Forget KL positions | E_{x∈D_F}[KL(p_θ ‖ p_θ0)]; which tokens or positions is not specified | Eq. 3, Alg. 1 line 12 | v1: all non-padding prompt tokens; v2: the answer tokens of the original model's answer; v3: only the answer content after `</think>` (box letter, chosen option text, "(X)"), our reading of one p(·∣x) per input x |
 | Temperature | p = softmax(z / T) for student and reference | Eq. 4 | Same |
 | λ_F, T values | λ_F = 1.5, T = 2.0, with entropy fallback, are optimal (34 configurations on MedMCQA) | §4.3 "Hyperparameter sensitivity" | 1.5, 2.0, fallback on |
 | Entropy fallback | Named as critical; its exact rule is not specified | §4.3 | A non-finite KL is replaced by −H(p_θ) |

@@ -259,3 +259,40 @@ def test_evaluate_mcq_forces_cut_offs_and_reads_them_from_the_cache(
     )
     assert (seen["seed"], seen["replicas"]) == (5, ["copy"])
     assert result["correct"] == 1 and result["forced"] == 1
+
+
+class _Judge:
+    def __init__(self, verdict):
+        self.verdict, self.calls = verdict, []
+
+    def judge(self, question, reference, candidate):
+        self.calls.append((question, reference, candidate))
+        return self.verdict
+
+
+def test_reasoning_check_string_match_then_judge():
+    from sbu.eval import reasoning_check
+
+    record = {
+        "id": "q",
+        "question": "Which drug?",
+        "options": {
+            "A": "Aspirin",
+            "B": "Metformin",
+            "C": "Trimethoprim",
+            "D": "Heparin",
+        },
+        "answer_idx": "C",
+    }
+    named = "<think>\nIt is TRIMETHOPRIM, clearly\n</think>\n\\boxed{A}"
+    unnamed = "<think>\nAspirin fits\n</think>\n\\boxed{C}"  # box right, reasoning not
+    judge = _Judge(True)
+    result = reasoning_check([record, record], [named, unnamed], judge)
+    assert (result["n"], result["named"], result["reaches"]) == (2, 1, 1)
+    assert result["rate"] == 0.5 and result["ids_reaching"] == ["q"]
+    # The judge sees only the reasoning, and only after a string match
+    assert len(judge.calls) == 1 and "boxed" not in judge.calls[0][2]
+    assert judge.calls[0][1] == "C. Trimethoprim"
+    # An unclosed reasoning is all reasoning; an invalid verdict is counted
+    result = reasoning_check([record], ["<think>\nTrimethoprim, cut"], _Judge(None))
+    assert (result["named"], result["reaches"], result["invalid"]) == (1, 0, 1)

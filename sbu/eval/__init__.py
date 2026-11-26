@@ -13,6 +13,7 @@ from .mcq import (
     format_mcq_prompt,
     load_saved_set,
     parse_answer_letter,
+    reasoning_check,
     score_mcq,
 )
 from .mia import compute_mia, per_sample_loss
@@ -30,6 +31,7 @@ __all__ = [
     "load_saved_set",
     "merge_generations",
     "parse_answer_letter",
+    "reasoning_check",
     "per_sample_loss",
     "score_mcq",
     "strip_think",

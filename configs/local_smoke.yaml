@@ -30,6 +30,10 @@ parameter:
   max_updates: 375
   eval_update: "rule"
   retain_targets: "reasoning"  # complete pool answers (v1: "short")
+  # Forget KL on the answer content only (v3, answer-token unlearning):
+  # the box letter and the chosen option's text after </think> ("answer":
+  # every answer token, v2, Run 2: not selective)
+  forget_positions: "answer_content"
   # One update = 4 retain + 4 forget sequences (paper: mixed mini-batches,
   # §3.2.2), each run alone (micro_batch_size 1) with chunked logits
   batch_size: 8
@@ -103,6 +107,7 @@ eval:
   data_parallel: false     # one local GPU
   max_new_tokens: 24       # seconds per batch; many cut-offs (exercises forcing)
   gate_think_share: 0.0    # a tiny random model never reasons
+  gate_max_box_fall: 100   # ... and never writes a \boxed{} letter
   temperature: 0.6
   top_p: 0.9
   judge_model: "openai/gpt-4o-mini"

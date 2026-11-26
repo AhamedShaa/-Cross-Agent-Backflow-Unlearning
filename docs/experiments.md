@@ -163,6 +163,18 @@ As Run 1 ([above](#run-1)), except the v2 parameter pathway
   ([decisions.md](decisions.md#session-plan-kaggle-12-h-sessions-30-gpu-h-per-week)).
 - Original metrics: in `medqa_07f055677a/original/metrics.json`, not
   copied here yet.
+- **Sampling-noise check (Run 1 vs Run 2 Original):** the same model, the
+  same 200 test and 200 gen questions and the same per-batch seeds, but
+  generated again on Kaggle (new samples):
+
+  | Set | Run 1 acc / strict | Run 2 acc / strict |
+  |---|---|---|
+  | Test | 87.5 / 74.5 | UNKNOWN, please fill |
+  | Gen | 66.5 / 62.5 | UNKNOWN, please fill |
+
+  For two independent samples of 200, the standard error of the
+  difference is ≈ 3.3 points near 87% and ≈ 4.7 near 66%. A larger gap
+  would be more than sampling noise.
 
 ### Training log (as printed)
 | Update | Loss | CE | Forget |
@@ -210,6 +222,6 @@ Mean log-likelihood per answer token under the student (full answers):
 **Status:**
 - Stopped at update 60; no gate and no SBU evaluation was run.
 - Next: answer-token unlearning
-  ([decisions.md](decisions.md#answer-token-unlearning-proposed-v3-not-implemented)),
+  ([decisions.md](decisions.md#answer-token-unlearning-v3)),
   first as a 60-update pilot under the pilot pass rule
   ([decisions.md](decisions.md#pilot-pass-rule-fixed-before-the-pilot)).

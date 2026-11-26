@@ -1,3 +1,5 @@
+import re
+
 import pytest
 import torch
 
@@ -38,7 +40,14 @@ class TinyTokenizer:
         max_length=None,
         return_tensors=None,
         add_special_tokens=True,
+        return_offsets_mapping=False,
     ):
+        if return_offsets_mapping:  # unpadded, like a fast tokenizer's
+            return {
+                "offset_mapping": [
+                    [m.span() for m in re.finditer(r"\S+", text)] for text in texts
+                ]
+            }
         ids, mask = [], []
         for text in texts:
             toks = [len(w) + 1 for w in text.split()]

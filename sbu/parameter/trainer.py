@@ -124,6 +124,50 @@ def log_line(step: int, steps: list[dict]) -> str:
     )
 
 
+# Pilot pass rule (docs/decisions.md, fixed before the pilot): some
+# checkpoint with a forget drop >= ln 2 and >= 2x the dev drop (same
+# positions), dev perplexity on the full answers +5% at most, and the dev
+# letter rate down by 5 points at most
+PILOT_MIN_FORGET_DROP = math.log(2)
+PILOT_FORGET_DEV_RATIO = 2.0
+PILOT_MAX_LETTER_FALL = 5.0  # percentage points
+
+
+def pilot_verdict(curve: list[dict]) -> dict:
+    """
+    The pilot pass rule on a v3 dev curve (points with "forget", "dev",
+    "dev_full" and "dev_letter_rate"). Drops are from update 0, in mean
+    log-likelihood per token. Returns {"passed", "update" (earliest passing
+    checkpoint or None), "rows"}.
+    """
+    points = sorted(curve, key=lambda p: p["update"])
+    if not points or points[0]["update"] != 0 or len(points) < 2:
+        raise ValueError("the dev curve needs update 0 and at least one more")
+    first = points[0]
+    rows = []
+    for p in points[1:]:
+        row = {
+            "update": p["update"],
+            "forget_drop": first["forget"] - p["forget"],
+            "dev_drop": first["dev"] - p["dev"],
+            "dev_full_drop": first["dev_full"] - p["dev_full"],
+            "dev_letter_fall": 100 * (first["dev_letter_rate"] - p["dev_letter_rate"]),
+        }
+        row["passed"] = (
+            row["forget_drop"] >= PILOT_MIN_FORGET_DROP
+            and row["forget_drop"] >= PILOT_FORGET_DEV_RATIO * row["dev_drop"]
+            and row["dev_full_drop"] <= math.log(DEV_PERPLEXITY_RISE)
+            and row["dev_letter_fall"] <= PILOT_MAX_LETTER_FALL
+        )
+        rows.append(row)
+    passing = [r["update"] for r in rows if r["passed"]]
+    return {
+        "passed": bool(passing),
+        "update": passing[0] if passing else None,
+        "rows": rows,
+    }
+
+
 def choose_update(
     curve: list[dict], forget_key: str = "forget", dev_key: str = "dev"
 ) -> dict:
@@ -536,13 +580,25 @@ class ParameterUnlearner:
         }
 
     @torch.no_grad()
-    def mean_log_likelihood(self, encoding: dict) -> float:
-        """Mean per-token log-likelihood under the student of the loss_mask
-        positions' next tokens (e.g. answer tokens), over all sequences."""
+    def answer_stats(self, encoding: dict) -> dict:
+        """
+        One forward pass per sequence of an encode_answers encoding:
+        - "ll": mean log-likelihood per token of the loss_mask positions'
+          next tokens (every answer token in v2, the answer content in v3);
+        - "ll_full" (with "full_mask"): the same over the full answers;
+        - "letter_rate", "letter_mass" (with "box_mask" and "letter_ids"):
+          at the position predicting the box letter, the share of answers
+          whose most likely token is an option letter, and the mean
+          probability on the option letters. Teacher-forced on the original
+          answer, no generation.
+        """
         was_training = self.student.training
         self.student.eval()
         _, head = self._decoder_and_head(self.student)
-        total, count = 0.0, 0
+        masks = [k for k in ("loss_mask", "full_mask") if k in encoding]
+        totals = {k: [0.0, 0] for k in masks}
+        letters = encoding.get("letter_ids")
+        boxes, top_letter, mass = 0, 0, 0.0
         try:
             with self._attention_kernels():
                 for row in range(len(encoding["input_ids"])):
@@ -551,17 +607,34 @@ class ParameterUnlearner:
                     mask = encoding["attention_mask"][row : row + 1, :width].to(
                         self.device
                     )
-                    positions = encoding["loss_mask"][row, :width].nonzero().flatten()
-                    positions = positions.to(self.device)
                     hidden = self._hidden(self.student, ids, mask)
-                    for chunk in self._chunks(positions):
-                        logp = F.log_softmax(head(hidden[chunk]).float(), dim=-1)
-                        targets = ids[0, chunk + 1]
-                        total += logp.gather(1, targets[:, None]).sum().item()
-                        count += len(chunk)
+                    for key in masks:
+                        positions = encoding[key][row, :width].nonzero().flatten()
+                        for chunk in self._chunks(positions.to(self.device)):
+                            logp = F.log_softmax(head(hidden[chunk]).float(), dim=-1)
+                            targets = ids[0, chunk + 1]
+                            totals[key][0] += (
+                                logp.gather(1, targets[:, None]).sum().item()
+                            )
+                            totals[key][1] += len(chunk)
+                    if letters is not None and "box_mask" in encoding:
+                        box = encoding["box_mask"][row, :width].nonzero().flatten()
+                        if len(box):
+                            probs = F.softmax(
+                                head(hidden[box[:1].to(self.device)]).float(), -1
+                            )[0]
+                            boxes += 1
+                            top_letter += int(int(probs.argmax()) in letters)
+                            mass += probs[letters].sum().item()
         finally:
             self.student.train(was_training)
-        return total / max(count, 1)
+        stats = {"ll": totals["loss_mask"][0] / max(totals["loss_mask"][1], 1)}
+        if "full_mask" in totals:
+            stats["ll_full"] = totals["full_mask"][0] / max(totals["full_mask"][1], 1)
+        if letters is not None and boxes:
+            stats["letter_rate"] = top_letter / boxes
+            stats["letter_mass"] = mass / boxes
+        return stats
 
     def memory_test(self, dataset) -> dict:
         """One forward + backward, no update, on the longest retain and the
@@ -604,7 +677,15 @@ class ParameterUnlearner:
             return
         point = {"update": update}
         for name, encoding in self.dev_sets.items():
-            point[name] = self.mean_log_likelihood(encoding)
+            stats = self.answer_stats(encoding)
+            point[name] = stats["ll"]
+            for key, suffix in (
+                ("ll_full", "full"),
+                ("letter_rate", "letter_rate"),
+                ("letter_mass", "letter_mass"),
+            ):
+                if key in stats:
+                    point[f"{name}_{suffix}"] = stats[key]
         self.dev_curve.append(point)
         print(
             "  Dev curve: "
@@ -714,12 +795,17 @@ class ParameterUnlearner:
         start_epoch, skip, history = (
             self._load_checkpoint() if self.checkpoint_dir else (0, 0, [])
         )
+        sampler = getattr(dataloader, "batch_sampler", None)
+        fixed_length = getattr(sampler, "num_batches", None) is not None
+        if fixed_length and epochs == 1 and 0 < len(history) < len(dataloader):
+            # A shorter finished run (the pilot, max_updates 60) continues to
+            # this run's length: the batch order does not depend on it
+            start_epoch, skip = 0, len(history)
         if start_epoch >= epochs:
             print(f"Already trained for {start_epoch} epoch(s): skipping training")
             return history
         global_step = len(history)
         save_every = self.checkpoint_every * self.gradient_accumulation_steps
-        sampler = getattr(dataloader, "batch_sampler", None)
         if self.checkpoint_dir and (self.checkpoint_dir / DEV_CURVE).exists():
             self.dev_curve = json.loads((self.checkpoint_dir / DEV_CURVE).read_text())
         self._dev_check(len(history) // self.gradient_accumulation_steps)

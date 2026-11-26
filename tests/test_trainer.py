@@ -9,7 +9,12 @@ from transformers import Qwen2Config, Qwen2ForCausalLM
 from sbu.parameter.data import UnlearningDataset, create_dataloader, split_batch
 from sbu.parameter.lora_utils import default_lora_config
 from sbu.parameter.losses import forget_loss_kl, retain_loss
-from sbu.parameter.trainer import ParameterUnlearner, choose_update, log_line
+from sbu.parameter.trainer import (
+    ParameterUnlearner,
+    choose_update,
+    log_line,
+    pilot_verdict,
+)
 from sbu.session import SessionTimeUp
 
 
@@ -779,3 +784,91 @@ def test_log_line_averages_every_column_over_the_same_steps():
     # mean CE 0.75, mean KL·T² 6.0, λ_F·Forget 9.0, Loss 9.75 = 0.75 + 9.0
     assert "Loss: 9.7500 | CE: 0.7500 | Forget (KL·T²): 6.0000" in line
     assert "λ_F·Forget: 9.0000 | Fallback: 1/2" in line
+
+
+def test_answer_stats_measure_content_full_answers_and_the_box_letter():
+    ds = _answer_dataset()
+    content = torch.zeros_like(ds.forget_loss_mask)
+    content[:, 8:10] = 1
+    box = torch.zeros_like(ds.forget_loss_mask)
+    box[:, 9] = 1
+    letters = [int(t) for t in ds.forget_ids[:, 10]]  # the tokens after the box
+    encoding = {
+        "input_ids": ds.forget_ids,
+        "attention_mask": ds.forget_mask,
+        "loss_mask": content,
+        "full_mask": ds.forget_loss_mask,
+        "box_mask": box,
+        "letter_ids": letters,
+    }
+    unlearner = _v2_unlearner(micro_batch_size=1)
+    stats = unlearner.answer_stats(encoding)
+    assert stats["ll"] < 0 and stats["ll_full"] < 0 and stats["ll"] != stats["ll_full"]
+    assert 0 <= stats["letter_rate"] <= 1 and 0 < stats["letter_mass"] <= 1
+    # Without the v3 masks: only "ll" (the v2 dev curve)
+    plain = unlearner.answer_stats(
+        {
+            "input_ids": ds.forget_ids,
+            "attention_mask": ds.forget_mask,
+            "loss_mask": ds.forget_loss_mask,
+        }
+    )
+    assert set(plain) == {"ll"} and plain["ll"] == pytest.approx(stats["ll_full"])
+
+
+def _pilot_point(update, forget, dev, dev_full, letter_rate):
+    return {
+        "update": update,
+        "forget": forget,
+        "dev": dev,
+        "dev_full": dev_full,
+        "dev_letter_rate": letter_rate,
+    }
+
+
+@pytest.mark.parametrize(
+    "point, passed",
+    [
+        # forget drop 1.0 >= ln 2 and >= 2 x dev drop 0.3; dev full +3%;
+        # letter rate down 2 points
+        (_pilot_point(10, -1.1, -0.4, -0.33, 0.98), True),
+        # forget drop 0.5 < ln 2: forgets too little
+        (_pilot_point(10, -0.6, -0.1, -0.30, 1.0), False),
+        # forget drop 1.0 < 2 x dev drop 0.6: not selective
+        (_pilot_point(10, -1.1, -0.7, -0.30, 1.0), False),
+        # dev perplexity x1.11 on the full answers
+        (_pilot_point(10, -1.1, -0.1, -0.40, 1.0), False),
+        # dev letter rate down 6 points
+        (_pilot_point(10, -1.1, -0.1, -0.30, 0.94), False),
+    ],
+)
+def test_pilot_verdict(point, passed):
+    start = _pilot_point(0, -0.1, -0.1, -0.30, 1.0)
+    verdict = pilot_verdict([start, point])
+    assert verdict["passed"] is passed
+    assert verdict["update"] == (10 if passed else None)
+
+
+def test_a_finished_pilot_continues_to_the_full_length(tmp_path):
+    # Pilot: 3 updates, finished. Full run, same settings: 6 updates, which
+    # must continue at update 4 and end where a straight 6-update run ends
+    def loader(n):
+        return create_dataloader(
+            _answer_dataset(), batch_size=8, forget_per_batch=4, num_batches=n
+        )
+
+    straight = _v2_unlearner(micro_batch_size=1)
+    straight.unlearn(loader(6), epochs=1)
+    pilot = _v2_unlearner(micro_batch_size=1, checkpoint_dir=tmp_path)
+    assert len(pilot.unlearn(loader(3), epochs=1)) == 3
+    full = _v2_unlearner(micro_batch_size=1, checkpoint_dir=tmp_path)
+    calls = _count_steps(full)
+    assert len(full.unlearn(loader(6), epochs=1)) == 6 and len(calls) == 3
+    expected = _adapters(straight)
+    for name, param in _adapters(full).items():
+        torch.testing.assert_close(param, expected[name])
+    # Run again: finished at this length, nothing more to train
+    again = _v2_unlearner(micro_batch_size=1, checkpoint_dir=tmp_path)
+    calls = _count_steps(again)
+    again.unlearn(loader(6), epochs=1)
+    assert calls == []

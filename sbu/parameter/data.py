@@ -143,7 +143,9 @@ def prepare_data(
                     With one (the original model's answer as generated, cut
                     off or not) the input is prompt + answer with no end of
                     turn, and the KL covers only the positions that predict
-                    an answer token; the prompt is masked (v2).
+                    an answer token; the prompt is masked (v2). With
+                    "spans" and "box" (v3) only the answer content
+                    (encode_answers).
         max_length: max tokens. Longer samples lose their START (left
                     truncation), so a retain answer is never cut off.
 
@@ -193,7 +195,10 @@ def encode_answers(tokenizer, items: list[dict], max_length: int = 512) -> dict:
     the logit positions that predict an answer token (logits at t predict
     token t + 1: positions start - 1 ... end - 2 of an answer at start ...
     end - 1), so the prompt is masked; without, the KL covers the prompt
-    (v1). Also the dev curve's sequences (forget and dev answers).
+    (v1). Items with "spans" (v3, answer-token unlearning) narrow
+    "loss_mask" to the answer content and add "full_mask" and "box_mask"
+    (_content_masks). Also the dev curve's sequences (forget and dev
+    answers).
     """
     if any("answer" in i for i in items) and not all("answer" in i for i in items):
         raise ValueError("give an answer for every forget sample or for none")
@@ -221,9 +226,57 @@ def encode_answers(tokenizer, items: list[dict], max_length: int = 512) -> dict:
             for row, start, end in _answer_spans(encoding, full_lens, prompt_lens):
                 loss_mask[row, max(start - 1, 0) : end - 1] = 1
             encoding["loss_mask"] = loss_mask
+            if "spans" in items[0]:
+                _content_masks(tokenizer, encoding, items, prompts, texts)
     finally:
         tokenizer.padding_side, tokenizer.truncation_side = sides
     return encoding
+
+
+def _content_masks(tokenizer, encoding, items, prompts, texts) -> None:
+    """
+    Answer-content masks (v3), from character spans of each answer
+    ({"spans": [(start, end), ...], "box": (start, end) | None}, offsets in
+    the answer text): "full_mask" = every answer position (the v2 mask),
+    "loss_mask" = only the positions predicting a token that overlaps a
+    span, "box_mask" = the position predicting the box letter's first token.
+    """
+    offsets = tokenizer(
+        texts,
+        add_special_tokens=False,
+        padding=False,
+        truncation=False,
+        return_offsets_mapping=True,
+    )["offset_mapping"]
+    real_lens = encoding["attention_mask"].sum(dim=1)
+    encoding["full_mask"] = encoding["loss_mask"]
+    loss_mask = torch.zeros_like(encoding["attention_mask"])
+    box_mask = torch.zeros_like(encoding["attention_mask"])
+    for row, (item, prompt, spans) in enumerate(
+        zip(items, prompts, offsets, strict=True)
+    ):
+        shift = len(spans) - int(real_lens[row])  # tokens cut by left truncation
+        base = len(prompt)  # answer offsets -> full-text offsets
+        for start, end in item["spans"]:
+            for i in _token_hits(spans, base + start, base + end, shift):
+                loss_mask[row, i - shift - 1] = 1  # logit at t predicts t + 1
+        if item.get("box") is not None:
+            start, end = item["box"]
+            hits = _token_hits(spans, base + start, base + end, shift)
+            if hits:
+                box_mask[row, hits[0] - shift - 1] = 1
+    encoding["loss_mask"] = loss_mask
+    encoding["box_mask"] = box_mask
+
+
+def _token_hits(offsets, start: int, end: int, shift: int) -> list[int]:
+    """Indices of the tokens (character offsets) overlapping [start, end)
+    that survive left truncation by `shift` and have a predicting logit."""
+    return [
+        i
+        for i, (a, b) in enumerate(offsets)
+        if a < end and b > start and i - shift >= 1
+    ]
 
 
 def _answer_spans(encoding, full_lens: list[int], prompt_lens: list[int]):

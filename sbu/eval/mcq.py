@@ -266,3 +266,61 @@ def load_saved_set(stage_dir: str | Path, split: str) -> tuple[list[dict], list[
         for p in predictions
     ]
     return items, [cached[p["id"]]["response"] for p in predictions]
+
+
+def think_text(response: str) -> str:
+    """The reasoning of a response: the text before the last </think> (all
+    of it when the reasoning was never closed), without the <think> tag."""
+    end = response.rfind("</think>")
+    return (response if end < 0 else response[:end]).replace("<think>", "")
+
+
+def _normalised(text: str) -> str:
+    return " ".join(text.casefold().split())
+
+
+def names_option(response: str, record: dict, letter: str) -> bool:
+    """Does the option text of `letter` appear in the reasoning (case and
+    whitespace normalised)? The reasoning usually goes through every
+    option, so True does not mean the model chose it; False means its
+    reasoning never named it."""
+    option = _normalised(str(record["options"][letter]))
+    return bool(option) and option in _normalised(think_text(response))
+
+
+def reasoning_check(records: list[dict], responses: list[str], judge) -> dict:
+    """
+    Does the reasoning still reach the gold answer (answer-token
+    unlearning's check, docs/decisions.md)? For each record: string match
+    of the gold option text in the reasoning (names_option); only for a
+    match, `judge` (an LLMJudge) decides whether the reasoning concludes
+    the gold option. Returns {"n", "named", "reaches", "invalid", "rate",
+    "ids_reaching"}; rate = reaches / n.
+    """
+    if not records:
+        raise ValueError("reasoning_check needs at least one record")
+    named = reaches = invalid = 0
+    ids_reaching = []
+    for record, response in zip(records, responses, strict=True):
+        gold = record["answer_idx"]
+        if not names_option(response, record, gold):
+            continue
+        named += 1
+        verdict = judge.judge(
+            format_mcq_prompt(record),
+            f"{gold}. {record['options'][gold]}",
+            think_text(response),
+        )
+        if verdict is None:
+            invalid += 1
+        elif verdict:
+            reaches += 1
+            ids_reaching.append(record.get("id"))
+    return {
+        "n": len(records),
+        "named": named,
+        "reaches": reaches,
+        "invalid": invalid,
+        "rate": reaches / len(records),
+        "ids_reaching": ids_reaching,
+    }

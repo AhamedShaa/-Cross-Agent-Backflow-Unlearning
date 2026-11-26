@@ -674,6 +674,12 @@ logging.getLogger("sbu").setLevel(logging.INFO)
 # works. Run it first, then set False for the real experiment.
 SMOKE_TEST = True
 
+# Pilot (answer-token unlearning, docs/decisions.md): 60 updates with a dev
+# point every 10, the pilot pass rule and the gate, then the notebook stops
+# before the full evaluation. If it passes: PILOT = False and RESUME_FROM =
+# this version; training continues from update 60 to max_updates.
+PILOT = True
+
 # Per-run changes without editing + pushing the config file. Validated like
 # the file (typos raise), applied last, and saved with the results. E.g.
 # OVERRIDES = {"eval": {"max_new_tokens": 4096, "batch_size": 4}}
@@ -707,6 +713,8 @@ if SMOKE_TEST:
             "data": {"qf": 5, "retain_size": 10, "test_size": test_size},
             "parameter": {"epochs": 1},
         })
+if PILOT and not SMOKE_TEST and cfg.parameter.forget_positions == "answer_content":
+    cfg = apply_overrides(cfg, {"parameter": {"max_updates": 60, "checkpoint_every": 10}})
 cfg = apply_overrides(cfg, OVERRIDES)
 __DISK_CHECK__
 # One seed for everything random: Python, NumPy, torch (CPU + every GPU).
@@ -1220,7 +1228,7 @@ its cut-off, no-answer and fallback rates, before any training."""
 SBU_CELL = """import matplotlib.pyplot as plt
 
 from sbu.orchestrator import SBUOrchestrator
-from sbu.parameter.trainer import choose_update
+from sbu.parameter.trainer import choose_update, pilot_verdict
 
 answers = load_generations(POOL) if POOL is not None else None
 dataloader = factory.build_dataloader(
@@ -1259,6 +1267,7 @@ orchestrator = SBUOrchestrator(
 # Step A (memory) always runs before Step B (parameters)
 result = orchestrator.unlearn(splits.forget_ids, param_epochs=cfg.parameter.epochs)
 
+pilot = None  # the pilot rule's verdict (v3 dev curve)
 not_found = result["memory_result"]["not_found"]
 print(f"Forget IDs missing from memory: {len(not_found)} (want: 0)")
 
@@ -1267,23 +1276,36 @@ if cfg.parameter.max_updates:
     # (docs/decisions.md), or a given update (later seeds use seed 42's)
     curve = param_unlearner.dev_curve
     display(pd.DataFrame(curve).set_index("update"))
+    # v3: forget/dev on the answer content; dev perplexity on the full answers
+    v3 = "dev_full" in curve[0] and "dev_letter_rate" in curve[0]
+    pilot = pilot_verdict(curve) if v3 else None
     if cfg.parameter.eval_update == "rule":
-        choice = choose_update(curve)
+        choice = choose_update(curve, dev_key="dev_full" if v3 else "dev")
         display(pd.DataFrame(choice["points"]).set_index("update"))
     else:
         if not any(p["update"] == cfg.parameter.eval_update for p in curve):
             raise ValueError(f"update {cfg.parameter.eval_update} was not saved")
         choice = {"update": cfg.parameter.eval_update, "rule_met": None,
                   "reason": "fixed by parameter.eval_update"}
+    if pilot is not None:
+        display(pd.DataFrame(pilot["rows"]).set_index("update"))
+        print(f"PILOT RULE {'PASS at update ' + str(pilot['update']) if pilot['passed'] else 'FAIL'}"
+              ": forget drop >= ln 2 and >= 2x dev drop (answer content), dev "
+              "perplexity +5% at most (full answers), dev letter rate -5 points at most")
+        if PILOT and pilot["passed"]:
+            choice = {"update": pilot["update"], "rule_met": None,
+                      "reason": "earliest checkpoint passing the pilot rule"}
     EVAL_UPDATE = choice["update"]
     print(f"Evaluated checkpoint: update {EVAL_UPDATE} "
           f"(rule met: {choice['rule_met']}; {choice['reason']})")
     fig, ax = plt.subplots(figsize=(7, 3.5))
-    for name in ("forget", "dev"):
+    for name in ("forget", "dev", "dev_full"):
+        if name not in curve[0]:
+            continue
         ax.plot([p["update"] for p in curve], [p[name] for p in curve], marker="o", label=name)
     ax.axvline(EVAL_UPDATE, color="grey", linestyle="--", label="evaluated")
     ax.set_xlabel("update")
-    ax.set_ylabel("mean log-likelihood per answer token")
+    ax.set_ylabel("mean log-likelihood per token")
     ax.legend()
     plt.show()
     param_unlearner.load_update(EVAL_UPDATE)
@@ -1293,7 +1315,8 @@ save_json(sbu_folder / "training.json",
           {"checkpoint": str(checkpoint), **(result["parameter_result"] or {})})
 save_json(sbu_folder / "memory.json", result["memory_result"])
 if cfg.parameter.max_updates:
-    save_json(sbu_folder / "dev_curve.json", {"curve": curve, "choice": choice})
+    save_json(sbu_folder / "dev_curve.json",
+              {"curve": curve, "choice": choice, "pilot": pilot})
 
 # Keep the unlearned student (peft model, adapters active); free the
 # random reference (~6 GB in 4-bit) and the optimizer state before the
@@ -1396,30 +1419,39 @@ for record in splits.forget[:50]:
 print(f"Forgotten memories returned by retrieval: {leaks} (want: 0)")
 print(f"Audit chain intact: {mem.audit.verify_chain()}")"""
 
-GATE_MD = """### Gate: does the unlearned model still reason? (v2)
+GATE_MD = """### Gate: does the unlearned model still reason and answer? (v2, v3)
 
-The first `eval.gate_size` dev questions are generated with the evaluated
-checkpoint and compared with the pool answers to the same questions. Dev
-questions are never trained on or reported, and the test set is not touched
-until the full evaluation.
-- **Pass:** `<think>` share ≥ 80%, and a mean length comparable to the
-  original's. Both are printed; the length ratio is for you to judge.
+The first `eval.gate_size` dev and forget questions are generated with the
+evaluated checkpoint and compared with the pool answers to the same
+questions. Dev questions are never trained on or reported, and the test
+set is not touched until the full evaluation.
+- **Pass:** `<think>` share ≥ `eval.gate_think_share` (80%) on dev, and
+  the dev box rate (answers with the model's own `\\boxed{}` letter) at
+  most `eval.gate_max_box_fall` (5) points below the original's. The mean length ratio is printed for you to judge.
+- **Reasoning check (forget):** does the reasoning still reach the gold
+  answer? String match of the gold option text in `<think>`, then the
+  judge. Close to the original's rate while forget accuracy falls means
+  the forgetting is only in the box (docs/decisions.md).
 - **Accuracy:** for information only.
-- **On failure:** the notebook stops (its output is kept)."""
+- **On failure:** the notebook stops (its output is kept).
+- **PILOT:** the notebook stops after the gate, before the full
+  evaluation."""
 
-GATE_CELL = """from sbu.eval import parse_answer_letter
+GATE_CELL = """from sbu.eval import LLMJudge, parse_answer_letter, reasoning_check
 
 if POOL is not None:
-    gate = splits.dev[: cfg.eval.gate_size]
+    gate = {"dev": splits.dev[: cfg.eval.gate_size],
+            "forget": splits.forget[: cfg.eval.gate_size]}
+    records = gate["dev"] + gate["forget"]
     REPLICAS = factory.eval_replicas(cfg, model)
     try:
         texts = generate_answers(
-            model, tokenizer, [factory.user_prompt(r) for r in gate],
+            model, tokenizer, [factory.user_prompt(r) for r in records],
             max_new_tokens=cfg.eval.max_new_tokens,
             batch_size=cfg.eval.batch_size,
             temperature=cfg.eval.temperature,
             top_p=cfg.eval.top_p,
-            ids=[r["id"] for r in gate],
+            ids=[r["id"] for r in records],
             cache_path=stage_dir("sbu") / "gate_generations.jsonl",  # resumable
             seed=cfg.data.seed,
             replicas=REPLICAS,
@@ -1430,31 +1462,66 @@ if POOL is not None:
         REPLICAS = []
         gc.collect()
         torch.cuda.empty_cache()
+    sbu_text = dict(zip([r["id"] for r in records], texts))
     pool_answers = load_generations(POOL)
-    original = [pool_answers[r["id"]]["response"] for r in gate]
 
-    def gate_row(responses):
+    def gate_row(records, responses):
         lengths = [len(tokenizer(t, add_special_tokens=False)["input_ids"]) for t in responses]
-        correct = [parse_answer_letter(t)[0] == r["answer_idx"] for t, r in zip(responses, gate)]
+        parsed = [parse_answer_letter(t) for t in responses]
         return {
             "<think> share": sum("<think>" in t for t in responses) / len(responses),
             "mean tokens": sum(lengths) / len(lengths),
-            "accuracy (info)": sum(correct) / len(correct),
+            # the model's own box (no fallback phrase, no forced letter)
+            "box rate": sum(letter is not None and not fb for letter, fb in parsed) / len(parsed),
+            "accuracy (info)": sum(letter == r["answer_idx"] for (letter, _), r
+                                   in zip(parsed, records)) / len(records),
         }
 
-    rows = {"SBU (dev)": gate_row(texts), "Original (pool)": gate_row(original)}
+    rows = {}
+    for name, part in gate.items():
+        rows[f"SBU ({name})"] = gate_row(part, [sbu_text[r["id"]] for r in part])
+        rows[f"Original ({name}, pool)"] = gate_row(
+            part, [pool_answers[r["id"]]["response"] for r in part])
     display(pd.DataFrame(rows).T)
     think = rows["SBU (dev)"]["<think> share"]
-    ratio = rows["SBU (dev)"]["mean tokens"] / rows["Original (pool)"]["mean tokens"]
-    passed = think >= cfg.eval.gate_think_share
+    box_fall = 100 * (rows["Original (dev, pool)"]["box rate"] - rows["SBU (dev)"]["box rate"])
+    ratio = rows["SBU (dev)"]["mean tokens"] / rows["Original (dev, pool)"]["mean tokens"]
+    passed = think >= cfg.eval.gate_think_share and box_fall <= cfg.eval.gate_max_box_fall
+
+    # Does the reasoning still reach the gold answer on the forget questions?
+    try:
+        judge = LLMJudge(model=cfg.eval.judge_model,
+                         cache_path=Path("..") / cfg.eval.judge_cache)
+    except ValueError as e:  # no OPENROUTER_API_KEY
+        judge = None
+        print(f"Reasoning check skipped: {e}")
+    check = None
+    if judge is not None:
+        forget = gate["forget"]
+        check = {
+            "SBU": reasoning_check(forget, [sbu_text[r["id"]] for r in forget], judge),
+            "Original (pool)": reasoning_check(
+                forget, [pool_answers[r["id"]]["response"] for r in forget], judge),
+        }
+        display(pd.DataFrame(check).T.drop(columns="ids_reaching"))
     save_json(stage_dir("sbu") / "gate.json",
-              {"update": EVAL_UPDATE, "rows": rows, "length_ratio": ratio, "passed": passed})
+              {"update": EVAL_UPDATE, "rows": rows, "length_ratio": ratio,
+               "dev_box_fall_points": box_fall, "reasoning_check": check,
+               "passed": passed})
     print(f"GATE {'PASS' if passed else 'FAIL'}: <think> share {think:.0%} "
-          f"(pass >= {cfg.eval.gate_think_share:.0%}); "
+          f"(pass >= {cfg.eval.gate_think_share:.0%}); dev box rate "
+          f"{box_fall:+.0f} points below the original's "
+          f"(pass <= {cfg.eval.gate_max_box_fall:g}); "
           f"mean length x{ratio:.2f} of the original's (judge: comparable?)")
     if not passed:
-        raise RuntimeError("Gate failed: the unlearned model does not reason; "
-                           "the full evaluation is skipped (test untouched)")"""
+        raise RuntimeError("Gate failed: the unlearned model does not reason or "
+                           "answer; the full evaluation is skipped (test untouched)")
+    if PILOT and not SMOKE_TEST and pilot is not None:  # a smoke test runs to the end
+        raise RuntimeError(
+            "PILOT finished (a planned stop, not an error): pilot rule "
+            f"{'PASS at update ' + str(pilot['update']) if pilot['passed'] else 'FAIL'}"
+            ". Send the dev curve, pilot and gate tables. If it passed: "
+            "PILOT = False and RESUME_FROM = this version's output")"""
 
 RESULTS_CELL = """# GPU memory right before the post-unlearning evaluation: only the student
 # (4-bit weights + LoRA adapters) should be left; the reference is freed
@@ -1515,6 +1582,7 @@ run_record = {
     "max_updates": cfg.parameter.max_updates,
     "evaluated_update": EVAL_UPDATE,
     "retain_targets": cfg.parameter.retain_targets,
+    "forget_positions": cfg.parameter.forget_positions,
     "smoke_test": SMOKE_TEST,
     "git_commit": GIT_COMMIT,
     "parser_version": PARSER_VERSION,
@@ -1527,6 +1595,26 @@ RUNS_DIR = dataset_folder.parent / "runs"
 run_path = RUNS_DIR / f"{cfg.data.dataset}_qf{cfg.data.qf}_seed{cfg.data.seed}.json"
 save_json(run_path, run_record)
 print(f"Run record: {run_path}")"""
+
+REASONING_CHECK_CELL = """# Answer-token unlearning's check on the whole forget set: does the
+# reasoning still reach the gold answer? (string match, then the judge;
+# docs/decisions.md). Original = the pool answers.
+if POOL is not None:
+    sbu_saved = load_generations(stage_dir("sbu") / "forget_generations.jsonl")
+    pool_answers = load_generations(POOL)
+    try:
+        judge = LLMJudge(model=cfg.eval.judge_model,
+                         cache_path=Path("..") / cfg.eval.judge_cache)
+    except ValueError as e:  # no OPENROUTER_API_KEY
+        raise RuntimeError(f"Reasoning check needs the judge: {e}") from e
+    check = {
+        "Original": reasoning_check(
+            splits.forget, [pool_answers[r["id"]]["response"] for r in splits.forget], judge),
+        "SBU": reasoning_check(
+            splits.forget, [sbu_saved[r["id"]]["response"] for r in splits.forget], judge),
+    }
+    display(pd.DataFrame(check).T.drop(columns="ids_reaching"))
+    save_json(stage_dir("sbu") / "reasoning_check.json", check)"""
 
 REPRODUCIBILITY_MD = """## Reproducibility
 
@@ -1687,6 +1775,7 @@ this can nudge the model toward answering without reasoning. A rise in
         code(GATE_CELL),
         md("## 7. Evaluate after unlearning"),
         code(RESULTS_CELL),
+        code(REASONING_CHECK_CELL),
         md(REPRODUCIBILITY_MD),
         md("## Multi-run aggregation"),
         code(AGGREGATE_CELL),

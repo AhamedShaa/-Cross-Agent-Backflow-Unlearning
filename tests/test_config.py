@@ -497,6 +497,7 @@ def test_kaggle_config_is_colab_with_kaggle_paths():
             "max_updates": 375,
             "eval_update": "rule",
             "retain_targets": "reasoning",
+            "forget_positions": "answer_content",
             "batch_size": 8,
             "forget_per_batch": 4,
             "gradient_accumulation_steps": 1,
@@ -788,6 +789,7 @@ def test_fixed_updates_name_the_evaluated_update(tmp_path):
             "data.retain_size must be <=",
         ),
         ({"parameter": {"micro_batch_size": 0}}, "micro_batch_size"),
+        ({"eval": {"gate_max_box_fall": 101}}, "gate_max_box_fall"),
     ],
 )
 def test_v2_settings_are_validated(overrides, message):
@@ -830,3 +832,110 @@ def test_no_gqa_attention_only_on_gpus_without_flash(monkeypatch):
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *a: (7, 5))
     assert factory.no_gqa_attention_without_flash()  # T4
     assert sdpa_attention.use_gqa_in_sdpa(None, torch.zeros(1)) is False
+
+
+MCQ = {
+    "id": "q1",
+    "question": "Which drug?",
+    "options": {"A": "Aspirin", "B": "Metformin", "C": "Trimethoprim", "D": "Heparin"},
+    "answer_idx": "C",
+}
+POOL_ANSWER = (
+    "<think>\nC. Trimethoprim may cause it; the answer is C\n</think>\n\n"
+    "<Answer>So **Trimethoprim (C)** is the cause.\n\nThe final answer is "
+    "\\boxed{C}</Answer>"
+)
+
+
+def test_answer_content_is_the_box_letter_and_the_chosen_option_after_think():
+    box, spans = factory.answer_content(POOL_ANSWER, MCQ)
+    after = POOL_ANSWER.index("</think>")
+    assert POOL_ANSWER[box[0] : box[1]] == "C"
+    assert sorted(POOL_ANSWER[a:b] for a, b in spans) == ["(C)", "C", "Trimethoprim"]
+    # Only after </think>: the reasoning's mentions are not answer content
+    assert all(a > after for a, _ in spans)
+    # Never the wrapper shared by every answer
+    assert not any("boxed" in POOL_ANSWER[a:b] for a, b in spans)
+    # The model's own letter, right or wrong
+    wrong = POOL_ANSWER.replace("\\boxed{C}", "\\boxed{D}")
+    box, spans = factory.answer_content(wrong, MCQ)
+    assert wrong[box[0] : box[1]] == "D"
+    assert sorted(wrong[a:b] for a, b in spans) == ["D"]
+    assert factory.answer_content("<think>\nno end", MCQ) == (None, [])
+
+
+def test_cut_off_answers_get_their_forced_answer():
+    entry = {"response": "<think>\nlong", "cut_off": True, "forced": "B}</Answer>"}
+    text = factory.answer_text(entry)
+    assert text.endswith("\\boxed{B}</Answer>") and "</think>" in text
+    box, _ = factory.answer_content(text, MCQ)
+    assert text[box[0] : box[1]] == "B"
+    complete = {"response": POOL_ANSWER, "cut_off": False}
+    assert factory.answer_text(complete) == POOL_ANSWER
+
+
+def test_content_masks_cover_only_the_answer_content():
+    from sbu.parameter.data import encode_answers
+
+    tok = TinyTokenizer()
+    # Leading space: the tiny tokenizer splits on whitespace only
+    answer = " <think> reasoning Trimethoprim here </think> pick Trimethoprim (C) box C"
+    words = answer.split()
+    last_c = answer.rindex("C")
+    trim = answer.rindex("Trimethoprim")
+    paren = answer.index("(C)")
+    item = {
+        "prompt": "q",
+        "answer": answer,
+        "box": (last_c, last_c + 1),
+        "spans": [(last_c, last_c + 1), (trim, trim + 12), (paren, paren + 3)],
+    }
+    enc = encode_answers(tok, [item], max_length=20)
+    prompt_len = len("<user> q <assistant>".split())
+    full = enc["full_mask"][0].nonzero().flatten().tolist()
+    content = enc["loss_mask"][0].nonzero().flatten().tolist()
+    # full = every answer position (v2); content = the positions predicting
+    # the second "Trimethoprim", "(C)" and the final "C"
+    assert full == list(range(prompt_len - 1, prompt_len + len(words) - 1))
+    predicted = sorted(words[i - prompt_len + 1] for i in content)
+    assert predicted == ["(C)", "C", "Trimethoprim"]
+    assert content[0] == prompt_len + words.index("pick")  # not the reasoning's
+    box = enc["box_mask"][0].nonzero().flatten().tolist()
+    assert box == [prompt_len + len(words) - 2]  # predicts the last word, C
+
+
+def test_v3_dataloader_and_dev_sets_use_the_answer_content():
+    tok = TinyTokenizer()
+    cfg = config_from_dict(
+        {
+            "data": {"qf": 1},
+            "parameter": {
+                "retain_targets": "reasoning",
+                "forget_positions": "answer_content",
+                "batch_size": 2,
+                "forget_per_batch": 1,
+                "max_length": 256,
+            },
+        }
+    )
+    retain = {**MCQ, "id": "r1"}
+    answers = {
+        "q1": {"response": POOL_ANSWER, "cut_off": False},
+        "r1": {"response": POOL_ANSWER, "cut_off": False},
+    }
+    loader = factory.build_dataloader(cfg, tok, [retain], [MCQ], answers)
+    forget_mask = loader.dataset.forget_loss_mask[0]
+    assert 0 < int(forget_mask.sum()) <= 4  # a few content tokens, not the answer
+    sets = factory.dev_sets(cfg, tok, [MCQ], [retain], answers)
+    for name in ("forget", "dev"):
+        assert {"loss_mask", "full_mask", "box_mask", "letter_ids"} <= set(sets[name])
+        assert int(sets[name]["full_mask"].sum()) > int(sets[name]["loss_mask"].sum())
+        assert int(sets[name]["box_mask"].sum()) == 1
+
+
+def test_forget_positions_are_validated_and_part_of_the_run_id(tmp_path):
+    with pytest.raises(ValueError, match="forget_positions"):
+        config_from_dict({"parameter": {"forget_positions": "box"}})
+    base = config_from_dict({"parameter": {"checkpoint_dir": str(tmp_path)}})
+    v3 = apply_overrides(base, {"parameter": {"forget_positions": "answer_content"}})
+    assert factory.checkpoint_dir(v3) != factory.checkpoint_dir(base)

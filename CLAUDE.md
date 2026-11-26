@@ -142,6 +142,8 @@ After every run or design change, update `docs/experiments.md` and `docs/decisio
 
 Before implementing or documenting anything described as "following the paper", check `papers/` and `docs/paper_facts.md` and cite the section. If the paper does not state it, write "not specified by the paper; our choice" and record the reason in `docs/decisions.md`. Never present our choices as the paper's. (`papers/` holds local text copies of the papers and is gitignored: never commit or publish it.)
 
+Time limit on loss changes (the user's decision, 2026-11-26): the answer-token unlearning pilot plus at most one fallback (a lower λ_F, tested with the same pilot rule) is the last change to the unlearning loss. Do not propose further loss or method changes without the user's decision; report results, including negative ones, as they are.
+
 ## Development workflow
 
 - `make format`: black + `ruff check --fix`
@@ -167,11 +169,13 @@ Every model, hardware and hyperparameter setting lives in one YAML file; source 
   - **Splits:** `make_splits` draws forget first, exactly as v1 (`default_rng(data.seed)` over the whole pool: seed 42's forget set is run 1's). Then one `pool_seed` order (own stream, `SeedSequence([pool_seed, POOL_STREAM])`) of the pool minus that forget set gives dev (`dev_size`, `Splits.dev`) and then retain (`retain_size` 600): shared across seeds, so seed variance excludes retain sampling; dev never overlaps the seed's forget set.
   - **Retain:** `retain_targets: reasoning` trains on the complete pool answers (`factory.complete_answer`). `short` is v1 (`target_answer`).
   - **Forget:** = prompt + the pool answer as generated, KL only on the positions predicting answer tokens (`data.encode_answers` `loss_mask`). Without answers (notebook 08) forget is the v1 prompt.
+  - **Answer-token unlearning (v3, `parameter.forget_positions: answer_content`, kaggle.yaml):** the KL covers only the answer content after `</think>`: the box letter, the chosen option's text (3+ chars) and "(X)" (`factory.answer_content`; cut-off answers get their forced answer, `factory.answer_text`). Never the wrapper. `encode_answers` items with `spans`/`box` give `loss_mask` (content), `full_mask` (v2 mask) and `box_mask` (`data._content_masks`, tokenizer offsets). The dev curve then records forget/dev on the content, `dev_full` and the teacher-forced letter rate/mass at the box (`trainer.answer_stats`); `choose_update` uses `dev_full`. Run 2 (v2 KL on every answer token) was not selective.
+  - **Pilot:** the notebook's `PILOT = True` sets `max_updates` 60 / `checkpoint_every` 10 (not in smoke tests); `trainer.pilot_verdict` applies the pass rule (forget drop ≥ ln 2 and ≥ 2× dev drop on the content, dev full perplexity ≤ +5%, dev letter rate ≤ −5 points); the gate (dev + forget questions: `<think>` share, box rate, `mcq.reasoning_check`) then stops the notebook. `PILOT = False` continues the same run to 375: a finished shorter fixed-length run resumes (`trainer.unlearn`).
   - **Batching:** `micro_batch_size: 1` runs each sequence of an 8-sequence batch (4 + 4) alone, with chunked lm_head + losses (`loss_chunk`, `torch.utils.checkpoint`) up to `parameter.max_length` 4608 (`model.max_length` stays 448 for MIA and the eval hash).
   - **Training length:** `max_updates` 375 is one epoch of that many batches (`MixedBatchSampler` `num_batches`; needs `epochs: 1`).
   - **Dev curve:** every `checkpoint_every` (60) updates, plus update 0 and the end, records the student's mean answer-token log-likelihood of the forget and dev answers (`ParameterUnlearner.dev_sets`, `dev_curve.json`) and keeps that update's adapters (`update_NNNN/`).
   - **Checkpoint choice:** `trainer.choose_update` picks the evaluated update (fixed rule: earliest ≥ 90% of the forget drop with dev perplexity ≤ +5%; else the largest forget drop − dev drop). `eval_update: N` reuses seed 42's choice. The SBU folder is `sbu_<run>_u<update>`.
-  - **Gate:** the gate cell generates `eval.gate_size` dev questions and stops the notebook unless ≥ 80% contain `<think>`.
+  - **Gate:** the gate cell generates `eval.gate_size` dev and forget questions and stops the notebook unless ≥ 80% of the dev answers contain `<think>` and the dev box rate is at most 5 points below the original's; it also runs the reasoning check on the forget answers. After the full evaluation `REASONING_CHECK_CELL` runs it on all forget answers (`reasoning_check.json`).
   - **Original forget answers:** the Original evaluation's forget answers are the pool answers.
   - **Packages:** every `meta.json` records `packages` (installed versions).
   - **Scope:** v2 covers MCQ datasets only (03, 04); 05 and 08 are not adapted yet.

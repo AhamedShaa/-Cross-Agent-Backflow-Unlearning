@@ -245,59 +245,126 @@ our choice". Runs and their numbers are in [experiments.md](experiments.md).
 - **Status:** implemented. Its run (Run 2) stopped at update 60 as not
   selective. The proposed replacement is answer-token unlearning (below).
 
-## Answer-token unlearning (proposed, v3; not implemented)
-- **What:** the forget KL covers only the tokens of the final answer: the
-  text after `</think>` up to and including `\boxed{X}`. For a cut-off
-  forget answer, the forced answer (`mcq.FORCE_SUFFIX` + the forced
-  letter) is used. The reasoning tokens are masked like the prompt. Retain
-  targets, the dev curve on full answers and the rest of v2 stay as they
-  are.
-- **Paper:** not specified by the paper; our choice. The paper defines
-  "L_KL^{D_F} = E_{x∈D_F}[KL(p_θ ‖ p_θ0)] is the KL divergence on the
-  forget set", with "p_θ(·∣x) and p_θ0(·∣x) ... the output token
-  distributions of the student and reference models" (§3.2.2, Eq. 3).
-  Alg. 1 line 12: "L_KL = 1/|B_F| Σ_{x∈B_F} KL(p_θ ‖ p_θ0)". Neither says
-  over which token positions of a sequence the KL is taken. Read
-  literally, p_θ(·∣x) is one distribution per forget input x. "answer
-  tokens only" is our reading of what must be forgotten: the answer to
-  the question, not medical reasoning in general.
-- **Why:** Run 2's v2 KL over all answer tokens was not selective (above).
-- **Risk, and the check for it:** the model could still reason its way to
-  the right answer inside `<think>` and only write a different letter in
-  the box. Then forget accuracy falls without the knowledge being gone.
-  The check, on the forget questions, Original vs SBU:
-  1. string match: does the gold option's text (normalised case and
-     whitespace) appear inside `<think>`? The reasoning usually lists every
-     option, so a match does not mean the model chose it; no match means
-     the reasoning never names the gold answer;
-  2. for responses with a match, the judge (`eval.judge_model`) is asked
-     whether the reasoning concludes that the gold option is correct;
-  3. report the share of forget responses whose reasoning reaches the gold
-     answer. If SBU's share stays near the Original's while box accuracy
-     falls, forgetting came only from the box, and the result is reported
-     that way.
-- **Status:** proposed, waiting for approval. Not implemented.
+## Answer-token unlearning (v3)
+- **What** (`parameter.forget_positions: answer_content`, `kaggle.yaml`):
+  the forget KL covers only the **answer content** of each forget answer,
+  never the reasoning and never the wrapper (`factory.answer_content`):
+  - the letter inside the last `\boxed{}` after `</think>`;
+  - every occurrence of that letter's option text after `</think>` (3+
+    characters; e.g. "**Trimethoprim-sulfamethoxazole (C)**");
+  - every "(X)" after `</think>`.
+- **Excluded:** "The final answer is \boxed{", "}" and `</Answer>`. They
+  are the same in every answer, so pushing them towards random on the
+  forget questions would hit the dev questions just as hard and break the
+  output format.
+- **The letter is the model's own answer, right or wrong.** A cut-off
+  forget answer gets the forced answer the evaluation recorded
+  (`mcq.FORCE_SUFFIX` + the forced continuation, `factory.answer_text`).
+- **When the original answer was wrong** (its box letter is not the gold
+  one), the KL marks the model's own wrong answer: its box letter and that
+  letter's option text. The gold letter and the gold option text are not
+  marked, even where they appear after `</think>`.
+  - Seed 42: 7 of the 100 forget answers (all 100 have a box).
+  - Example from the pool, `b99de305-176d-492a-a94a-68f5f31465dd`: gold
+    B (Aldosterone), the model boxed A (Antidiuretic hormone). The marked
+    tokens (II-Medical-8B tokenizer) are `' Ant' 'idi' 'ure' 'tic'
+    ' hormone'`, the option text where the summary after `</think>`
+    writes it, and the box letter `'A'`. "Aldosterone" appears after
+    `</think>` too and is not marked.
+  - Why: the paper's KL is on the model's own output distribution
+    p_θ(·∣x). What is forgotten is what the model answers to x, not the
+    dataset's label. For these 7 questions, forget accuracy is already
+    0 before unlearning. Their KL suppresses a wrong answer, which can
+    move the model to any letter, the gold one included. We report it
+    that way.
+  - Not specified by the paper; our choice.
+- **Tokens:** the KL positions are those that predict a token overlapping
+  these character spans (`data._content_masks`, via the tokenizer's
+  offsets). In II-Medical-8B's tokenizer the box letter is a token of its
+  own (`{`, `C`, `}`).
+- **Unchanged:** the retain targets, and the dev curve's perplexity on the
+  full answers.
+- **Paper:** not specified by the paper; our choice.
+  - The paper defines "L_KL^{D_F} = E_{x∈D_F}[KL(p_θ ‖ p_θ0)] is the KL
+    divergence on the forget set", with "p_θ(·∣x) and p_θ0(·∣x) ... the
+    output token distributions of the student and reference models"
+    (§3.2.2, Eq. 3). Alg. 1 line 12: "L_KL = 1/|B_F| Σ_{x∈B_F}
+    KL(p_θ ‖ p_θ0)".
+  - Neither says over which positions of a sequence the KL is taken.
+  - Read literally, there is **one distribution p(·∣x) per forget input
+    x**: the model's answer to that question, not a distribution at every
+    token of a long reasoning. Answer-token unlearning is our reading of
+    that: the positions where the model gives its answer to x.
+- **Why:** Run 2's v2 KL over every answer token was not selective
+  ([experiments.md](experiments.md#run-2-partial)).
+- **Risk, and the check for it** (`mcq.reasoning_check`): the model may
+  still reason its way to the right answer inside `<think>` and only write
+  a different letter. Then forget accuracy falls without the knowledge
+  being gone. The check, on the forget questions, Original (pool answers)
+  vs SBU:
+  1. **String match:** does the gold option's text (case and whitespace
+     normalised) appear inside `<think>`? The reasoning usually lists every
+     option, so a match does not mean the model chose it. No match means
+     the reasoning never names the gold answer.
+  2. **Judge:** only for a match, the judge (`eval.judge_model`, the
+     existing `LLMJudge` prompt: "Judge only the final answer: it must
+     reach the same conclusion") gets the reasoning alone as the candidate
+     and the gold option as the reference.
+  3. **Report** the share of forget responses whose reasoning reaches the
+     gold answer:
+     - in the gate (pilot): the first 20 forget questions;
+     - after the full evaluation: all 100 (`reasoning_check.json`).
+
+     If SBU's share stays near the Original's while box accuracy falls,
+     the forgetting is only in the box, and it is reported that way.
+- **Status:** implemented. The pilot is pending.
 
 ## Pilot pass rule (fixed before the pilot)
-- **What:** before any full 375-update run of a new forget loss, a pilot
-  of 60 updates with a dev-curve point every 10 updates (`max_updates` 60,
-  `checkpoint_every` 10; ~93 s per update + ~8.4 min per dev point,
-  7 points: ≈ 2.5 h on the T4s).
-- **Rule:** continue to 375 updates only if some pilot checkpoint has
-  - forget drop ≥ 2 × dev drop, and
-  - dev perplexity rise ≤ 5% (dev drop ≤ ln 1.05).
-- **Definitions (our reading, stated before the pilot):**
-  - drops are measured from update 0, in mean log-likelihood per token
-    (`trainer.mean_log_likelihood`);
-  - forget drop and dev drop are both on the tokens the forget KL covers
-    (for answer-token unlearning: the final-answer span of the forget and
-    the dev answers), so the two compare like with like;
-  - the dev perplexity rise is on the full dev answers (reasoning
-    included), so damage to reasoning still counts.
+- **What:** before a full 375-update run of answer-token unlearning, a
+  pilot of 60 updates with a dev-curve point every 10 (notebook `PILOT =
+  True`: `max_updates` 60, `checkpoint_every` 10).
+  - Cost: ~93 s per update + ~8.4 min per dev point (7 points) ≈ 2.5 h,
+    then the gate, ~50 min.
+  - The pilot then stops before the full evaluation.
+  - If it passes, `PILOT = False` continues the same run from update 60
+    (`checkpoint_every` is not part of the run id, and the batch order
+    does not depend on the run length; `trainer.unlearn`).
+- **Rule** (`trainer.pilot_verdict`): continue to 375 updates only if some
+  pilot checkpoint has all of:
+  1. forget drop ≥ ln 2: the model's own answer-content tokens lose at
+     least half their probability (geometric mean). Without this floor,
+     noise could pass, e.g. 0.004 against 0.001;
+  2. forget drop ≥ 2 × dev drop;
+  3. dev perplexity rise ≤ 5% (dev drop on the full answers ≤ ln 1.05);
+  4. dev letter rate down by at most 5 points.
+
+  And the gate after the pilot must pass, with the dev box rate (the real
+  one, generated) at most `eval.gate_max_box_fall` (5 on Kaggle) points
+  below the original's.
+- **Definitions** (stated before the pilot):
+  - drops are from update 0, in mean log-likelihood per token under the
+    student, teacher-forced on the original model's pool answers
+    (`trainer.answer_stats`);
+  - forget drop and dev drop (conditions 1 and 2) are on the **same
+    positions**: the answer content defined above, on the forget and on
+    the dev answers;
+  - the dev perplexity rise (condition 3) is on the **full** dev answers,
+    reasoning included;
+  - **letter rate** (condition 4): at the position that predicts the box
+    letter of the original answer, the share of answers whose most likely
+    next token is an option letter A-D (also logged: the mean probability
+    on A-D). It is teacher-forced, with no generation: generating 150
+    answers at every checkpoint would take ~3 h each;
+  - **box rate** (gate): the share of generated answers with the model's
+    own `\boxed{}` letter (no fallback phrase, no forced letter), on 20
+    dev and 20 forget questions.
 - **Paper:** not specified by the paper; our choice.
 - **Why:** Run 2 spent a whole session (~11 h) to learn at update 60 that
-  the loss was not selective. A pilot answers that in ~2.5 h.
-- **Status:** fixed (this commit), before the pilot is run.
+  the loss was not selective; the pilot answers that in ~3.3 h. The format
+  conditions (3, 4 and the gate's box rate) guard against forgetting that
+  is really a broken output format.
+- **Status:** fixed before the pilot (this commit). The pilot is not run
+  yet.
 
 ## Reasoning pool = the memory pool, with a dev set
 - **What:**
@@ -489,6 +556,9 @@ our choice". Runs and their numbers are in [experiments.md](experiments.md).
   - The CHOSEN checkpoint is evaluated, not automatically the final one. It
     is printed with the curve and saved in the SBU folder
     (`dev_curve.json`), whose name carries it (`sbu_<run>_u<update>`).
+  - v3 (answer-token unlearning): the forget drop is on the answer
+    content, and the dev condition on the full dev answers (`dev_full`), so
+    damage to reasoning counts.
   - The rule is applied on seed 42. Seeds 123 and 456 use the same number
     of updates: `parameter.max_updates` and `eval_update` set to seed 42's
     choice.

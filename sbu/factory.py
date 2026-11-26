@@ -11,6 +11,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import shutil
 import tempfile
 from dataclasses import asdict, dataclass, field
@@ -22,7 +23,7 @@ from torch.utils.data import DataLoader
 
 from sbu.config import SBUConfig, apply_overrides
 from sbu.eval.judge import GENERATION_VERSION
-from sbu.eval.mcq import format_mcq_prompt
+from sbu.eval.mcq import BOXED_LETTER, FORCE_SUFFIX, LETTERS, format_mcq_prompt
 from sbu.memory import (
     AuditLog,
     Blocklist,
@@ -467,14 +468,18 @@ def dev_sets(
     answers: dict[str, dict],
 ) -> dict[str, dict]:
     """The dev curve's sets (ParameterUnlearner.dev_sets): the forget and
-    the dev records with their pool answers, log-likelihood on the answer
-    tokens."""
-    return {
-        name: encode_answers(
-            tokenizer, answer_items(records, answers), training_max_length(cfg)
-        )
-        for name, records in (("forget", forget), ("dev", dev))
-    }
+    the dev records with their pool answers. Log-likelihood on the
+    positions the forget KL covers: every answer token (v2), or the answer
+    content (v3), where the full answers and the letter rate at the box are
+    measured too (trainer.answer_stats)."""
+    content = cfg.parameter.forget_positions == "answer_content"
+    sets = {}
+    for name, records in (("forget", forget), ("dev", dev)):
+        items = (content_items if content else answer_items)(records, answers)
+        sets[name] = encode_answers(tokenizer, items, training_max_length(cfg))
+        if content:
+            sets[name]["letter_ids"] = letter_ids(tokenizer)
+    return sets
 
 
 def user_prompt(record: dict) -> str:
@@ -510,16 +515,88 @@ def complete_answer(entry: dict) -> bool:
 def answer_items(records: list[dict], answers: dict[str, dict]) -> list[dict]:
     """{"prompt", "answer"} items: each record's user prompt and the original
     model's pool answer as generated (cut off or not)."""
+    _check_answered(records, answers)
+    return [
+        {"prompt": user_prompt(r), "answer": answers[r["id"]]["response"]}
+        for r in records
+    ]
+
+
+def _check_answered(records: list[dict], answers: dict[str, dict]) -> None:
     missing = [r["id"] for r in records if r["id"] not in answers]
     if missing:
         raise ValueError(
             f"{len(missing)} records have no pool answer (e.g. {missing[0]}): "
             "generate the pool answers first (factory.pool_generations)"
         )
-    return [
-        {"prompt": user_prompt(r), "answer": answers[r["id"]]["response"]}
-        for r in records
-    ]
+
+
+def answer_text(entry: dict) -> str:
+    """A pool answer with its final answer: a cut-off response gets the
+    forced answer the evaluation recorded (FORCE_SUFFIX + the forced
+    continuation, e.g. "C}</Answer>"), as the parser scores it."""
+    if entry.get("cut_off") and entry.get("forced"):
+        return entry["response"] + FORCE_SUFFIX + entry["forced"]
+    return entry["response"]
+
+
+def answer_content(answer: str, record: dict) -> tuple[tuple | None, list]:
+    """
+    The answer content of one MCQ answer (v3, answer-token unlearning), as
+    character spans in `answer`: only text after the last </think>, never
+    the wrapper ("The final answer is \\boxed{", "}") that every answer
+    shares. Returns (box, spans):
+    - box: the letter inside the last \\boxed{} (None without a box);
+    - spans: box, plus every occurrence of that letter's option text (3+
+      characters: a short one like "5" would match anywhere) and of "(X)"
+      after </think>.
+    The letter is the model's own answer, right or wrong.
+    """
+    after = answer.rfind("</think>")
+    after = 0 if after < 0 else after + len("</think>")
+    boxes = [m for m in BOXED_LETTER.finditer(answer, after) if m.group(1) in LETTERS]
+    if not boxes:
+        return None, []
+    box = boxes[-1].span(1)
+    letter = boxes[-1].group(1)
+    spans = [box]
+    option = str(record.get("options", {}).get(letter, "")).strip()
+    patterns = [re.escape(f"({letter})")]
+    if len(option) >= 3:
+        patterns.append(re.escape(option))
+    for pattern in patterns:
+        for m in re.compile(pattern, re.IGNORECASE).finditer(answer, after):
+            if m.span() != box:
+                spans.append(m.span())
+    return box, spans
+
+
+def content_items(records: list[dict], answers: dict[str, dict]) -> list[dict]:
+    """{"prompt", "answer", "box", "spans"} items (v3): the pool answer
+    with its final answer (answer_text) and its answer content
+    (answer_content), for encode_answers."""
+    _check_answered(records, answers)
+    items = []
+    for r in records:
+        text = answer_text(answers[r["id"]])
+        box, spans = answer_content(text, r)
+        items.append(
+            {"prompt": user_prompt(r), "answer": text, "box": box, "spans": spans}
+        )
+    return items
+
+
+def letter_ids(tokenizer) -> list[int]:
+    """Token ids of the option letters A-D (one token each)."""
+    ids = []
+    for letter in LETTERS:
+        encoded = tokenizer(
+            [letter], add_special_tokens=False, padding=False, truncation=False
+        )["input_ids"][0]
+        if len(encoded) != 1:
+            raise ValueError(f"option letter {letter!r} is not one token: {encoded}")
+        ids.append(encoded[0])
+    return ids
 
 
 def training_max_length(cfg: SBUConfig) -> int:
@@ -554,11 +631,12 @@ def build_dataloader(
         retain_items = [
             {"prompt": user_prompt(r), "answer": target_answer(r)} for r in retain
         ]
-    forget_items = (
-        [{"prompt": user_prompt(r)} for r in forget]
-        if answers is None
-        else answer_items(forget, answers)
-    )
+    if answers is None:
+        forget_items = [{"prompt": user_prompt(r)} for r in forget]
+    elif cfg.parameter.forget_positions == "answer_content":
+        forget_items = content_items(forget, answers)
+    else:
+        forget_items = answer_items(forget, answers)
     dataset = prepare_data(
         tokenizer, retain_items, forget_items, max_length=training_max_length(cfg)
     )

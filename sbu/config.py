@@ -45,6 +45,11 @@ REFERENCE_MODES = ("random", "uniform")
 # Retain targets: "short" = "The answer is X. text \boxed{X}" (v1, run 1);
 # "reasoning" = the original model's own complete answer from the pool (v2)
 RETAIN_TARGETS = ("short", "reasoning")
+# Which positions of a forget answer the KL covers (with pool answers):
+# "answer" = every answer token (v2); "answer_content" = only the answer
+# content after </think>: the letter in \boxed{} and the chosen option's
+# text and "(X)" (v3, answer-token unlearning; docs/decisions.md)
+FORGET_POSITIONS = ("answer", "answer_content")
 BNB_QUANT_TYPES = ("nf4", "fp4")
 # Attention + MLP projections of Qwen2/Qwen3 (and most Llama-style models)
 LORA_TARGET_MODULES = (
@@ -116,6 +121,7 @@ class ParameterConfig:
     # on the dev curve (seed 42), or a number (later seeds use seed 42's)
     eval_update: str | int = "rule"
     retain_targets: str = "short"
+    forget_positions: str = "answer"
     batch_size: int = 2  # sequences per optimizer batch (sampler)
     # Sequences per forward pass within a batch; None = the whole batch. With
     # 1, each sequence runs alone and the logits and losses are computed in
@@ -204,6 +210,9 @@ class EvalConfig:
     # The gate passes when at least this share of those answers reasons
     # (contains <think>; docs/decisions.md)
     gate_think_share: float = 0.8
+    # ... and when the dev box rate (answers with the model's own \\boxed{}
+    # letter) is at most this many percentage points below the original's
+    gate_max_box_fall: float = 5.0
     # True: generate on every visible GPU, one copy of the student per GPU
     # (factory.eval_replicas); needs the student on one GPU (device_map null)
     data_parallel: bool = False
@@ -276,6 +285,10 @@ class SBUConfig:
             errors.append("eval.top_p must be in (0, 1]")
         if self.parameter.retain_targets not in RETAIN_TARGETS:
             errors.append(f"parameter.retain_targets must be one of {RETAIN_TARGETS}")
+        if self.parameter.forget_positions not in FORGET_POSITIONS:
+            errors.append(
+                f"parameter.forget_positions must be one of {FORGET_POSITIONS}"
+            )
         if self.parameter.max_updates is not None and self.parameter.epochs != 1:
             errors.append("parameter.max_updates needs parameter.epochs: 1")
         eval_update = self.parameter.eval_update
@@ -287,6 +300,8 @@ class SBUConfig:
             errors.append("parameter.micro_batch_size must be 1 or null")
         if not 0 <= self.eval.gate_think_share <= 1:
             errors.append("eval.gate_think_share must be in [0, 1]")
+        if not 0 <= self.eval.gate_max_box_fall <= 100:
+            errors.append("eval.gate_max_box_fall must be in [0, 100] (points)")
         if self.data.dev_size < 0:
             errors.append("data.dev_size must be >= 0")
         if self.data.qf + self.data.dev_size >= self.memory.store_size:
