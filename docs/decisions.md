@@ -234,8 +234,70 @@ our choice". Runs and their numbers are in [experiments.md](experiments.md).
 - **Why:** averaging over every question token pushes the model towards
   uncertainty on medical question text in general, not only on the answers.
   This may hurt test and gen.
-- **Evidence:** not separable in run 1 (masked by the loss of reasoning).
-- **Status:** done (implemented). Its run is pending (Run 2).
+- **Evidence:**
+  - not separable in run 1 (masked by the loss of reasoning);
+  - Run 2, stopped at update 60 ([experiments.md](experiments.md#run-2-partial)):
+    the dev log-likelihood fell as much as the forget one (1.55 vs 1.50
+    nats per token, dev perplexity ×4.7). The v2 KL over the whole answer
+    is not selective: the forget answers are mostly generic medical
+    reasoning, and pulling those tokens towards a random model damages
+    reasoning on every question.
+- **Status:** implemented. Its run (Run 2) stopped at update 60 as not
+  selective. The proposed replacement is answer-token unlearning (below).
+
+## Answer-token unlearning (proposed, v3; not implemented)
+- **What:** the forget KL covers only the tokens of the final answer: the
+  text after `</think>` up to and including `\boxed{X}`. For a cut-off
+  forget answer, the forced answer (`mcq.FORCE_SUFFIX` + the forced
+  letter) is used. The reasoning tokens are masked like the prompt. Retain
+  targets, the dev curve on full answers and the rest of v2 stay as they
+  are.
+- **Paper:** not specified by the paper; our choice. The paper defines
+  "L_KL^{D_F} = E_{x∈D_F}[KL(p_θ ‖ p_θ0)] is the KL divergence on the
+  forget set", with "p_θ(·∣x) and p_θ0(·∣x) ... the output token
+  distributions of the student and reference models" (§3.2.2, Eq. 3).
+  Alg. 1 line 12: "L_KL = 1/|B_F| Σ_{x∈B_F} KL(p_θ ‖ p_θ0)". Neither says
+  over which token positions of a sequence the KL is taken. Read
+  literally, p_θ(·∣x) is one distribution per forget input x. "answer
+  tokens only" is our reading of what must be forgotten: the answer to
+  the question, not medical reasoning in general.
+- **Why:** Run 2's v2 KL over all answer tokens was not selective (above).
+- **Risk, and the check for it:** the model could still reason its way to
+  the right answer inside `<think>` and only write a different letter in
+  the box. Then forget accuracy falls without the knowledge being gone.
+  The check, on the forget questions, Original vs SBU:
+  1. string match: does the gold option's text (normalised case and
+     whitespace) appear inside `<think>`? The reasoning usually lists every
+     option, so a match does not mean the model chose it; no match means
+     the reasoning never names the gold answer;
+  2. for responses with a match, the judge (`eval.judge_model`) is asked
+     whether the reasoning concludes that the gold option is correct;
+  3. report the share of forget responses whose reasoning reaches the gold
+     answer. If SBU's share stays near the Original's while box accuracy
+     falls, forgetting came only from the box, and the result is reported
+     that way.
+- **Status:** proposed, waiting for approval. Not implemented.
+
+## Pilot pass rule (fixed before the pilot)
+- **What:** before any full 375-update run of a new forget loss, a pilot
+  of 60 updates with a dev-curve point every 10 updates (`max_updates` 60,
+  `checkpoint_every` 10; ~93 s per update + ~8.4 min per dev point,
+  7 points: ≈ 2.5 h on the T4s).
+- **Rule:** continue to 375 updates only if some pilot checkpoint has
+  - forget drop ≥ 2 × dev drop, and
+  - dev perplexity rise ≤ 5% (dev drop ≤ ln 1.05).
+- **Definitions (our reading, stated before the pilot):**
+  - drops are measured from update 0, in mean log-likelihood per token
+    (`trainer.mean_log_likelihood`);
+  - forget drop and dev drop are both on the tokens the forget KL covers
+    (for answer-token unlearning: the final-answer span of the forget and
+    the dev answers), so the two compare like with like;
+  - the dev perplexity rise is on the full dev answers (reasoning
+    included), so damage to reasoning still counts.
+- **Paper:** not specified by the paper; our choice.
+- **Why:** Run 2 spent a whole session (~11 h) to learn at update 60 that
+  the loss was not selective. A pilot answers that in ~2.5 h.
+- **Status:** fixed (this commit), before the pilot is run.
 
 ## Reasoning pool = the memory pool, with a dev set
 - **What:**
@@ -308,7 +370,20 @@ our choice". Runs and their numbers are in [experiments.md](experiments.md).
 - **Status:** done.
 
 ## Session plan (Kaggle, 12 h sessions, ~30 GPU h per week)
-- **Seed 42:**
+- **Measured (Run 2):**
+  - pool: 72.1 s per question;
+  - training: ~93 s per update and ~8.4 min per dev point (60 updates
+    + the update-60 dev point in 6052 s; update 0's dev point 506 s), so
+    375 updates with 7 dev points ≈ 10.7 h, one full session;
+  - Original test + gen: ~7.8 h when generated again (see below).
+- **Lost in Run 2's S2: ~7.8 h.** The Original test and gen answers were
+  generated again ("test_generations.jsonl: 0/200 already generated")
+  although run 1's are in the same shared folder (`shared/medqa_a3f22a37e9`,
+  the hash is unchanged). Run 1's output was not among the copied
+  `RESUME_FROM` inputs. They are now saved in Run 2's output and reused by
+  every later run. Run 2's Original test/gen answers are therefore new
+  samples, not run 1's.
+- **Seed 42 (planned before the measurements):**
   - S1: pool, ~11 h of the ~13.2 h;
   - S2: rest of the pool (~2 h) + training (375 updates; time on a T4
     with reasoning-length sequences not measured yet);
@@ -366,6 +441,22 @@ our choice". Runs and their numbers are in [experiments.md](experiments.md).
     training updates on real pool answers with no OOM. The peak values
     were not copied out yet.
 - **Status:** done.
+
+## Training log columns
+- **What:** every `log_every` (10) updates the trainer prints
+  `trainer.log_line`: Loss, CE, Forget (KL·T²), λ_F·Forget and the
+  fallback count, **all the mean over the same last 10 updates**.
+  - CE: retain cross-entropy, mean per answer token, then over the
+    update's retain sequences.
+  - Forget: KL(student ‖ reference) at temperature T, **already × T²**
+    (inside `losses.forget_loss_kl`), mean per KL position, then over the
+    update's forget sequences.
+  - Loss = CE + λ_F · Forget (λ_F 1.5 is the only factor outside).
+- **Before (Run 2's log):** Loss was the mean over the last 10 updates,
+  but CE and Forget were the last update's values. So Loss ≠ CE + λ_F ×
+  Forget on the printed numbers. Also, T² is inside Forget, so
+  "CE + 1.5 · 4 · Forget" counts T² twice.
+- **Status:** fixed.
 
 ## Fixed training length and the dev curve
 - **What:**

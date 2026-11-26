@@ -100,6 +100,30 @@ def update_dir(checkpoint_dir: str | Path, update: int) -> Path:
     return Path(checkpoint_dir) / f"update_{update:04d}"
 
 
+def log_line(step: int, steps: list[dict]) -> str:
+    """
+    The training-log line at `step`, every column the mean over the same
+    steps (the last log_every, one optimizer update each here): Loss = CE + λ_F·Forget, CE = retain cross-entropy
+    (mean per answer token, then over the step's retain sequences), Forget
+    = KL(student ‖ reference) at temperature T, already x T² (mean per
+    KL position, then over the step's forget sequences), λ_F·Forget = its
+    weighted share of the loss. Fallback: steps that used the entropy loss.
+    """
+    n = len(steps)
+
+    def mean(key):
+        return sum(s[key] for s in steps) / n
+
+    lambda_f = steps[-1]["lambda_f"]
+    fallbacks = sum(bool(s["entropy_fallback_used"]) for s in steps)
+    return (
+        f"  Step {step} (mean of last {n}) | "
+        f"Loss: {mean('total'):.4f} | CE: {mean('retain_ce'):.4f} | "
+        f"Forget (KL·T²): {mean('forget'):.4f} | "
+        f"λ_F·Forget: {lambda_f * mean('forget'):.4f} | Fallback: {fallbacks}/{n}"
+    )
+
+
 def choose_update(
     curve: list[dict], forget_key: str = "forget", dev_key: str = "dev"
 ) -> dict:
@@ -724,16 +748,11 @@ class ParameterUnlearner:
                             raise SessionTimeUp(stop_message())
 
                 if global_step % log_every == 0:
-                    avg_loss = sum(epoch_losses[-log_every:]) / min(
-                        log_every, len(epoch_losses)
-                    )
-                    fb = "yes" if loss_dict["entropy_fallback_used"] else "no"
                     print(
-                        f"  Step {global_step} | "
-                        f"Loss: {avg_loss:.4f} | "
-                        f"CE: {loss_dict['retain_ce']:.4f} | "
-                        f"Forget: {loss_dict['forget']:.4f} | "
-                        f"Fallback: {fb}"
+                        log_line(
+                            global_step,
+                            history[-min(log_every, len(epoch_losses)) :],
+                        )
                     )
 
             if len(epoch_losses) % self.gradient_accumulation_steps:

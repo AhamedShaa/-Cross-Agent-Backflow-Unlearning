@@ -9,7 +9,7 @@ from transformers import Qwen2Config, Qwen2ForCausalLM
 from sbu.parameter.data import UnlearningDataset, create_dataloader, split_batch
 from sbu.parameter.lora_utils import default_lora_config
 from sbu.parameter.losses import forget_loss_kl, retain_loss
-from sbu.parameter.trainer import ParameterUnlearner, choose_update
+from sbu.parameter.trainer import ParameterUnlearner, choose_update, log_line
 from sbu.session import SessionTimeUp
 
 
@@ -759,3 +759,23 @@ def test_memory_test_runs_both_sequences_without_an_update():
     assert all(p.grad is None for p in unlearner.student.parameters())
     for name, param in _adapters(unlearner).items():
         assert torch.equal(param, before[name])  # no optimizer step
+
+
+def test_log_line_averages_every_column_over_the_same_steps():
+    # Run 2's log mixed a 10-step mean (Loss) with the last step's CE and
+    # Forget, so Loss != CE + λ_F·Forget on the printed numbers
+    steps = [
+        {
+            "total": ce + 1.5 * kl,
+            "retain_ce": ce,
+            "forget": kl,
+            "lambda_f": 1.5,
+            "entropy_fallback_used": fb,
+        }
+        for ce, kl, fb in ((1.0, 10.0, False), (0.5, 2.0, True))
+    ]
+    line = log_line(20, steps)
+    assert "Step 20 (mean of last 2)" in line
+    # mean CE 0.75, mean KL·T² 6.0, λ_F·Forget 9.0, Loss 9.75 = 0.75 + 9.0
+    assert "Loss: 9.7500 | CE: 0.7500 | Forget (KL·T²): 6.0000" in line
+    assert "λ_F·Forget: 9.0000 | Fallback: 1/2" in line

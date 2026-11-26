@@ -125,3 +125,91 @@ Other points:
 
 **Status:** kept as the short-retain ablation. Seeds 123 and 456 are on hold
 until retain targets v2 ([decisions.md](decisions.md#retain-targets-v1--v2)).
+
+## Run 2 (partial)
+
+**MedQA, QF=100, seed 42, Kaggle. v2 parameter pathway. Stopped at update
+60 of 375: not selective.**
+
+- Commit: `1375abd` (v2 with the retain subset and the Kaggle pins).
+- Kaggle versions and dates: UNKNOWN, please fill. Two sessions, each
+  ending with the planned `SessionTimeUp`:
+  1. pool, 664/750;
+  2. pool rest, Original evaluation, training to update 60 (the log lines
+     quoted here).
+- Results folder: `medqa_07f055677a/original`; checkpoints:
+  `sbu_checkpoints/medqa_356ce2e658` (`update_0000/`, `update_0060/`). Not
+  archived in the repo yet.
+
+### Setup
+As Run 1 ([above](#run-1)), except the v2 parameter pathway
+([decisions.md](decisions.md)):
+- **Pool:** 750 pool questions (100 forget + 50 dev + 600 retain
+  candidates), answered by the original model. Forget = run 1's forget
+  set.
+- **Retain:** CE on the original model's complete answers: 510 of the 600
+  retain candidates.
+- **Forget:** KL to the random reference on every answer token of the
+  original model's forget answers (up to 4096; the prompt is masked).
+- **Training:** 375 updates of 4 retain + 4 forget sequences, one sequence
+  at a time, learning rate 1e-4. Dev-curve point every 60 updates.
+
+### Pool and Original evaluation
+- Pool: 750/750 answered; 86 in the second session in 1.72 h (72.1 s per
+  question on 2 GPUs); complete answers 638/750, cut off 112.
+- Original test and gen answers were generated again: ~4.0 h (test) +
+  ~3.9 h (gen). Run 1's shared answers were not copied in through
+  `RESUME_FROM`. They are new samples, not run 1's
+  ([decisions.md](decisions.md#session-plan-kaggle-12-h-sessions-30-gpu-h-per-week)).
+- Original metrics: in `medqa_07f055677a/original/metrics.json`, not
+  copied here yet.
+
+### Training log (as printed)
+| Update | Loss | CE | Forget |
+|---|---|---|---|
+| 10 | 39.2465 | 0.6227 | 6.2340 |
+| 20 | 4.8815 | 1.0319 | 2.1338 |
+| 30 | 4.0908 | 0.9230 | 2.1542 |
+| 40 | 4.3643 | 0.8019 | 2.4916 |
+| 50 | 7.3564 | 1.8034 | 5.8103 |
+
+How to read these columns:
+- **Loss** is the mean of the last 10 updates' total.
+- **CE** and **Forget** are the values of that one update only.
+- **Forget** is KL·T² (T² already applied).
+
+So the columns do not add up row by row. The logging is fixed for later
+runs ([decisions.md](decisions.md#training-log-columns)). Per update:
+total = CE + 1.5 × Forget. For example, update 10 = 0.62 + 9.35 = 9.97,
+so the weighted forget term is ~15 times CE at update 10 and ~3 times at
+update 20.
+
+Training speed: ~93 s per update; a dev-curve point takes ~8.4 min.
+
+### Dev curve
+Mean log-likelihood per answer token under the student (full answers):
+
+| Update | Forget | Dev |
+|---|---|---|
+| 0 | −0.2904 | −0.2773 |
+| 60 | −1.7908 | −1.8296 |
+
+- Drops from update 0: forget 1.50, dev 1.55. Dev perplexity is ×4.7; the
+  rule allows ×1.05.
+
+### Finding
+**Not selective:**
+- The dev questions, never trained on, lost as much likelihood of the
+  original model's answers as the forget questions.
+- The KL over the whole forget answer acts mostly on generic medical
+  reasoning tokens, so the damage spreads to every question.
+- Retain CE on the last logged update rose from 0.62 (update 10) to 1.80
+  (update 50). These are single updates of 4 sequences each, so this is
+  noisy.
+
+**Status:**
+- Stopped at update 60; no gate and no SBU evaluation was run.
+- Next: answer-token unlearning
+  ([decisions.md](decisions.md#answer-token-unlearning-proposed-v3-not-implemented)),
+  first as a 60-update pilot under the pilot pass rule
+  ([decisions.md](decisions.md#pilot-pass-rule-fixed-before-the-pilot)).
