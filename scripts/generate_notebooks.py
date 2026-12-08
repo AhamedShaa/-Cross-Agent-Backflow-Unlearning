@@ -445,6 +445,7 @@ COLAB_SETUP = """# Colab (browser or the VS Code Colab extension) or Kaggle: get
 # code from GitHub and install what the platform lacks. Locally (and on
 # Vast.ai) this cell does nothing. Code changes arrive only after a git push.
 import base64
+import glob
 import importlib.util
 import os
 import shutil
@@ -460,7 +461,10 @@ IN_COLAB = importlib.util.find_spec("google.colab") is not None and not IN_KAGGL
 
 # Kaggle: continue from previous versions' saved output, attached with
 # Add Input -> Notebook Output (README, "Running on Kaggle"). [] = fresh.
-RESUME_FROM = []  # e.g. ["/kaggle/input/<notebook-slug>"]
+# Path: the parent of sbu_results, from
+# !find /kaggle/input -maxdepth 5 -type d -name sbu_results
+# Set it again after every GitHub re-import (the import resets it to [])
+RESUME_FROM = []  # e.g. ["/kaggle/input/notebooks/<user>/<notebook-slug>"]
 # Kaggle stops a session at 12 h and a killed version can lose its output:
 # after this many hours no new batch starts, training stops at its next
 # checkpoint, and the notebook ends with SessionTimeUp, everything saved
@@ -520,13 +524,26 @@ if IN_KAGGLE:
             os.environ[name] = UserSecretsClient().get_secret(name)
         except Exception:
             print(f"Kaggle secret {name} not set")
-    # Finished stages and checkpoints are found again by their folder names
+    # Finished stages and checkpoints are found again by their folder names.
+    # A wrong path raises: skipped silently, it regenerated the pool (arm C)
     for source in RESUME_FROM:
-        for folder in ("sbu_results", "sbu_checkpoints"):
-            if os.path.isdir(f"{source}/{folder}"):
-                print(f"Copying {source}/{folder} to /kaggle/working...", flush=True)
-                shutil.copytree(f"{source}/{folder}", f"/kaggle/working/{folder}",
-                                dirs_exist_ok=True)
+        folders = [f for f in ("sbu_results", "sbu_checkpoints")
+                   if os.path.isdir(f"{source}/{f}")]
+        if not folders:
+            raise FileNotFoundError(
+                f"RESUME_FROM: {source} is missing or holds neither sbu_results nor "
+                "sbu_checkpoints. Find the path: "
+                "!find /kaggle/input -maxdepth 5 -type d -name sbu_results")
+        for folder in folders:
+            print(f"Copying {source}/{folder} to /kaggle/working...", flush=True)
+            shutil.copytree(f"{source}/{folder}", f"/kaggle/working/{folder}",
+                            dirs_exist_ok=True)
+    # What was restored: the pool and the original model's shared answers
+    restored = "/kaggle/working/sbu_results"
+    for path in sorted(glob.glob(f"{restored}/pool/*/pool_generations.jsonl")
+                       + glob.glob(f"{restored}/shared/*/*_generations.jsonl")):
+        with open(path, encoding="utf-8") as f:
+            print(f"Restored {sum(1 for _ in f)} answers: {path}", flush=True)
 
 if IN_COLAB or IN_KAGGLE:
     repo = "/content/sbu-project" if IN_COLAB else f"{SCRATCH}/sbu-project"

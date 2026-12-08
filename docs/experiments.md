@@ -227,3 +227,19 @@ Mean log-likelihood per answer token under the student (full answers):
     answer tokens (B, this run's setting) or answer content (C,
     [decisions.md](decisions.md#answer-token-unlearning-v3));
   - 60 updates each, one arm per session.
+
+## Pilot arm C, attempt 1 (stopped, no results)
+
+- Commit: `3f733c7`. Kaggle version and date: UNKNOWN, please fill.
+- Stopped by hand at the pool cell. The log said "100/750 needed answered
+  (100 copied from earlier runs)", and the cell began generating the
+  other 650 at ~96 s each (~16 h, past the session limit).
+- **Cause:** the `RESUME_FROM` path did not match Kaggle's mount
+  (`/kaggle/input/notebooks/<user>/<slug>/`). The setup skipped it
+  silently.
+  - Run 2's output was complete: 750 pool answers; 200 test + 200 gen
+    shared answers.
+  - The folder hashes are the same at `1375abd` and `3f733c7`.
+- **Fix:** a wrong path now raises, and the setup prints the restored
+  counts ([decisions.md](decisions.md#session-plan-kaggle-12-h-sessions-30-gpu-h-per-week)).
+  No training ran, and nothing from this attempt is used.

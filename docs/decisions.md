@@ -560,6 +560,23 @@ our choice". Runs and their numbers are in [experiments.md](experiments.md).
   `RESUME_FROM` inputs. They are now saved in Run 2's output and reused by
   every later run. Run 2's Original test/gen answers are therefore new
   samples, not run 1's.
+- **`RESUME_FROM` is checked loudly (after the first arm C attempt).**
+  - That attempt's pool cell found only 100/750 answers (the forget
+    answers, copied from the run 1 archive in the repo) and began
+    generating the other 650 (~16 h).
+  - Run 2's output holds all of them. A CPU-session check found 750 pool
+    answers and 200 test + 200 gen shared answers.
+  - Kaggle mounts notebook output at
+    `/kaggle/input/notebooks/<user>/<slug>/`, not `/kaggle/input/<slug>/`
+    as the README said. The setup skipped a path without `sbu_results`
+    without a message.
+  - Now the setup cell raises if a `RESUME_FROM` path is missing or holds
+    neither `sbu_results` nor `sbu_checkpoints`. After copying, it prints
+    the answers restored per pool and shared file, so the first minute
+    of the log shows what was restored.
+  - The README notes that a GitHub re-import resets `RESUME_FROM` to
+    `[]`.
+  - Not specified by the paper; our choice.
 - **Seed 42 (planned before the measurements):**
   - S1: pool, ~11 h of the ~13.2 h;
   - S2: rest of the pool (~2 h) + training (375 updates; time on a T4

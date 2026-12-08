@@ -235,18 +235,26 @@ the datasets the notebook needs into the repo's `data/`.
    sbu_results.zip sbu_results`, download the zip (Output panel → ⋮ →
    Download), upload it as a private dataset (Datasets → New Dataset) and
    attach that dataset.
-2. Find its path: `!ls /kaggle/input` (e.g. `/kaggle/input/sbu-03-medqa`;
-   it must contain `sbu_results/` and/or `sbu_checkpoints/`).
-3. In the setup cell set `RESUME_FROM = ["/kaggle/input/sbu-03-medqa"]` and
-   Save & Run All again. The cell copies both folders into
-   `/kaggle/working`; training resumes at the last saved update, finished
+2. Find its path: `!find /kaggle/input -maxdepth 5 -type d -name
+   sbu_results`. Kaggle mounts notebook output at
+   `/kaggle/input/notebooks/<user>/<notebook-slug>/`; the path is the
+   parent of `sbu_results/` (and/or `sbu_checkpoints/`).
+3. In the setup cell set
+   `RESUME_FROM = ["/kaggle/input/notebooks/<user>/sbu-03-medqa"]` and
+   Save & Run All again. A GitHub re-import resets `RESUME_FROM` to `[]`:
+   set it again after every re-import. A path that is missing or holds
+   neither folder stops the cell with an error. The cell copies both
+   folders into `/kaggle/working` and prints the answers restored per
+   pool and shared file (`Restored 750 answers: .../pool_generations.jsonl`);
+   training resumes at the last saved update, finished
    stages (original evaluation, trained adapters, post-unlearning
    evaluation) are found again and skipped, and the new version's output
    contains the old results plus the new ones. Do not change settings
    other than `parameter.epochs` if a run should continue.
 4. Notebook 08 reuses the adapters of 03-05: attach all three outputs and
-   list them, `RESUME_FROM = ["/kaggle/input/sbu-03-medqa",
-   "/kaggle/input/sbu-04-medmcqa", "/kaggle/input/sbu-05-medreason"]`.
+   list them, `RESUME_FROM = ["/kaggle/input/notebooks/<user>/sbu-03-medqa",
+   "/kaggle/input/notebooks/<user>/sbu-04-medmcqa",
+   "/kaggle/input/notebooks/<user>/sbu-05-medreason"]`.
 
 **Download the results**: the version's Output tab → Download, or
 `kaggle kernels output <user>/<notebook-slug> -p ./kaggle_backup`. The
