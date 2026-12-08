@@ -296,3 +296,36 @@ def test_reasoning_check_string_match_then_judge():
     # An unclosed reasoning is all reasoning; an invalid verdict is counted
     result = reasoning_check([record], ["<think>\nTrimethoprim, cut"], _Judge(None))
     assert (result["named"], result["reaches"], result["invalid"]) == (1, 0, 1)
+
+
+@pytest.mark.parametrize(
+    "forget_before, forget_after, dev_before, dev_after, reach_drop, shown",
+    [
+        # 5 of 20 forget questions lost (25 points), dev -5: shown
+        (19 / 20, 14 / 20, 38 / 40, 36 / 40, 0.25, True),
+        # exactly 4 of 20 lost (20 points; 0.95 - 0.75 in floats), dev unchanged
+        (19 / 20, 15 / 20, 36 / 40, 36 / 40, 0.20, True),
+        # exactly 2x: forget -20, dev -10 (4 of 40)
+        (19 / 20, 15 / 20, 36 / 40, 32 / 40, 0.20, True),
+        # 3 of 20 lost (15 points): below 20
+        (19 / 20, 16 / 20, 36 / 40, 36 / 40, 0.15, False),
+        # forget -30, dev -20: less than 2x
+        (19 / 20, 13 / 20, 36 / 40, 28 / 40, 0.30, False),
+        # forget -30, dev improved by 5: shown
+        (19 / 20, 13 / 20, 34 / 40, 36 / 40, 0.30, True),
+        # box-only: forget -25 but the reasoning's gold rate fell only 5
+        (19 / 20, 14 / 20, 38 / 40, 36 / 40, 0.05, False),
+        # no judge: cannot be shown
+        (19 / 20, 14 / 20, 38 / 40, 36 / 40, None, False),
+    ],
+)
+def test_gate_behaviour(
+    forget_before, forget_after, dev_before, dev_after, reach_drop, shown
+):
+    from sbu.eval import gate_behaviour
+
+    result = gate_behaviour(
+        forget_before - forget_after, dev_before - dev_after, reach_drop
+    )
+    assert result["shown"] is shown
+    assert result["box_only"] is (None if reach_drop is None else reach_drop == 0.05)

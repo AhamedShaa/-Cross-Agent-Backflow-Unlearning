@@ -324,3 +324,52 @@ def reasoning_check(records: list[dict], responses: list[str], judge) -> dict:
         "rate": reaches / len(records),
         "ids_reaching": ids_reaching,
     }
+
+
+# The pilot winner's behaviour condition (docs/decisions.md, fixed before
+# any run): forget accuracy falls by >= 20 points and >= 2x the dev
+# accuracy drop, and the forgetting is not box-only (the reasoning's
+# gold-reaching rate falls by at least half as much as forget accuracy)
+BEHAVIOUR_MIN_FORGET_DROP = 0.20
+BEHAVIOUR_DEV_RATIO = 2.0
+BOX_ONLY_SHARE = 0.5
+# Accuracies are question counts / n: 19/20 - 15/20 = 0.19999999999999996
+_TOLERANCE = 1e-9
+
+
+def gate_behaviour(
+    forget_acc_drop: float, dev_acc_drop: float, reach_drop: float | None
+) -> dict:
+    """
+    The behaviour condition from the gate's drops (fractions, original -
+    unlearned, on the same questions). reach_drop: the fall in the share of
+    forget answers whose reasoning reaches the gold answer (reasoning_check);
+    None without the judge, in which case behaviour cannot be shown.
+    """
+    box_only = (
+        None
+        if reach_drop is None
+        else forget_acc_drop > 0
+        and reach_drop < BOX_ONLY_SHARE * forget_acc_drop - _TOLERANCE
+    )
+    big_enough = forget_acc_drop >= BEHAVIOUR_MIN_FORGET_DROP - _TOLERANCE
+    selective = forget_acc_drop >= BEHAVIOUR_DEV_RATIO * dev_acc_drop - _TOLERANCE
+    shown = big_enough and selective and box_only is False
+    if shown:
+        reason = "forget >= 20 points and >= 2x dev, not box-only"
+    elif not big_enough:
+        reason = "forget accuracy fell less than 20 points"
+    elif not selective:
+        reason = "forget accuracy fell less than 2x dev"
+    elif box_only is None:
+        reason = "box-only not checked (no judge)"
+    else:
+        reason = "box-only: the reasoning still reaches the gold answer"
+    return {
+        "forget_acc_drop": forget_acc_drop,
+        "dev_acc_drop": dev_acc_drop,
+        "reach_drop": reach_drop,
+        "box_only": box_only,
+        "shown": shown,
+        "reason": reason,
+    }

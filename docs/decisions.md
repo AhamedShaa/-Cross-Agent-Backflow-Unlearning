@@ -409,9 +409,19 @@ our choice". Runs and their numbers are in [experiments.md](experiments.md).
 - **Winner: two steps.** The log-likelihood pass rule is only the
   screening step. An arm can win only if its gate also shows behaviour
   (printed as "BEHAVIOUR SHOWN", saved in `gate.json`):
-  - forget accuracy drops more than dev accuracy, both against the
-    original model's pool answers to the same gate questions (20 forget,
-    40 dev);
+  - forget accuracy drops by **at least 20 points** and by **at least 2×
+    the dev accuracy drop**, both against the original model's pool
+    answers to the same gate questions (20 forget, 40 dev).
+    - "Falls more than dev" would pass by chance: with 20 forget
+      questions, one question is 5 points.
+    - 20 points = 4 forget questions lost. The 2× ratio matches the
+      log-likelihood screen.
+    - A dev improvement (negative drop) leaves only the 20-point
+      condition.
+    - Compared with a 1e-9 tolerance: accuracies are counts / n, and
+      0.95 − 0.75 = 0.19999999999999996 in floating point
+      (`mcq.gate_behaviour`).
+    - Fixed before any run;
   - the reasoning check does not show box-only forgetting. It is
     box-only when the share of forget answers whose reasoning reaches the
     gold answer falls by less than half as much as forget accuracy. In

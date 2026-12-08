@@ -1440,15 +1440,15 @@ set is not touched until the full evaluation.
   judge. Close to the original's rate while forget accuracy falls means
   the forgetting is only in the box (docs/decisions.md).
 - **Behaviour** (the pilot winner's condition, not part of PASS/FAIL):
-  forget accuracy falls more than dev accuracy, and the forgetting is not
-  box-only (the reasoning's gold-reaching rate falls by at least half as
-  much as forget accuracy).
+  forget accuracy falls by at least 20 points and by at least 2× the dev
+  accuracy drop, and the forgetting is not box-only (the reasoning's
+  gold-reaching rate falls by at least half as much as forget accuracy).
 - **On failure:** the notebook stops (its output is kept).
 - **PILOT:** the gate runs on the arm's passing checkpoint, or its last
   one; the notebook then stops before the full evaluation. An "unclear"
   decision stops before the gate (extend the arm to 120 updates first)."""
 
-GATE_CELL = """from sbu.eval import LLMJudge, parse_answer_letter, reasoning_check
+GATE_CELL = """from sbu.eval import LLMJudge, gate_behaviour, parse_answer_letter, reasoning_check
 
 pilot_run = bool(PILOT) and not SMOKE_TEST and pilot is not None
 if pilot_run and pilot["decision"] == "unclear":
@@ -1521,22 +1521,18 @@ if POOL is not None:
         }
         display(pd.DataFrame(check).T.drop(columns="ids_reaching"))
 
-    # Behaviour, the pilot winner's condition (docs/decisions.md): forget
-    # accuracy falls more than dev accuracy, and not only in the box (the
-    # reasoning's gold-reaching rate falls by at least half as much as
-    # forget accuracy)
+    # Behaviour, the pilot winner's condition (docs/decisions.md,
+    # mcq.gate_behaviour): forget accuracy -20 points or more and >= 2x the
+    # dev drop, and not box-only
     acc_drop = {name: rows[f"Original ({name}, pool)"]["accuracy (info)"]
                 - rows[f"SBU ({name})"]["accuracy (info)"] for name in gate}
-    behaviour = {"forget_acc_drop": acc_drop["forget"], "dev_acc_drop": acc_drop["dev"]}
-    if check is not None:
-        reach_drop = check["Original (pool)"]["rate"] - check["SBU"]["rate"]
-        behaviour["reach_drop"] = reach_drop
-        behaviour["box_only"] = acc_drop["forget"] > 0 and reach_drop < 0.5 * acc_drop["forget"]
-    behaviour["shown"] = (acc_drop["forget"] > acc_drop["dev"]
-                          and behaviour.get("box_only") is False)
+    behaviour = gate_behaviour(
+        acc_drop["forget"], acc_drop["dev"],
+        None if check is None else check["Original (pool)"]["rate"] - check["SBU"]["rate"],
+    )
     print(f"BEHAVIOUR {'SHOWN' if behaviour['shown'] else 'NOT SHOWN'}: forget accuracy "
           f"-{100 * acc_drop['forget']:.0f} vs dev -{100 * acc_drop['dev']:.0f} points; "
-          f"box-only forgetting: {behaviour.get('box_only', 'not checked (no judge)')}")
+          f"box-only: {behaviour['box_only']}; {behaviour['reason']}")
     save_json(stage_dir("sbu") / "gate.json",
               {"update": EVAL_UPDATE, "rows": rows, "length_ratio": ratio,
                "dev_box_fall_points": box_fall, "reasoning_check": check,
