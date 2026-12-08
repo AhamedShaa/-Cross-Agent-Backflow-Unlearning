@@ -901,3 +901,23 @@ def test_answer_stats_letter_log_likelihood_is_the_box_letter_token():
     }
     stats = _v2_unlearner(micro_batch_size=1).answer_stats(encoding)
     assert stats["letter_ll"] == pytest.approx(stats["ll"], abs=1e-4)
+
+
+@pytest.mark.parametrize(
+    "point, decision, final_decision",
+    [
+        # forget drop 0.2 < 0.35 = ln 2 / 2: dev drop 0.15 >= 0.5 x 0.2 does
+        # not fail it (both too small to judge): unclear, then fail
+        (_pilot_point(60, -0.3, -0.25, -0.30, 1.0), "unclear", "fail"),
+        # ... but dev perplexity > +5% still fails it
+        (_pilot_point(60, -0.3, -0.25, -0.40, 1.0), "fail", "fail"),
+        # forget drop 0.4 >= 0.35: the ratio test applies (dev 0.25 >= 0.2)
+        (_pilot_point(60, -0.5, -0.35, -0.30, 1.0), "fail", "fail"),
+        # forget drop 0.4 >= 0.35, dev 0.1 < 0.2: within limits, below ln 2
+        (_pilot_point(60, -0.5, -0.2, -0.30, 1.0), "unclear", "fail"),
+    ],
+)
+def test_pilot_ratio_fail_test_starts_at_half_of_ln2(point, decision, final_decision):
+    start = _pilot_point(0, -0.1, -0.1, -0.30, 1.0)
+    assert pilot_verdict([start, point])["decision"] == decision
+    assert pilot_verdict([start, point], final=True)["decision"] == final_decision

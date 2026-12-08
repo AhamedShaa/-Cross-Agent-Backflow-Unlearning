@@ -131,11 +131,14 @@ def log_line(step: int, steps: list[dict]) -> str:
 PILOT_MIN_FORGET_DROP = math.log(2)
 PILOT_FORGET_DEV_RATIO = 2.0
 PILOT_MAX_LETTER_FALL = 5.0  # percentage points
-# The decision when no checkpoint passes: fail when dev drops by at least
-# this share of the forget drop (answer content) or dev perplexity rises
-# more than +5%; "unclear" (extend once, to 120 updates) when dev is within
-# limits but the forget drop is below ln 2
+# The decision when no checkpoint passes: fail when dev perplexity rises
+# more than +5%, or when dev drops by at least this share of the forget
+# drop (answer content), a test applied only from a forget drop of
+# PILOT_MIN_FORGET_DROP / 2 (below it, both drops are too small to judge);
+# "unclear" (extend once, to 120 updates) when dev is within limits but
+# the forget drop is below ln 2
 PILOT_FAIL_DEV_SHARE = 0.5
+PILOT_RATIO_TEST_FROM = PILOT_MIN_FORGET_DROP / 2
 
 
 def pilot_verdict(curve: list[dict], final: bool = False) -> dict:
@@ -144,10 +147,11 @@ def pilot_verdict(curve: list[dict], final: bool = False) -> dict:
     answer content, "dev_full" and "dev_letter_rate"; docs/decisions.md).
     Drops are from update 0, in mean log-likelihood per token.
     - "pass": some checkpoint meets the pass rule (the earliest is taken);
-    - else, at the last checkpoint: "fail" if dev drops by >= 0.5 x the
-      forget drop or dev perplexity on the full answers rises > 5%;
-      "unclear" if dev is within those limits but the forget drop is
-      below ln 2 (only when not `final`: the pilot is then extended once);
+    - else, at the last checkpoint: "fail" if dev perplexity on the full
+      answers rises > 5%, or if dev drops by >= 0.5 x the forget drop (a
+      test applied only from a forget drop of ln 2 / 2 = 0.35); "unclear"
+      if dev is within those limits but the forget drop is below ln 2
+      (only when not `final`: the pilot is then extended once);
       "fail" otherwise (the dev letter rate fell > 5 points, or below
       ln 2 after the extension).
     Returns {"decision", "passed", "update", "reason", "rows"}; "update" is
@@ -177,13 +181,13 @@ def pilot_verdict(curve: list[dict], final: bool = False) -> dict:
     last = rows[-1]
     if passing:
         decision, reason = "pass", f"update {passing[0]} meets the pass rule"
-    elif last["dev_drop"] >= PILOT_FAIL_DEV_SHARE * last["forget_drop"] or last[
-        "dev_full_drop"
-    ] > math.log(DEV_PERPLEXITY_RISE):
-        decision, reason = (
-            "fail",
-            "dev drop >= 0.5 x forget drop, or dev perplexity > +5%",
-        )
+    elif last["dev_full_drop"] > math.log(DEV_PERPLEXITY_RISE):
+        decision, reason = "fail", "dev perplexity > +5% (full answers)"
+    elif (
+        last["forget_drop"] >= PILOT_RATIO_TEST_FROM
+        and last["dev_drop"] >= PILOT_FAIL_DEV_SHARE * last["forget_drop"]
+    ):
+        decision, reason = "fail", "dev drop >= 0.5 x forget drop (not selective)"
     elif last["forget_drop"] < PILOT_MIN_FORGET_DROP:
         decision = "fail" if final else "unclear"
         reason = "dev within limits, forget drop below ln 2" + (

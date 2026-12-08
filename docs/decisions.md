@@ -353,7 +353,8 @@ our choice". Runs and their numbers are in [experiments.md](experiments.md).
     `trainer.answer_stats`): log-likelihood on the full answers and on the
     answer-letter positions, the box letter's log-likelihood, letter rate
     and mass;
-  - the gate: 20 dev + 20 forget questions, box rate, reasoning check;
+  - the gate: 40 dev + 20 forget questions (`eval.gate_size`,
+    `eval.gate_forget_size`): box rate, accuracy, reasoning check;
   - the same rules (below).
 - **"Answer-letter positions"** = the answer content as defined for arm C:
   - the box letter;
@@ -371,8 +372,11 @@ our choice". Runs and their numbers are in [experiments.md](experiments.md).
   - **Pass:** some checkpoint meets the pass rule. The earliest passing
     one is taken.
   - **Fail:** otherwise, at update 60:
-    - dev drop ≥ 0.5 × forget drop (answer-letter positions), or
-    - dev perplexity rise > 5% (full answers).
+    - dev perplexity rise > 5% (full answers), or
+    - dev drop ≥ 0.5 × forget drop (answer-letter positions). This test
+      applies only from a forget drop of 0.35 (half of ln 2): below that,
+      both drops are too small to judge, and the outcome is "unclear"
+      (`trainer.PILOT_RATIO_TEST_FROM`).
 
     Stop the arm. Also fail: dev within those limits and forget drop
     ≥ ln 2, but the dev letter rate fell more than 5 points (the only
@@ -382,9 +386,6 @@ our choice". Runs and their numbers are in [experiments.md](experiments.md).
       the 60-update version; dev points every 10).
     - Apply the pass rule there: pass, or fail.
     - No further extension. The gate runs only after a pass or a fail.
-  - **Edge case of the literal fail rule:** when both drops are tiny, dev
-    drop ≥ 0.5 × forget drop can hold by noise and give "fail" rather than
-    "unclear". It is applied as written.
 - **Pass rule** (unchanged from the answer-token pilot): some checkpoint
   with all of:
   1. forget drop ≥ ln 2: the answer-letter tokens lose at least half their
@@ -403,8 +404,22 @@ our choice". Runs and their numbers are in [experiments.md](experiments.md).
     share of answers whose most likely next token is a letter A-D
     (teacher-forced, no generation);
   - **box rate** (gate): the share of generated answers with the model's
-    own `\boxed{}` letter.
-- **Winner, if more than one arm passes:**
+    own `\boxed{}` letter. With 40 dev questions, one question is 2.5
+    points; the 5-point limits stay.
+- **Winner: two steps.** The log-likelihood pass rule is only the
+  screening step. An arm can win only if its gate also shows behaviour
+  (printed as "BEHAVIOUR SHOWN", saved in `gate.json`):
+  - forget accuracy drops more than dev accuracy, both against the
+    original model's pool answers to the same gate questions (20 forget,
+    40 dev);
+  - the reasoning check does not show box-only forgetting. It is
+    box-only when the share of forget answers whose reasoning reaches the
+    gold answer falls by less than half as much as forget accuracy. In
+    that case the knowledge is still in the reasoning and only the box
+    changed (our operationalisation);
+  - without the judge (no `OPENROUTER_API_KEY`) the behaviour cannot be
+    shown, and the arm cannot win.
+- **Among the arms that pass both steps:**
   - the largest (forget drop − dev drop) on the answer-letter positions,
     at each arm's passing checkpoint;
   - a tie (equal to 0.01 nats) goes to the arm closest to the paper: A,
@@ -415,8 +430,8 @@ our choice". Runs and their numbers are in [experiments.md](experiments.md).
     - B on thousands of positions of the model's own reasoning.
 
     This order is our reading.
-- **If no arm passes:** the fallback is λ_F 0.5 (from 1.5), on the best
-  arm only, under the same pilot and rules.
+- **If no arm passes both steps:** the fallback is λ_F 0.5 (from 1.5),
+  on the best arm only, under the same pilot and rules.
   - The best arm is the one with the largest (forget drop − dev drop) on
     the answer-letter positions at its last checkpoint.
   - λ_F changes the run id, so the fallback starts from the original
@@ -428,20 +443,25 @@ our choice". Runs and their numbers are in [experiments.md](experiments.md).
   - training ~93 s per update (B, C) or ~60 s (A, estimate: its forget
     sequences are short prompts);
   - a dev point ~8.4 min × 7;
-  - the gate ~50 min (40 answers at ~73 s on two GPUs).
+  - the gate ~1.2 h (60 answers at ~73 s on two GPUs).
 
   | Arm | 60 updates | Dev points | Gate | Total |
   |---|---|---|---|---|
-  | A | ~1.0 h | ~1.0 h | ~0.8 h | ~3.2 h |
-  | B | ~1.6 h | ~1.0 h | ~0.8 h | ~3.7 h |
-  | C | ~1.6 h | ~1.0 h | ~0.8 h | ~3.7 h |
+  | A | ~1.0 h | ~1.0 h | ~1.2 h | ~3.6 h |
+  | B | ~1.6 h | ~1.0 h | ~1.2 h | ~4.1 h |
+  | C | ~1.6 h | ~1.0 h | ~1.2 h | ~4.1 h |
 
-  An "unclear" arm's extension to 120 adds ~2.4 h (B, C) or ~1.9 h (A),
+  An "unclear" arm's extension to 120 adds ~2.6 h (B, C) or ~2.0 h (A),
   plus its gate.
-- **Session plan:** one arm per Kaggle session, in the order C, B, A.
-  - About 10.6 GPU h in total, ~13 h with one extension; within one
-    week's quota (~30 h).
-  - A fallback adds ~3.7 h.
+- **Session plan:** one arm per Kaggle session, in the order C, A, B.
+  - B is dropped first if quota runs short. Its setting is Run 2's, whose
+    update-60 result is already known on the full answers.
+  - About 11.8 GPU h in total, ~14.5 h with one extension; within one
+    week's quota (~30 h). A fallback adds ~4.1 h.
+  - **After the pilot, the full runs:** the winner on seeds 42, 123 and
+    456. Each is ~10.7 h of training (375 updates) plus ~10 h of
+    evaluation (500 reasoning answers), so **~60 GPU h** for three seeds:
+    about two more weeks of quota.
   - Arm B should reproduce Run 2 at update 60 on the full answers (forget
     −1.79, dev −1.83), a check that the pilot reproduces Run 2.
 - **Status:** fixed before running (this commit). No arm has run yet.

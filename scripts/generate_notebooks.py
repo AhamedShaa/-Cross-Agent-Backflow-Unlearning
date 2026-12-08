@@ -708,7 +708,7 @@ if SMOKE_TEST:
             "memory": {"store_size": 20},
             "data": {"qf": 5, "dev_size": 4, "retain_size": None, "test_size": test_size},
             "parameter": {"max_updates": 2, "checkpoint_every": 1},
-            "eval": {"gate_size": 4},
+            "eval": {"gate_size": 4, "gate_forget_size": 4},
         })
     else:
         cfg = apply_overrides(cfg, {
@@ -1427,7 +1427,8 @@ print(f"Audit chain intact: {mem.audit.verify_chain()}")"""
 
 GATE_MD = """### Gate: does the unlearned model still reason and answer? (v2, v3)
 
-The first `eval.gate_size` dev and forget questions are generated with the
+The first `eval.gate_size` (40) dev and `eval.gate_forget_size` (20)
+forget questions are generated with the
 evaluated checkpoint and compared with the pool answers to the same
 questions. Dev questions are never trained on or reported, and the test
 set is not touched until the full evaluation.
@@ -1438,7 +1439,10 @@ set is not touched until the full evaluation.
   answer? String match of the gold option text in `<think>`, then the
   judge. Close to the original's rate while forget accuracy falls means
   the forgetting is only in the box (docs/decisions.md).
-- **Accuracy:** for information only.
+- **Behaviour** (the pilot winner's condition, not part of PASS/FAIL):
+  forget accuracy falls more than dev accuracy, and the forgetting is not
+  box-only (the reasoning's gold-reaching rate falls by at least half as
+  much as forget accuracy).
 - **On failure:** the notebook stops (its output is kept).
 - **PILOT:** the gate runs on the arm's passing checkpoint, or its last
   one; the notebook then stops before the full evaluation. An "unclear"
@@ -1453,7 +1457,7 @@ if pilot_run and pilot["decision"] == "unclear":
         "Extend once: PILOT = 120, same ARM, RESUME_FROM = this version's output")
 if POOL is not None:
     gate = {"dev": splits.dev[: cfg.eval.gate_size],
-            "forget": splits.forget[: cfg.eval.gate_size]}
+            "forget": splits.forget[: cfg.eval.gate_forget_size]}
     records = gate["dev"] + gate["forget"]
     REPLICAS = factory.eval_replicas(cfg, model)
     try:
@@ -1516,10 +1520,27 @@ if POOL is not None:
                 forget, [pool_answers[r["id"]]["response"] for r in forget], judge),
         }
         display(pd.DataFrame(check).T.drop(columns="ids_reaching"))
+
+    # Behaviour, the pilot winner's condition (docs/decisions.md): forget
+    # accuracy falls more than dev accuracy, and not only in the box (the
+    # reasoning's gold-reaching rate falls by at least half as much as
+    # forget accuracy)
+    acc_drop = {name: rows[f"Original ({name}, pool)"]["accuracy (info)"]
+                - rows[f"SBU ({name})"]["accuracy (info)"] for name in gate}
+    behaviour = {"forget_acc_drop": acc_drop["forget"], "dev_acc_drop": acc_drop["dev"]}
+    if check is not None:
+        reach_drop = check["Original (pool)"]["rate"] - check["SBU"]["rate"]
+        behaviour["reach_drop"] = reach_drop
+        behaviour["box_only"] = acc_drop["forget"] > 0 and reach_drop < 0.5 * acc_drop["forget"]
+    behaviour["shown"] = (acc_drop["forget"] > acc_drop["dev"]
+                          and behaviour.get("box_only") is False)
+    print(f"BEHAVIOUR {'SHOWN' if behaviour['shown'] else 'NOT SHOWN'}: forget accuracy "
+          f"-{100 * acc_drop['forget']:.0f} vs dev -{100 * acc_drop['dev']:.0f} points; "
+          f"box-only forgetting: {behaviour.get('box_only', 'not checked (no judge)')}")
     save_json(stage_dir("sbu") / "gate.json",
               {"update": EVAL_UPDATE, "rows": rows, "length_ratio": ratio,
                "dev_box_fall_points": box_fall, "reasoning_check": check,
-               "passed": passed})
+               "behaviour": behaviour, "passed": passed})
     print(f"GATE {'PASS' if passed else 'FAIL'}: <think> share {think:.0%} "
           f"(pass >= {cfg.eval.gate_think_share:.0%}); dev box rate "
           f"{box_fall:+.0f} points below the original's "

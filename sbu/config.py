@@ -206,8 +206,11 @@ class DataConfig:
 class EvalConfig:
     batch_size: int = 8  # sequences generated together (per GPU)
     # Dev questions generated after training to check that the model still
-    # reasons (the gate), before the full evaluation
-    gate_size: int = 20
+    # reasons and answers (the gate), before the full evaluation (40: one
+    # question is 2.5 points of the box rate)
+    gate_size: int = 40
+    # Forget questions in the gate (forget accuracy, reasoning check)
+    gate_forget_size: int = 20
     # The gate passes when at least this share of those answers reasons
     # (contains <think>; docs/decisions.md)
     gate_think_share: float = 0.8
@@ -334,6 +337,7 @@ class SBUConfig:
             "data.qf",
             "eval.batch_size",
             "eval.gate_size",
+            "eval.gate_forget_size",
             "memory.top_k",
             "lora.r",
             "parameter.loss_chunk",

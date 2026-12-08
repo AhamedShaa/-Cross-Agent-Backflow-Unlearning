@@ -790,6 +790,7 @@ def test_fixed_updates_name_the_evaluated_update(tmp_path):
         ),
         ({"parameter": {"micro_batch_size": 0}}, "micro_batch_size"),
         ({"eval": {"gate_max_box_fall": 101}}, "gate_max_box_fall"),
+        ({"eval": {"gate_forget_size": 0}}, "gate_forget_size"),
     ],
 )
 def test_v2_settings_are_validated(overrides, message):
