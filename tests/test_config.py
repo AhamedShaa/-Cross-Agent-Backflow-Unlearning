@@ -939,3 +939,62 @@ def test_forget_positions_are_validated_and_part_of_the_run_id(tmp_path):
     base = config_from_dict({"parameter": {"checkpoint_dir": str(tmp_path)}})
     v3 = apply_overrides(base, {"parameter": {"forget_positions": "answer_content"}})
     assert factory.checkpoint_dir(v3) != factory.checkpoint_dir(base)
+
+
+def test_arm_a_forget_input_is_the_v1_question_prompt():
+    # Arm A (forget_positions "prompt"): the forget input is the chat prompt
+    # and the KL covers all of it, exactly as without pool answers (v1),
+    # while retain still trains on the full reasoning answers
+    tok = TinyTokenizer()
+
+    def loader(forget_positions, answers):
+        cfg = config_from_dict(
+            {
+                "data": {"qf": 1},
+                "parameter": {
+                    "retain_targets": "reasoning",
+                    "forget_positions": forget_positions,
+                    "batch_size": 2,
+                    "forget_per_batch": 1,
+                    "max_length": 256,
+                },
+            }
+        )
+        retain = {**MCQ, "id": "r1"}
+        return factory.build_dataloader(cfg, tok, [retain], [MCQ], answers)
+
+    answers = {
+        "q1": {"response": POOL_ANSWER, "cut_off": False},
+        "r1": {"response": POOL_ANSWER, "cut_off": False},
+    }
+    arm_a = loader("prompt", answers).dataset
+    assert torch.equal(arm_a.forget_loss_mask, arm_a.forget_mask)  # all of it
+    from sbu.parameter.data import chat_prompt
+
+    prompt = chat_prompt(tok, factory.user_prompt(MCQ))
+    prompt_tokens = len(tok([prompt], padding=False, truncation=False)["input_ids"][0])
+    assert int(arm_a.forget_mask.sum()) == prompt_tokens
+    arm_b = loader("answer", answers).dataset
+    assert int(arm_b.forget_mask.sum()) > prompt_tokens  # prompt + answer
+    # Retain is the same full reasoning answer in every arm
+    assert torch.equal(arm_a.retain_labels, arm_b.retain_labels)
+
+
+def test_every_arm_is_measured_on_the_same_dev_sets():
+    tok = TinyTokenizer()
+    answers = {
+        "q1": {"response": POOL_ANSWER, "cut_off": False},
+        "r1": {"response": POOL_ANSWER, "cut_off": False},
+    }
+    sets = {}
+    for arm in ("prompt", "answer", "answer_content"):
+        cfg = config_from_dict(
+            {"parameter": {"forget_positions": arm, "max_length": 256}}
+        )
+        sets[arm] = factory.dev_sets(cfg, tok, [MCQ], [{**MCQ, "id": "r1"}], answers)
+    for arm in ("prompt", "answer"):
+        for name in ("forget", "dev"):
+            for key in ("input_ids", "loss_mask", "full_mask", "box_mask"):
+                assert torch.equal(
+                    sets[arm][name][key], sets["answer_content"][name][key]
+                )

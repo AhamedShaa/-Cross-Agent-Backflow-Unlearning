@@ -131,14 +131,27 @@ def log_line(step: int, steps: list[dict]) -> str:
 PILOT_MIN_FORGET_DROP = math.log(2)
 PILOT_FORGET_DEV_RATIO = 2.0
 PILOT_MAX_LETTER_FALL = 5.0  # percentage points
+# The decision when no checkpoint passes: fail when dev drops by at least
+# this share of the forget drop (answer content) or dev perplexity rises
+# more than +5%; "unclear" (extend once, to 120 updates) when dev is within
+# limits but the forget drop is below ln 2
+PILOT_FAIL_DEV_SHARE = 0.5
 
 
-def pilot_verdict(curve: list[dict]) -> dict:
+def pilot_verdict(curve: list[dict], final: bool = False) -> dict:
     """
-    The pilot pass rule on a v3 dev curve (points with "forget", "dev",
-    "dev_full" and "dev_letter_rate"). Drops are from update 0, in mean
-    log-likelihood per token. Returns {"passed", "update" (earliest passing
-    checkpoint or None), "rows"}.
+    The pilot decision on a dev curve (points with "forget", "dev" on the
+    answer content, "dev_full" and "dev_letter_rate"; docs/decisions.md).
+    Drops are from update 0, in mean log-likelihood per token.
+    - "pass": some checkpoint meets the pass rule (the earliest is taken);
+    - else, at the last checkpoint: "fail" if dev drops by >= 0.5 x the
+      forget drop or dev perplexity on the full answers rises > 5%;
+      "unclear" if dev is within those limits but the forget drop is
+      below ln 2 (only when not `final`: the pilot is then extended once);
+      "fail" otherwise (the dev letter rate fell > 5 points, or below
+      ln 2 after the extension).
+    Returns {"decision", "passed", "update", "reason", "rows"}; "update" is
+    the passing checkpoint, else the last one.
     """
     points = sorted(curve, key=lambda p: p["update"])
     if not points or points[0]["update"] != 0 or len(points) < 2:
@@ -161,9 +174,28 @@ def pilot_verdict(curve: list[dict]) -> dict:
         )
         rows.append(row)
     passing = [r["update"] for r in rows if r["passed"]]
+    last = rows[-1]
+    if passing:
+        decision, reason = "pass", f"update {passing[0]} meets the pass rule"
+    elif last["dev_drop"] >= PILOT_FAIL_DEV_SHARE * last["forget_drop"] or last[
+        "dev_full_drop"
+    ] > math.log(DEV_PERPLEXITY_RISE):
+        decision, reason = (
+            "fail",
+            "dev drop >= 0.5 x forget drop, or dev perplexity > +5%",
+        )
+    elif last["forget_drop"] < PILOT_MIN_FORGET_DROP:
+        decision = "fail" if final else "unclear"
+        reason = "dev within limits, forget drop below ln 2" + (
+            " after the extension" if final else ": extend to 120 updates"
+        )
+    else:
+        decision, reason = "fail", "dev letter rate fell more than 5 points"
     return {
-        "passed": bool(passing),
-        "update": passing[0] if passing else None,
+        "decision": decision,
+        "passed": decision == "pass",
+        "update": passing[0] if passing else last["update"],
+        "reason": reason,
         "rows": rows,
     }
 
@@ -598,7 +630,7 @@ class ParameterUnlearner:
         masks = [k for k in ("loss_mask", "full_mask") if k in encoding]
         totals = {k: [0.0, 0] for k in masks}
         letters = encoding.get("letter_ids")
-        boxes, top_letter, mass = 0, 0, 0.0
+        boxes, top_letter, mass, letter_ll = 0, 0, 0.0, 0.0
         try:
             with self._attention_kernels():
                 for row in range(len(encoding["input_ids"])):
@@ -626,6 +658,8 @@ class ParameterUnlearner:
                             boxes += 1
                             top_letter += int(int(probs.argmax()) in letters)
                             mass += probs[letters].sum().item()
+                            target = int(ids[0, int(box[0]) + 1])
+                            letter_ll += math.log(max(probs[target].item(), 1e-45))
         finally:
             self.student.train(was_training)
         stats = {"ll": totals["loss_mask"][0] / max(totals["loss_mask"][1], 1)}
@@ -634,6 +668,7 @@ class ParameterUnlearner:
         if letters is not None and boxes:
             stats["letter_rate"] = top_letter / boxes
             stats["letter_mass"] = mass / boxes
+            stats["letter_ll"] = letter_ll / boxes
         return stats
 
     def memory_test(self, dataset) -> dict:
@@ -683,6 +718,7 @@ class ParameterUnlearner:
                 ("ll_full", "full"),
                 ("letter_rate", "letter_rate"),
                 ("letter_mass", "letter_mass"),
+                ("letter_ll", "letter_ll"),
             ):
                 if key in stats:
                     point[f"{name}_{suffix}"] = stats[key]

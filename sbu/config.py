@@ -45,11 +45,12 @@ REFERENCE_MODES = ("random", "uniform")
 # Retain targets: "short" = "The answer is X. text \boxed{X}" (v1, run 1);
 # "reasoning" = the original model's own complete answer from the pool (v2)
 RETAIN_TARGETS = ("short", "reasoning")
-# Which positions of a forget answer the KL covers (with pool answers):
-# "answer" = every answer token (v2); "answer_content" = only the answer
-# content after </think>: the letter in \boxed{} and the chosen option's
-# text and "(X)" (v3, answer-token unlearning; docs/decisions.md)
-FORGET_POSITIONS = ("answer", "answer_content")
+# Which positions the forget KL covers (the 3-arm pilot, docs/decisions.md):
+# "prompt" = the question tokens only, the forget input is the chat prompt
+# (v1, arm A); "answer" = every token of the original model's answer (v2,
+# arm B); "answer_content" = only the answer content after </think>: the
+# letter in \boxed{}, the chosen option's text and "(X)" (arm C)
+FORGET_POSITIONS = ("prompt", "answer", "answer_content")
 BNB_QUANT_TYPES = ("nf4", "fp4")
 # Attention + MLP projections of Qwen2/Qwen3 (and most Llama-style models)
 LORA_TARGET_MODULES = (

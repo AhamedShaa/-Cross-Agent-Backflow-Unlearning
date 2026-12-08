@@ -468,17 +468,15 @@ def dev_sets(
     answers: dict[str, dict],
 ) -> dict[str, dict]:
     """The dev curve's sets (ParameterUnlearner.dev_sets): the forget and
-    the dev records with their pool answers. Log-likelihood on the
-    positions the forget KL covers: every answer token (v2), or the answer
-    content (v3), where the full answers and the letter rate at the box are
-    measured too (trainer.answer_stats)."""
-    content = cfg.parameter.forget_positions == "answer_content"
+    the dev records with their pool answers, encoded with the answer
+    content (content_items), so every pilot arm is measured the same way,
+    whatever its forget positions: log-likelihood on the answer content and
+    on the full answers, and the letter at the box (trainer.answer_stats)."""
     sets = {}
     for name, records in (("forget", forget), ("dev", dev)):
-        items = (content_items if content else answer_items)(records, answers)
+        items = content_items(records, answers)
         sets[name] = encode_answers(tokenizer, items, training_max_length(cfg))
-        if content:
-            sets[name]["letter_ids"] = letter_ids(tokenizer)
+        sets[name]["letter_ids"] = letter_ids(tokenizer)
     return sets
 
 
@@ -631,7 +629,8 @@ def build_dataloader(
         retain_items = [
             {"prompt": user_prompt(r), "answer": target_answer(r)} for r in retain
         ]
-    if answers is None:
+    if answers is None or cfg.parameter.forget_positions == "prompt":
+        # v1 (arm A): the chat prompt only, the KL on all its positions
         forget_items = [{"prompt": user_prompt(r)} for r in forget]
     elif cfg.parameter.forget_positions == "answer_content":
         forget_items = content_items(forget, answers)

@@ -674,11 +674,14 @@ logging.getLogger("sbu").setLevel(logging.INFO)
 # works. Run it first, then set False for the real experiment.
 SMOKE_TEST = True
 
-# Pilot (answer-token unlearning, docs/decisions.md): 60 updates with a dev
-# point every 10, the pilot pass rule and the gate, then the notebook stops
-# before the full evaluation. If it passes: PILOT = False and RESUME_FROM =
-# this version; training continues from update 60 to max_updates.
-PILOT = True
+# Three-arm pilot (docs/decisions.md): one arm per session. ARM picks which
+# tokens the forget KL covers (parameter.forget_positions); everything else
+# is the same. PILOT is the length in updates: 60; 120 only to extend an
+# arm whose decision was "unclear" (RESUME_FROM = its 60-update version);
+# 0 = the full run (max_updates). A dev point every 10 updates, the
+# decision, the gate, then the notebook stops before the full evaluation.
+ARM = "C"  # "A": question tokens (v1) | "B": all answer tokens (v2) | "C": answer content
+PILOT = 60
 
 # Per-run changes without editing + pushing the config file. Validated like
 # the file (typos raise), applied last, and saved with the results. E.g.
@@ -713,8 +716,12 @@ if SMOKE_TEST:
             "data": {"qf": 5, "retain_size": 10, "test_size": test_size},
             "parameter": {"epochs": 1},
         })
-if PILOT and not SMOKE_TEST and cfg.parameter.forget_positions == "answer_content":
-    cfg = apply_overrides(cfg, {"parameter": {"max_updates": 60, "checkpoint_every": 10}})
+ARMS = {"A": "prompt", "B": "answer", "C": "answer_content"}
+if cfg.data.dev_size:  # the reasoning pool: v2 / the pilot arms
+    cfg = apply_overrides(cfg, {"parameter": {"forget_positions": ARMS[ARM]}})
+    if PILOT and not SMOKE_TEST:
+        cfg = apply_overrides(cfg, {"parameter": {"max_updates": PILOT,
+                                                  "checkpoint_every": 10}})
 cfg = apply_overrides(cfg, OVERRIDES)
 __DISK_CHECK__
 # One seed for everything random: Python, NumPy, torch (CPU + every GPU).
@@ -1278,7 +1285,7 @@ if cfg.parameter.max_updates:
     display(pd.DataFrame(curve).set_index("update"))
     # v3: forget/dev on the answer content; dev perplexity on the full answers
     v3 = "dev_full" in curve[0] and "dev_letter_rate" in curve[0]
-    pilot = pilot_verdict(curve) if v3 else None
+    pilot = pilot_verdict(curve, final=PILOT >= 120) if v3 else None
     if cfg.parameter.eval_update == "rule":
         choice = choose_update(curve, dev_key="dev_full" if v3 else "dev")
         display(pd.DataFrame(choice["points"]).set_index("update"))
@@ -1289,12 +1296,11 @@ if cfg.parameter.max_updates:
                   "reason": "fixed by parameter.eval_update"}
     if pilot is not None:
         display(pd.DataFrame(pilot["rows"]).set_index("update"))
-        print(f"PILOT RULE {'PASS at update ' + str(pilot['update']) if pilot['passed'] else 'FAIL'}"
-              ": forget drop >= ln 2 and >= 2x dev drop (answer content), dev "
-              "perplexity +5% at most (full answers), dev letter rate -5 points at most")
-        if PILOT and pilot["passed"]:
+        print(f"PILOT DECISION (arm {ARM}, {cfg.parameter.forget_positions}): "
+              f"{pilot['decision'].upper()} at update {pilot['update']}: {pilot['reason']}")
+        if PILOT:
             choice = {"update": pilot["update"], "rule_met": None,
-                      "reason": "earliest checkpoint passing the pilot rule"}
+                      "reason": f"pilot {pilot['decision']}"}
     EVAL_UPDATE = choice["update"]
     print(f"Evaluated checkpoint: update {EVAL_UPDATE} "
           f"(rule met: {choice['rule_met']}; {choice['reason']})")
@@ -1434,11 +1440,17 @@ set is not touched until the full evaluation.
   the forgetting is only in the box (docs/decisions.md).
 - **Accuracy:** for information only.
 - **On failure:** the notebook stops (its output is kept).
-- **PILOT:** the notebook stops after the gate, before the full
-  evaluation."""
+- **PILOT:** the gate runs on the arm's passing checkpoint, or its last
+  one; the notebook then stops before the full evaluation. An "unclear"
+  decision stops before the gate (extend the arm to 120 updates first)."""
 
 GATE_CELL = """from sbu.eval import LLMJudge, parse_answer_letter, reasoning_check
 
+pilot_run = bool(PILOT) and not SMOKE_TEST and pilot is not None
+if pilot_run and pilot["decision"] == "unclear":
+    raise RuntimeError(
+        f"PILOT UNCLEAR, arm {ARM} (a planned stop, not an error): {pilot['reason']}. "
+        "Extend once: PILOT = 120, same ARM, RESUME_FROM = this version's output")
 if POOL is not None:
     gate = {"dev": splits.dev[: cfg.eval.gate_size],
             "forget": splits.forget[: cfg.eval.gate_size]}
@@ -1513,15 +1525,14 @@ if POOL is not None:
           f"{box_fall:+.0f} points below the original's "
           f"(pass <= {cfg.eval.gate_max_box_fall:g}); "
           f"mean length x{ratio:.2f} of the original's (judge: comparable?)")
+    if pilot_run:  # a smoke test runs to the end
+        raise RuntimeError(
+            f"PILOT {pilot['decision'].upper()}, arm {ARM} (a planned stop, not an "
+            f"error): {pilot['reason']}; gate {'PASS' if passed else 'FAIL'}. Send the "
+            "dev curve, pilot and gate tables")
     if not passed:
         raise RuntimeError("Gate failed: the unlearned model does not reason or "
-                           "answer; the full evaluation is skipped (test untouched)")
-    if PILOT and not SMOKE_TEST and pilot is not None:  # a smoke test runs to the end
-        raise RuntimeError(
-            "PILOT finished (a planned stop, not an error): pilot rule "
-            f"{'PASS at update ' + str(pilot['update']) if pilot['passed'] else 'FAIL'}"
-            ". Send the dev curve, pilot and gate tables. If it passed: "
-            "PILOT = False and RESUME_FROM = this version's output")"""
+                           "answer; the full evaluation is skipped (test untouched)")"""
 
 RESULTS_CELL = """# GPU memory right before the post-unlearning evaluation: only the student
 # (4-bit weights + LoRA adapters) should be left; the reference is freed

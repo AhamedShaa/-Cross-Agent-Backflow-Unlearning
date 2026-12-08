@@ -221,7 +221,9 @@ Mean log-likelihood per answer token under the student (full answers):
 
 **Status:**
 - Stopped at update 60; no gate and no SBU evaluation was run.
-- Next: answer-token unlearning
-  ([decisions.md](decisions.md#answer-token-unlearning-v3)),
-  first as a 60-update pilot under the pilot pass rule
-  ([decisions.md](decisions.md#pilot-pass-rule-fixed-before-the-pilot)).
+- Next: the three-arm pilot
+  ([decisions.md](decisions.md#three-arm-pilot-fixed-before-running)):
+  - one change only, the forget KL positions: question tokens (A), all
+    answer tokens (B, this run's setting) or answer content (C,
+    [decisions.md](decisions.md#answer-token-unlearning-v3));
+  - 60 updates each, one arm per session.

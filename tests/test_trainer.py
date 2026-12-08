@@ -827,26 +827,40 @@ def _pilot_point(update, forget, dev, dev_full, letter_rate):
 
 
 @pytest.mark.parametrize(
-    "point, passed",
+    "point, decision, final_decision",
     [
         # forget drop 1.0 >= ln 2 and >= 2 x dev drop 0.3; dev full +3%;
         # letter rate down 2 points
-        (_pilot_point(10, -1.1, -0.4, -0.33, 0.98), True),
-        # forget drop 0.5 < ln 2: forgets too little
-        (_pilot_point(10, -0.6, -0.1, -0.30, 1.0), False),
-        # forget drop 1.0 < 2 x dev drop 0.6: not selective
-        (_pilot_point(10, -1.1, -0.7, -0.30, 1.0), False),
+        (_pilot_point(60, -1.1, -0.4, -0.33, 0.98), "pass", "pass"),
+        # dev within limits, forget drop 0.5 < ln 2: extend once, then fail
+        (_pilot_point(60, -0.6, -0.1, -0.30, 1.0), "unclear", "fail"),
+        # dev drop 0.6 >= 0.5 x forget drop 1.0: not selective
+        (_pilot_point(60, -1.1, -0.7, -0.30, 1.0), "fail", "fail"),
         # dev perplexity x1.11 on the full answers
-        (_pilot_point(10, -1.1, -0.1, -0.40, 1.0), False),
+        (_pilot_point(60, -1.1, -0.1, -0.40, 1.0), "fail", "fail"),
         # dev letter rate down 6 points
-        (_pilot_point(10, -1.1, -0.1, -0.30, 0.94), False),
+        (_pilot_point(60, -1.1, -0.1, -0.30, 0.94), "fail", "fail"),
     ],
 )
-def test_pilot_verdict(point, passed):
+def test_pilot_decision(point, decision, final_decision):
     start = _pilot_point(0, -0.1, -0.1, -0.30, 1.0)
     verdict = pilot_verdict([start, point])
-    assert verdict["passed"] is passed
-    assert verdict["update"] == (10 if passed else None)
+    assert verdict["decision"] == decision
+    assert verdict["passed"] is (decision == "pass")
+    assert verdict["update"] == 60  # passing, else the last checkpoint
+    assert pilot_verdict([start, point], final=True)["decision"] == final_decision
+
+
+def test_pilot_passes_on_its_earliest_passing_checkpoint():
+    start = _pilot_point(0, -0.1, -0.1, -0.30, 1.0)
+    curve = [
+        start,
+        _pilot_point(10, -0.3, -0.1, -0.30, 1.0),
+        _pilot_point(20, -1.0, -0.2, -0.31, 1.0),  # passes
+        _pilot_point(30, -1.2, -1.0, -0.50, 0.8),  # fails later
+    ]
+    verdict = pilot_verdict(curve)
+    assert (verdict["decision"], verdict["update"]) == ("pass", 20)
 
 
 def test_a_finished_pilot_continues_to_the_full_length(tmp_path):
@@ -872,3 +886,18 @@ def test_a_finished_pilot_continues_to_the_full_length(tmp_path):
     calls = _count_steps(again)
     again.unlearn(loader(6), epochs=1)
     assert calls == []
+
+
+def test_answer_stats_letter_log_likelihood_is_the_box_letter_token():
+    ds = _answer_dataset()
+    box = torch.zeros_like(ds.forget_loss_mask)
+    box[:, 9] = 1
+    encoding = {
+        "input_ids": ds.forget_ids,
+        "attention_mask": ds.forget_mask,
+        "loss_mask": box,  # the content = the letter only
+        "box_mask": box,
+        "letter_ids": [1, 2, 3, 4],
+    }
+    stats = _v2_unlearner(micro_batch_size=1).answer_stats(encoding)
+    assert stats["letter_ll"] == pytest.approx(stats["ll"], abs=1e-4)

@@ -3,7 +3,7 @@ Run the experiment notebooks end to end, cell by cell, before a push.
 
     uv run python scripts/smoke_notebooks.py
 
-Executes the generated notebooks 03 (MedQA) and 04 (MedMCQA) exactly as
+Executes the generated notebooks 03 (MedQA, every pilot arm) and 04 (MedMCQA) as
 Kaggle does (nbclient, working directory notebooks/), with
 SBU_CONFIG=local_smoke: kaggle.yaml's v2 settings on a tiny model, short
 generations, output under outputs/smoke/. Needs a CUDA GPU and the cached
@@ -112,6 +112,16 @@ def main() -> int:
         model_at = _cell_index(nb, "# Re-run safe: free a model")
         nb.cells.insert(model_at + 1, nbformat.v4.new_code_cell(FAKE_POOL_CELL))
         results.append(_run(name, nb, "full"))
+
+    # 1b. The other pilot arms (03): A = question tokens, B = all answer tokens
+    for arm in ("A", "B"):
+        name = "03_medqa_experiments.ipynb"
+        nb = nbformat.read(NOTEBOOKS / name, as_version=4)
+        flags = next(c for c in nb.cells if 'ARM = "C"' in c.source)
+        flags.source = flags.source.replace('ARM = "C"', f'ARM = "{arm}"', 1)
+        model_at = _cell_index(nb, "# Re-run safe: free a model")
+        nb.cells.insert(model_at + 1, nbformat.v4.new_code_cell(FAKE_POOL_CELL))
+        results.append(_run(name, nb, f"arm{arm}"))
 
     # 2. The pool cell's own generation (fresh results folder), 03 up to it
     shutil.rmtree(OUT / "results", ignore_errors=True)

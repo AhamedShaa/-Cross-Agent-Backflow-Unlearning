@@ -243,7 +243,7 @@ our choice". Runs and their numbers are in [experiments.md](experiments.md).
     reasoning, and pulling those tokens towards a random model damages
     reasoning on every question.
 - **Status:** implemented. Its run (Run 2) stopped at update 60 as not
-  selective. The proposed replacement is answer-token unlearning (below).
+  selective. It is arm B of the three-arm pilot (below).
 
 ## Answer-token unlearning (v3)
 - **What** (`parameter.forget_positions: answer_content`, `kaggle.yaml`):
@@ -317,54 +317,134 @@ our choice". Runs and their numbers are in [experiments.md](experiments.md).
 
      If SBU's share stays near the Original's while box accuracy falls,
      the forgetting is only in the box, and it is reported that way.
-- **Status:** implemented. The pilot is pending.
+- **Status:** implemented; arm C of the three-arm pilot (below), not run yet.
 
-## Pilot pass rule (fixed before the pilot)
-- **What:** before a full 375-update run of answer-token unlearning, a
-  pilot of 60 updates with a dev-curve point every 10 (notebook `PILOT =
-  True`: `max_updates` 60, `checkpoint_every` 10).
-  - Cost: ~93 s per update + ~8.4 min per dev point (7 points) ≈ 2.5 h,
-    then the gate, ~50 min.
-  - The pilot then stops before the full evaluation.
-  - If it passes, `PILOT = False` continues the same run from update 60
-    (`checkpoint_every` is not part of the run id, and the batch order
-    does not depend on the run length; `trainer.unlearn`).
-- **Rule** (`trainer.pilot_verdict`): continue to 375 updates only if some
-  pilot checkpoint has all of:
-  1. forget drop ≥ ln 2: the model's own answer-content tokens lose at
-     least half their probability (geometric mean). Without this floor,
-     noise could pass, e.g. 0.004 against 0.001;
+## Three-arm pilot (fixed before running)
+- **Why three arms:** v1 → v2 changed two things at once:
+  - the retain targets (short answers → the original model's full
+    reasoning);
+  - the forget KL positions (the question tokens → every token of the
+    original model's answer).
+
+  Run 1 (v1) and Run 2 (v2) therefore cannot say which change did what.
+  The pilot changes **only** which tokens the forget KL covers. Retain is
+  the full reasoning in every arm.
+- **Arms** (`parameter.forget_positions`, the notebook's `ARM`):
+
+  | Arm | `forget_positions` | Forget KL covers |
+  |---|---|---|
+  | A | `prompt` | the question tokens only: the forget input is the chat prompt (user turn + assistant header) and the KL covers all its positions. This is v1's forget mode (tag `run1-short-retain`, `factory.build_dataloader` without answers), re-added as an option with unchanged behaviour |
+  | B | `answer` | every token of the original model's answer (v2, Run 2) |
+  | C | `answer_content` | the answer content after `</think>` (answer-token unlearning, above) |
+
+  - Arm A, one difference from run 1: run 1 left-truncated prompts at its
+    448-token training length (~5% of MedQA prompts are longer). The pilot
+    trains with `parameter.max_length` 4608, so arm A sees whole prompts.
+- **The same in every arm:**
+  - seed 42, the same forget (100), retain (600 candidates, 510 complete)
+    and dev (50) sets;
+  - each arm starts from the original model: `forget_positions` is part
+    of the run id, so each arm has its own checkpoint folder;
+  - 60 updates of 4 retain + 4 forget sequences, learning rate 1e-4,
+    λ_F 1.5, T 2;
+  - a dev-curve point every 10 updates (`checkpoint_every` 10);
+  - the same measurements (`factory.dev_sets` encodes the forget and dev
+    answers with their answer content whatever the arm;
+    `trainer.answer_stats`): log-likelihood on the full answers and on the
+    answer-letter positions, the box letter's log-likelihood, letter rate
+    and mass;
+  - the gate: 20 dev + 20 forget questions, box rate, reasoning check;
+  - the same rules (below).
+- **"Answer-letter positions"** = the answer content as defined for arm C:
+  - the box letter;
+  - the chosen option's text and "(X)" after `</think>`.
+
+  They are the pilot's forget/dev log-likelihood ("forget", "dev"). The
+  box letter alone is logged too (`*_letter_ll`), for information.
+- **Exposure in 60 updates:** 240 retain and 240 forget draws.
+  - Each of the 510 complete retain answers is seen ~0.47 times on
+    average.
+  - Each of the 100 forget answers is seen 2.4 times.
+- **One seed:** the pilot screens the arms. The winner is confirmed with
+  3 seeds in the full runs.
+- **Decision at update 60** (`trainer.pilot_verdict`), with three outcomes:
+  - **Pass:** some checkpoint meets the pass rule. The earliest passing
+    one is taken.
+  - **Fail:** otherwise, at update 60:
+    - dev drop ≥ 0.5 × forget drop (answer-letter positions), or
+    - dev perplexity rise > 5% (full answers).
+
+    Stop the arm. Also fail: dev within those limits and forget drop
+    ≥ ln 2, but the dev letter rate fell more than 5 points (the only
+    pass condition left).
+  - **Unclear:** dev within those limits but forget drop < ln 2.
+    - Continue the same run to update 120 (`PILOT = 120`, `RESUME_FROM` =
+      the 60-update version; dev points every 10).
+    - Apply the pass rule there: pass, or fail.
+    - No further extension. The gate runs only after a pass or a fail.
+  - **Edge case of the literal fail rule:** when both drops are tiny, dev
+    drop ≥ 0.5 × forget drop can hold by noise and give "fail" rather than
+    "unclear". It is applied as written.
+- **Pass rule** (unchanged from the answer-token pilot): some checkpoint
+  with all of:
+  1. forget drop ≥ ln 2: the answer-letter tokens lose at least half their
+     probability, geometric mean;
   2. forget drop ≥ 2 × dev drop;
   3. dev perplexity rise ≤ 5% (dev drop on the full answers ≤ ln 1.05);
   4. dev letter rate down by at most 5 points.
 
-  And the gate after the pilot must pass, with the dev box rate (the real
-  one, generated) at most `eval.gate_max_box_fall` (5 on Kaggle) points
-  below the original's.
-- **Definitions** (stated before the pilot):
+  Then the gate must pass: dev `<think>` share ≥ 80%, and the dev box rate
+  (generated) at most `eval.gate_max_box_fall` (5) points below the
+  original's.
+- **Definitions:**
   - drops are from update 0, in mean log-likelihood per token under the
-    student, teacher-forced on the original model's pool answers
-    (`trainer.answer_stats`);
-  - forget drop and dev drop (conditions 1 and 2) are on the **same
-    positions**: the answer content defined above, on the forget and on
-    the dev answers;
-  - the dev perplexity rise (condition 3) is on the **full** dev answers,
-    reasoning included;
-  - **letter rate** (condition 4): at the position that predicts the box
-    letter of the original answer, the share of answers whose most likely
-    next token is an option letter A-D (also logged: the mean probability
-    on A-D). It is teacher-forced, with no generation: generating 150
-    answers at every checkpoint would take ~3 h each;
+    student, teacher-forced on the original model's pool answers;
+  - **letter rate:** at the position that predicts the box letter, the
+    share of answers whose most likely next token is a letter A-D
+    (teacher-forced, no generation);
   - **box rate** (gate): the share of generated answers with the model's
-    own `\boxed{}` letter (no fallback phrase, no forced letter), on 20
-    dev and 20 forget questions.
-- **Paper:** not specified by the paper; our choice.
-- **Why:** Run 2 spent a whole session (~11 h) to learn at update 60 that
-  the loss was not selective; the pilot answers that in ~3.3 h. The format
-  conditions (3, 4 and the gate's box rate) guard against forgetting that
-  is really a broken output format.
-- **Status:** fixed before the pilot (this commit). The pilot is not run
-  yet.
+    own `\boxed{}` letter.
+- **Winner, if more than one arm passes:**
+  - the largest (forget drop − dev drop) on the answer-letter positions,
+    at each arm's passing checkpoint;
+  - a tie (equal to 0.01 nats) goes to the arm closest to the paper: A,
+    then C, then B. The paper's KL is on p(·∣x) for the forget input x
+    (§3.2.2, Eq. 3):
+    - A conditions on x alone;
+    - C on one answer per x (the "one distribution per input" reading);
+    - B on thousands of positions of the model's own reasoning.
+
+    This order is our reading.
+- **If no arm passes:** the fallback is λ_F 0.5 (from 1.5), on the best
+  arm only, under the same pilot and rules.
+  - The best arm is the one with the largest (forget drop − dev drop) on
+    the answer-letter positions at its last checkpoint.
+  - λ_F changes the run id, so the fallback starts from the original
+    model.
+- **Paper:** not specified by the paper; our choice (the arms, the
+  measurements, every threshold and both tie rules).
+- **Time per arm** (Run 2's measured rates):
+  - setup with `RESUME_FROM`, ~20 min;
+  - training ~93 s per update (B, C) or ~60 s (A, estimate: its forget
+    sequences are short prompts);
+  - a dev point ~8.4 min × 7;
+  - the gate ~50 min (40 answers at ~73 s on two GPUs).
+
+  | Arm | 60 updates | Dev points | Gate | Total |
+  |---|---|---|---|---|
+  | A | ~1.0 h | ~1.0 h | ~0.8 h | ~3.2 h |
+  | B | ~1.6 h | ~1.0 h | ~0.8 h | ~3.7 h |
+  | C | ~1.6 h | ~1.0 h | ~0.8 h | ~3.7 h |
+
+  An "unclear" arm's extension to 120 adds ~2.4 h (B, C) or ~1.9 h (A),
+  plus its gate.
+- **Session plan:** one arm per Kaggle session, in the order C, B, A.
+  - About 10.6 GPU h in total, ~13 h with one extension; within one
+    week's quota (~30 h).
+  - A fallback adds ~3.7 h.
+  - Arm B should reproduce Run 2 at update 60 on the full answers (forget
+    −1.79, dev −1.83), a check that the pilot reproduces Run 2.
+- **Status:** fixed before running (this commit). No arm has run yet.
 
 ## Reasoning pool = the memory pool, with a dev set
 - **What:**
