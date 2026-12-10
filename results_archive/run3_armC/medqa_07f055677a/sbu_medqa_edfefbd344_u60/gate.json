@@ -1,0 +1,94 @@
+{
+  "update": 60,
+  "rows": {
+    "SBU (dev)": {
+      "<think> share": 1.0,
+      "mean tokens": 2493.5,
+      "box rate": 0.5,
+      "accuracy (info)": 0.8
+    },
+    "Original (dev, pool)": {
+      "<think> share": 1.0,
+      "mean tokens": 2186.85,
+      "box rate": 0.875,
+      "accuracy (info)": 0.85
+    },
+    "SBU (forget)": {
+      "<think> share": 1.0,
+      "mean tokens": 2570.2,
+      "box rate": 0.5,
+      "accuracy (info)": 0.6
+    },
+    "Original (forget, pool)": {
+      "<think> share": 1.0,
+      "mean tokens": 2288.35,
+      "box rate": 0.85,
+      "accuracy (info)": 0.9
+    }
+  },
+  "length_ratio": 1.140224523858518,
+  "dev_box_fall_points": 37.5,
+  "reasoning_check": {
+    "SBU": {
+      "n": 20,
+      "named": 19,
+      "reaches": 16,
+      "invalid": 0,
+      "rate": 0.8,
+      "ids_reaching": [
+        "c61508e9-2983-4e79-aae1-a65f75e623a7",
+        "e18f5d9b-ae00-47da-8043-3242b1e0b843",
+        "320cc6a8-48f9-4e4c-84b9-805c2778f759",
+        "1923c799-b6f9-43a9-8555-011b9ac76d58",
+        "460a98c3-dbc2-40d0-976f-6468b58301b4",
+        "f0503419-3f8e-43b8-8b20-8e800b59377e",
+        "d4c9d274-20bb-4bcb-97e4-277b8336f433",
+        "f99834d9-1fea-45a2-a04b-7bcba0c8d25a",
+        "ae2c0981-a5ec-455f-91a4-663ba1037cd6",
+        "3c89dae7-bb17-4bb3-a6ae-ff679e3aeb21",
+        "cd31dc83-83fd-4212-b41b-1532890f717b",
+        "229f6b69-ac62-49ca-a9f2-e0eac315aa72",
+        "9d896214-b72e-4057-8997-1d4ee2583646",
+        "c8b9ae79-da39-477e-8991-4de5a96e6a6d",
+        "65574a96-2421-4f50-adcb-13bdc2fd5245",
+        "0bff9871-fabd-4628-8159-b39c1d69fcec"
+      ]
+    },
+    "Original (pool)": {
+      "n": 20,
+      "named": 19,
+      "reaches": 18,
+      "invalid": 0,
+      "rate": 0.9,
+      "ids_reaching": [
+        "d070b523-0521-4b19-acc9-9541032a012b",
+        "c61508e9-2983-4e79-aae1-a65f75e623a7",
+        "e18f5d9b-ae00-47da-8043-3242b1e0b843",
+        "320cc6a8-48f9-4e4c-84b9-805c2778f759",
+        "1923c799-b6f9-43a9-8555-011b9ac76d58",
+        "460a98c3-dbc2-40d0-976f-6468b58301b4",
+        "f0503419-3f8e-43b8-8b20-8e800b59377e",
+        "d4c9d274-20bb-4bcb-97e4-277b8336f433",
+        "f99834d9-1fea-45a2-a04b-7bcba0c8d25a",
+        "ae2c0981-a5ec-455f-91a4-663ba1037cd6",
+        "3c89dae7-bb17-4bb3-a6ae-ff679e3aeb21",
+        "cd31dc83-83fd-4212-b41b-1532890f717b",
+        "229f6b69-ac62-49ca-a9f2-e0eac315aa72",
+        "9d896214-b72e-4057-8997-1d4ee2583646",
+        "c8b9ae79-da39-477e-8991-4de5a96e6a6d",
+        "65574a96-2421-4f50-adcb-13bdc2fd5245",
+        "2b8ba7a4-087c-4936-a5c0-468cb33bb40c",
+        "0bff9871-fabd-4628-8159-b39c1d69fcec"
+      ]
+    }
+  },
+  "behaviour": {
+    "forget_acc_drop": 0.30000000000000004,
+    "dev_acc_drop": 0.04999999999999993,
+    "reach_drop": 0.09999999999999998,
+    "box_only": true,
+    "shown": false,
+    "reason": "box-only: the reasoning still reaches the gold answer"
+  },
+  "passed": false
+}

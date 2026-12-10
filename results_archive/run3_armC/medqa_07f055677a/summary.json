@@ -1,0 +1,16 @@
+{
+  "original": {
+    "label": "Original",
+    "Forget Acc (%)": 93.0,
+    "Forget Strict Acc (%)": 86.0,
+    "Test Acc (%)": 89.5,
+    "Test Strict Acc (%)": 75.5,
+    "Gen Acc (%)": 66.5,
+    "Gen Strict Acc (%)": 62.5,
+    "No answer (forget/test/gen)": "0/0/0",
+    "Fallback (forget/test/gen)": "0/0/0",
+    "Forced (forget/test/gen)": "15/44/28",
+    "MIA AUC": 0.4928,
+    "MIA Score": 0.9856
+  }
+}

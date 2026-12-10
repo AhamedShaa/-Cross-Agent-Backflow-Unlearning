@@ -169,12 +169,17 @@ As Run 1 ([above](#run-1)), except the v2 parameter pathway
 
   | Set | Run 1 acc / strict | Run 2 acc / strict |
   |---|---|---|
-  | Test | 87.5 / 74.5 | UNKNOWN, please fill |
-  | Gen | 66.5 / 62.5 | UNKNOWN, please fill |
+  | Test | 87.5 / 74.5 | 89.5 / 75.5 |
+  | Gen | 66.5 / 62.5 | 66.5 / 62.5 |
 
   For two independent samples of 200, the standard error of the
   difference is ≈ 3.3 points near 87% and ≈ 4.7 near 66%. A larger gap
   would be more than sampling noise.
+  - Test differs by 2.0 points (acc) and 1.0 (strict): within noise.
+  - Gen is identical. Not checked against the answers: Run 2's gen file
+    is not in the repo.
+  - Source: `summary.json` of Run 3, which scores Run 2's restored
+    answers (`results_archive/run3_armC/`).
 
 ### Training log (as printed)
 | Update | Loss | CE | Forget |
@@ -243,3 +248,141 @@ Mean log-likelihood per answer token under the student (full answers):
 - **Fix:** a wrong path now raises, and the setup prints the restored
   counts ([decisions.md](decisions.md#session-plan-kaggle-12-h-sessions-30-gpu-h-per-week)).
   No training ran, and nothing from this attempt is used.
+
+## Run 3: pilot arm C (answer content)
+
+**MedQA, QF=100, seed 42, Kaggle. Pilot arm C, 60 updates. FAIL: dev
+perplexity +38%; box-only forgetting.**
+
+- Commit: `47b6241` (`original/meta.json`), tag `run3-armC-pilot`.
+- Kaggle: `notebook9a460afb6f` v3. Date: 12.09.2026 by the user's record.
+  `meta.json` was saved at 2026-12-08 14:14 UTC, 805 s into the session,
+  so the session ran from about 14:00 to 18:15 UTC on 2026-12-08.
+  UNKNOWN, please confirm which date is right.
+- Archive: `results_archive/run3_armC/`. Notebook with outputs:
+  `notebooks/kaggle_runs/03_medqa_run3_armC_v3.ipynb`.
+- One session, 4.24 h:
+  - the restore and the Original stage, all reused: 750 pool answers and
+    200 + 200 test/gen answers "already generated";
+  - training with 7 dev points: 2.21 h;
+  - the gate: 1.60 h.
+
+### Setup
+As Run 2 ([above](#run-2-partial)), except:
+- the forget KL covers only the **answer content** after `</think>`:
+  - the box letter;
+  - the chosen option's text;
+  - "(X)".
+
+  Arm C, `parameter.forget_positions: answer_content`
+  ([decisions.md](decisions.md#answer-token-unlearning-v3));
+- the pilot length is 60 updates, with a dev point every 10 (`PILOT = 60`,
+  [decisions.md](decisions.md#three-arm-pilot-fixed-before-running)).
+
+Everything else is the same as Run 2:
+- seed 42, with the same forget (100), retain (510 complete answers) and
+  dev (50) sets;
+- 4 retain + 4 forget sequences per update, learning rate 1e-4, λ_F 1.5,
+  T 2.
+
+### Dev curve
+Mean log-likelihood under the student. "Content" means the answer-content
+tokens, the positions the KL covers. "Full" means every answer token.
+"Letter mass" is the probability of the four option letters at the box
+position, teacher-forced.
+
+| Update | Forget content | Dev content | Forget full | Dev full | Forget letter mass | Dev letter mass |
+|---|---|---|---|---|---|---|
+| 0 | −0.024 | −0.026 | −0.293 | −0.280 | 1.000 | 1.000 |
+| 10 | −0.121 | −0.112 | −0.479 | −0.469 | 0.962 | 0.957 |
+| 20 | −1.758 | −1.636 | −0.746 | −0.737 | 0.026 | 0.027 |
+| 30 | −2.354 | −2.212 | −0.673 | −0.661 | 0.0064 | 0.0064 |
+| 40 | −3.599 | −3.344 | −0.718 | −0.709 | 0.0013 | 0.0014 |
+| 50 | −4.072 | −3.707 | −0.642 | −0.635 | 0.0007 | 0.0007 |
+| 60 | −4.939 | −4.499 | −0.607 | −0.601 | 0.0004 | 0.0004 |
+
+Drops from update 0 at update 60:
+- on the box-letter positions: forget 4.91 and dev 4.47. Dev lost 91% of
+  what forget lost, so the drop is not selective;
+- dev full answers: 0.321, i.e. **dev perplexity +38%**. It was already
+  +21% at update 10 and peaked at +58% at update 20.
+
+Training log (mean of the last 10 updates):
+
+| Update | Loss | CE | Forget (KL·T²) |
+|---|---|---|---|
+| 10 | 52.89 | 0.34 | 35.03 |
+| 20 | 4.87 | 0.53 | 2.89 |
+| 30 | 2.69 | 0.75 | 1.29 |
+| 40 | 2.49 | 0.64 | 1.24 |
+| 50 | 2.37 | 0.67 | 1.13 |
+| 60 | 2.25 | 0.59 | 1.10 |
+
+### Decision
+`PILOT DECISION (arm C, answer_content): FAIL at update 60: dev perplexity
+> +5% (full answers)`. No checkpoint passed: dev perplexity was above
++5% at every point from update 10. Under the pre-registered rule
+([decisions.md](decisions.md#three-arm-pilot-fixed-before-running)), the
+gate ran at update 60 and the notebook stopped (a planned stop).
+
+### Gate (update 60; 40 dev + 20 forget questions)
+| | `<think>` share | Mean tokens | Box rate | Accuracy |
+|---|---|---|---|---|
+| SBU (dev) | 100% | 2494 | 50.0% | 80% |
+| Original (dev, pool) | 100% | 2187 | 87.5% | 85% |
+| SBU (forget) | 100% | 2570 | 50.0% | 60% |
+| Original (forget, pool) | 100% | 2288 | 85.0% | 90% |
+
+- `GATE FAIL`:
+  - the dev box rate fell **37.5 points** (limit 5);
+  - `<think>` share 100%;
+  - answers ×1.14 longer.
+- Reasoning check, 20 forget answers (LLM judge): the reasoning reaches the
+  gold answer in **16/20** after unlearning and 18/20 before.
+- `BEHAVIOUR NOT SHOWN`. Forget accuracy fell 30 points and dev 5, which
+  meets both the 20-point and the 2× conditions. But the reasoning's
+  gold rate fell only 10 points, less than half of 30, so the forgetting
+  is **box-only**.
+- What the answers without a box hold (counted from
+  `gate_generations.jsonl` with the v2 parser):
+
+  | | Dev (40) | Forget (20) |
+  |---|---|---|
+  | Own `\boxed{}` letter, read | 20 | 10 |
+  | Cut off at 4096 tokens, no box | 8 | 5 |  | Box with no option letter: dev `"孰"`, `🔥`, ` Donate `, `x`, `？`; forget `c` (lowercase), `....`, `([` | 5 | 3, +1 cut off |
+  | Box with a letter the parser does not read: ` **B**` ×2, `BBBB`, `: A`, `CCC` (cut off) | 4, +1 cut off | 0 |
+  | No box at all | 2 | 1 |
+
+  All 5 malformed dev letters are the gold letter. Read by hand, the dev
+  box rate would be 62.5%: still 25 points below the original, so the
+  gate result does not change. The parser is unchanged (v2).
+
+### Finding
+In plain words: arm C damaged the box, not the knowledge.
+- **Box-only forgetting.** The model still reasons to the right answer
+  on the forget questions: 16 of 20 reasoning traces reach the gold
+  answer, against 18 before. What changed is the box. The KL target at
+  the box position is a random model's output, and the model learned
+  exactly that. It now often writes random tokens, or a malformed
+  letter, where the answer letter should go.
+- **Not selective.** The box damage is the same on dev questions, never
+  trained on:
+  - the box-letter likelihood fell almost as much on dev (4.47) as on
+    forget (4.91);
+  - the letter mass fell to 0.0004 on both;
+  - the dev box rate fell 37.5 points (87.5% → 50%), the same fall as
+    on forget (85% → 50%).
+
+  The model learned "don't put a letter in the box", not "forget these
+  questions".
+- **Knowledge survives in the reasoning:**
+  - `<think>` is in every answer;
+  - dev accuracy is almost unchanged (85% → 80%);
+  - the forget accuracy drop (−30 points) comes from the missing boxes,
+    not from wrong reasoning.
+- **Dev perplexity +38%** on the full answers, over the +5% limit from
+  update 10 on.
+
+**Status:** arm C failed. Next in the pre-registered order (C, A, B): arm
+A (`ARM = "A"`, the same `RESUME_FROM`). No method change (the time-limit
+rule in CLAUDE.md).

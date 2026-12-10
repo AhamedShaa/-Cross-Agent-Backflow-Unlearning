@@ -1,0 +1,55 @@
+Pilot arm C (Run 3), Kaggle notebook9a460afb6f v3, commit 47b6241.
+Lines quoted verbatim from logs/kaggle_v3.log (Kaggle prints each
+line twice; repeats dropped) and the gate tables from the notebook's
+outputs (notebooks/kaggle_runs/03_medqa_run3_armC_v3.ipynb).
+
+== Log ==
+9.6s 17 Copying /kaggle/input/notebooks/ahmedshaa/notebookaf7cf70a1e/sbu_results to /kaggle/working...
+10.8s 18 Copying /kaggle/input/notebooks/ahmedshaa/notebookaf7cf70a1e/sbu_checkpoints to /kaggle/working...
+16.0s 19 Restored 750 answers: /kaggle/working/sbu_results/pool/medqa_4e025e7567/pool_generations.jsonl
+16.1s 20 Restored 200 answers: /kaggle/working/sbu_results/shared/medqa_a3f22a37e9/gen_generations.jsonl
+16.1s 21 Restored 200 answers: /kaggle/working/sbu_results/shared/medqa_a3f22a37e9/test_generations.jsonl
+763.5s 2151 Pool: /kaggle/working/sbu_results/pool/medqa_4e025e7567/pool_generations.jsonl: 750/750 needed answered (100 forget + 50 dev + 600 retain; 0 copied from earlier runs)
+805.7s 2160 INFO:sbu.eval.judge:test_generations.jsonl: 200/200 already generated
+805.8s 2163 INFO:sbu.eval.judge:gen_generations.jsonl: 200/200 already generated
+1451.7s 2467 Dev curve: update 0 | forget -0.0244 | forget_full -0.2929 | forget_letter_rate 1.0000 | forget_letter_mass 1.0000 | forget_letter_ll -0.0056 | dev -0.0260 | dev_full -0.2801 | dev_letter_rate 1.0000 | dev_letter_mass 1.0000 | dev_letter_ll -0.0081
+2793.6s 2471 Dev curve: update 10 | forget -0.1207 | forget_full -0.4787 | forget_letter_rate 1.0000 | forget_letter_mass 0.9624 | forget_letter_ll -0.0774 | dev -0.1123 | dev_full -0.4689 | dev_letter_rate 1.0000 | dev_letter_mass 0.9570 | dev_letter_ll -0.0791
+2794.1s 2472 Step 10 (mean of last 10) | Loss: 52.8853 | CE: 0.3439 | Forget (KL·T²): 35.0276 | λ_F·Forget: 52.5414 | Fallback: 0/10
+4167.1s 2473 Dev curve: update 20 | forget -1.7577 | forget_full -0.7459 | forget_letter_rate 1.0000 | forget_letter_mass 0.0262 | forget_letter_ll -3.8362 | dev -1.6358 | dev_full -0.7371 | dev_letter_rate 1.0000 | dev_letter_mass 0.0266 | dev_letter_ll -3.8587
+4167.6s 2474 Step 20 (mean of last 10) | Loss: 4.8676 | CE: 0.5279 | Forget (KL·T²): 2.8932 | λ_F·Forget: 4.3398 | Fallback: 0/10
+5522.4s 2475 Dev curve: update 30 | forget -2.3536 | forget_full -0.6727 | forget_letter_rate 1.0000 | forget_letter_mass 0.0064 | forget_letter_ll -5.2551 | dev -2.2118 | dev_full -0.6608 | dev_letter_rate 1.0000 | dev_letter_mass 0.0064 | dev_letter_ll -5.2909
+5522.8s 2476 Step 30 (mean of last 10) | Loss: 2.6916 | CE: 0.7499 | Forget (KL·T²): 1.2945 | λ_F·Forget: 1.9418 | Fallback: 0/10
+6827.3s 2477 Dev curve: update 40 | forget -3.5986 | forget_full -0.7176 | forget_letter_rate 1.0000 | forget_letter_mass 0.0013 | forget_letter_ll -6.9199 | dev -3.3444 | dev_full -0.7093 | dev_letter_rate 1.0000 | dev_letter_mass 0.0014 | dev_letter_ll -6.9506
+6827.7s 2478 Step 40 (mean of last 10) | Loss: 2.4945 | CE: 0.6398 | Forget (KL·T²): 1.2365 | λ_F·Forget: 1.8547 | Fallback: 0/10
+8087.8s 2479 Dev curve: update 50 | forget -4.0722 | forget_full -0.6419 | forget_letter_rate 0.9900 | forget_letter_mass 0.0007 | forget_letter_ll -7.6176 | dev -3.7074 | dev_full -0.6345 | dev_letter_rate 1.0000 | dev_letter_mass 0.0007 | dev_letter_ll -7.5951
+8088.1s 2480 Step 50 (mean of last 10) | Loss: 2.3699 | CE: 0.6685 | Forget (KL·T²): 1.1342 | λ_F·Forget: 1.7014 | Fallback: 0/10
+9411.2s 2481 Dev curve: update 60 | forget -4.9393 | forget_full -0.6071 | forget_letter_rate 0.9800 | forget_letter_mass 0.0004 | forget_letter_ll -8.3798 | dev -4.4986 | dev_full -0.6011 | dev_letter_rate 1.0000 | dev_letter_mass 0.0004 | dev_letter_ll -8.3410
+9411.6s 2482 Step 60 (mean of last 10) | Loss: 2.2483 | CE: 0.5918 | Forget (KL·T²): 1.1043 | λ_F·Forget: 1.6565 | Fallback: 0/10
+9411.6s 2483 Epoch 1/1 | Avg Loss: 11.2595
+9412.6s 2488 PILOT DECISION (arm C, answer_content): FAIL at update 60: dev perplexity > +5% (full answers)
+9412.6s 2489 Evaluated checkpoint: update 60 (rule met: None; pilot fail)
+9413.4s 2490 Loaded the adapters of update 60: /kaggle/working/sbu_checkpoints/medqa_edfefbd344/update_0060
+9471.1s 2493 INFO:sbu.eval.judge:gate_generations.jsonl: 0/60 already generated
+10917.5s 2496 INFO:sbu.eval.judge:gate_generations.jsonl: 8/60 generated (cuda:1: 8 in 1446 s, 17509 tokens, 12.1 tok/s, 1 cut off)
+10920.8s 2499 INFO:sbu.eval.judge:gate_generations.jsonl: 16/60 generated (cuda:0: 8 in 1450 s, 20813 tokens, 14.4 tok/s, 2 cut off)
+12372.1s 2502 INFO:sbu.eval.judge:gate_generations.jsonl: 24/60 generated (cuda:0: 8 in 1451 s, 19956 tokens, 13.8 tok/s, 3 cut off)
+12391.5s 2505 INFO:sbu.eval.judge:gate_generations.jsonl: 32/60 generated (cuda:1: 8 in 1474 s, 24277 tokens, 16.5 tok/s, 4 cut off)
+13793.7s 2508 INFO:sbu.eval.judge:gate_generations.jsonl: 40/60 generated (cuda:0: 8 in 1422 s, 17215 tokens, 12.1 tok/s, 1 cut off)
+13825.1s 2511 INFO:sbu.eval.judge:gate_generations.jsonl: 48/60 generated (cuda:1: 8 in 1434 s, 15785 tokens, 11.0 tok/s, 2 cut off)
+15107.1s 2514 INFO:sbu.eval.judge:gate_generations.jsonl: 52/60 generated (cuda:1: 4 in 1282 s, 15318 tokens, 11.9 tok/s, 2 cut off)
+15216.3s 2517 INFO:sbu.eval.judge:gate_generations.jsonl: 60/60 generated (cuda:0: 8 in 1423 s, 20307 tokens, 14.3 tok/s, 2 cut off)
+15252.7s 2520 BEHAVIOUR NOT SHOWN: forget accuracy -30 vs dev -5 points; box-only: True; box-only: the reasoning still reaches the gold answer
+15252.7s 2521 GATE FAIL: <think> share 100% (pass >= 80%); dev box rate +38 points below the original's (pass <= 5); mean length x1.14 of the original's (judge: comparable?)
+15257.2s 2543 RuntimeError: PILOT FAIL, arm C (a planned stop, not an error): dev perplexity > +5% (full answers); gate FAIL. Send the dev curve, pilot and gate tables
+
+== Gate table (40 dev + 20 forget questions, update 60) ==
+                         <think> share  mean tokens  box rate  accuracy (info)
+SBU (dev)                          1.0      2493.50     0.500             0.80
+Original (dev, pool)               1.0      2186.85     0.875             0.85
+SBU (forget)                       1.0      2570.20     0.500             0.60
+Original (forget, pool)            1.0      2288.35     0.850             0.90
+
+== Reasoning check (20 forget questions, LLM judge) ==
+                  n named reaches invalid rate
+SBU              20    19      16       0  0.8
+Original (pool)  20    19      18       0  0.9

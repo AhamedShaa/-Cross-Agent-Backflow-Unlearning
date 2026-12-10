@@ -1,0 +1,45 @@
+{
+  "model": "Intelligent-Internet/II-Medical-8B",
+  "max_length": 448,
+  "quantization": {
+    "student_4bit": true,
+    "bnb_quant_type": "nf4",
+    "bnb_compute_dtype": "auto",
+    "bnb_double_quant": true
+  },
+  "lora": {
+    "r": 16,
+    "alpha": 32,
+    "dropout": 0.05,
+    "target_modules": [
+      "q_proj",
+      "k_proj",
+      "v_proj",
+      "o_proj",
+      "gate_proj",
+      "up_proj",
+      "down_proj"
+    ]
+  },
+  "parameter": {
+    "lambda_f": 1.5,
+    "temperature": 2.0,
+    "learning_rate": 0.0001,
+    "retain_targets": "reasoning",
+    "forget_positions": "answer_content",
+    "batch_size": 8,
+    "micro_batch_size": 1,
+    "max_length": 4608,
+    "forget_per_batch": 4,
+    "gradient_accumulation_steps": 1,
+    "entropy_fallback": true
+  },
+  "reference": "random",
+  "dataset": "medqa",
+  "qf": 100,
+  "retain_size": 600,
+  "seed": 42,
+  "store_size": 2000,
+  "dev_size": 50,
+  "pool_seed": 42
+}

@@ -474,7 +474,12 @@ our choice". Runs and their numbers are in [experiments.md](experiments.md).
     about two more weeks of quota.
   - Arm B should reproduce Run 2 at update 60 on the full answers (forget
     −1.79, dev −1.83), a check that the pilot reproduces Run 2.
-- **Status:** fixed before running (this commit). No arm has run yet.
+- **Status:** fixed before running. The rules are unchanged by the
+  results.
+  - **Arm C: FAIL** (Run 3, `47b6241`). Dev perplexity +38%. Box-only
+    forgetting, with the dev box rate −37.5 points
+    ([experiments.md](experiments.md#run-3-pilot-arm-c-answer-content)).
+  - Next: arm A, then B.
 
 ## Reasoning pool = the memory pool, with a dev set
 - **What:**
