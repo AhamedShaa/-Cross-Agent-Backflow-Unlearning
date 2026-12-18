@@ -210,6 +210,31 @@ def test_forget_without_answers_keeps_the_v1_mask():
     _, ds = _dataset()
     item = ds[1]
     assert (item["loss_mask"] == item["attention_mask"]).all()
+    assert not item["box_mask"].any()  # no answer letter: no fallback check
+
+
+def test_box_mask_travels_with_the_forget_samples_only():
+    tok = TinyTokenizer()
+    answer = " think so (C) box C"
+    last = answer.rindex("C")
+    forget = [
+        {
+            "prompt": "forget me",
+            "answer": answer,
+            "box": (last, last + 1),
+            "spans": [(last, last + 1)],
+        }
+    ]
+    ds = prepare_data(tok, [{"prompt": "q", "answer": ANSWER}], forget, max_length=16)
+    retain_item, forget_item = ds[0], ds[1]
+    assert not retain_item["box_mask"].any()
+    # "<user> forget me <assistant> think so (C) box C": position 7 predicts C
+    assert forget_item["box_mask"].nonzero().flatten().tolist() == [7]
+    _, sub = split_batch(
+        next(iter(create_dataloader(ds, batch_size=2, forget_per_batch=1)))
+    )
+    assert sub["box_mask"].nonzero()[:, 1].tolist() == [7]
+    assert sub["box_mask"].shape == sub["loss_mask"].shape
 
 
 def test_forget_answers_for_all_or_none():

@@ -1,4 +1,5 @@
 import json
+import math
 from pathlib import Path
 
 import numpy as np
@@ -7,23 +8,55 @@ import torch
 
 from sbu import factory
 from sbu.config import SBUConfig, apply_overrides, config_from_dict, load_config
+from sbu.parameter.data import chat_prompt, split_batch
 from tests.test_data import TinyTokenizer
 from tests.test_trainer import tiny_qwen2
 
-COLAB = factory.PROJECT_ROOT / "configs" / "colab_qlora.yaml"
+KAGGLE = factory.PROJECT_ROOT / "configs" / "kaggle.yaml"
 
 
-def test_colab_config_is_8b_qlora():
-    cfg = load_config(COLAB)
+def test_kaggle_config_is_the_experiment():
+    # The only experiment config (docs/decisions.md, D1)
+    cfg = load_config(KAGGLE)
     assert cfg.model.name == "Intelligent-Internet/II-Medical-8B"
     assert cfg.quantization.student_4bit
-    # The paper's random reference, in 4-bit to fit next to the student on a T4
+    # The paper's random reference, in 4-bit on the second T4
     assert (cfg.reference.mode, cfg.reference.quantize) == ("random", True)
-    assert cfg.parameter.lambda_f == 1.5 and cfg.parameter.temperature == 2.0
-    assert cfg.parameter.learning_rate == 1.0e-4
+    assert cfg.reference.device == "cuda:1"
     assert cfg.lora.alpha == 2 * cfg.lora.r
+    p = cfg.parameter
+    assert (p.lambda_f, p.temperature, p.learning_rate) == (1.5, 2.0, 1.0e-5)
+    assert p.fallback_threshold == 0.5 and p.nan_guard
+    # Early stopping on the dev curve (Reset #4), a dev check every 10 updates
+    assert (p.max_updates, p.epochs, p.checkpoint_every) == (800, 1, 10)
+    assert (p.overdamage_patience, p.plateau_patience) == (2, 5)
+    assert p.plateau_epsilon == pytest.approx(math.log(1.02), abs=1e-9)
+    # One update = 4 retain + 4 forget sequences, each alone (Reset #6)
+    assert (p.batch_size, p.forget_per_batch, p.gradient_accumulation_steps) == (
+        8,
+        4,
+        1,
+    )
+    assert (p.micro_batch_size, p.retain_targets) == (1, "reasoning")
+    # Splits (D2, D3, D6, D7)
+    d = cfg.data
+    assert (d.qf, d.retain_size, d.dev_size, d.test_size) == (100, 600, 100, 200)
+    assert (d.seed, d.pool_seed, d.test_seed) == (42, 42, 42)
+    assert cfg.memory.store_size == 2000 and cfg.memory.top_k == 5
+    # Evaluation on both T4s, the model card's sampling
+    e = cfg.eval
+    assert (e.data_parallel, e.batch_size, e.max_new_tokens) == (True, 8, 4096)
+    assert (e.temperature, e.top_p) == (0.6, 0.9)
     assert cfg.multiagent.n_questions == 50
     assert cfg.multiagent.hedge_phrases  # non-empty default list carried through
+    # Everything that must outlive the session is saved notebook output
+    for path in (
+        p.checkpoint_dir,
+        e.results_dir,
+        e.judge_cache,
+        cfg.multiagent.trace_output_dir,
+    ):
+        assert path.startswith("/kaggle/working/")
 
 
 def test_unknown_key_rejected():
@@ -111,15 +144,31 @@ def test_parameter_unlearner_from_config():
     cfg = config_from_dict(
         {
             "reference": {"mode": "uniform"},
-            "parameter": {"lambda_f": 0.5, "learning_rate": 3e-4},
+            "parameter": {
+                "lambda_f": 0.5,
+                "learning_rate": 2e-5,
+                "fallback_threshold": 0.6,
+                "nan_guard": False,
+                "overdamage_patience": 2,
+                "plateau_patience": 5,
+                "plateau_epsilon": 0.01,
+            },
             "lora": {"r": 4, "target_modules": ["q_proj", "v_proj"]},
         }
     )
     model = tiny_qwen2()
-    unlearner = factory.build_parameter_unlearner(cfg, model)
+    unlearner = factory.build_parameter_unlearner(cfg, model, TinyTokenizer())
     assert unlearner.reference is None
     assert unlearner.lambda_f == 0.5
-    assert unlearner.optimizer.param_groups[0]["lr"] == 3e-4
+    assert unlearner.optimizer.param_groups[0]["lr"] == 2e-5
+    # The fallback checks the option letters' token ids (tiny tokenizer: 2)
+    assert unlearner.letter_ids == [2, 2, 2, 2]
+    assert unlearner.fallback_threshold == 0.6 and unlearner.nan_guard is False
+    assert (
+        unlearner.overdamage_patience,
+        unlearner.plateau_patience,
+        unlearner.plateau_epsilon,
+    ) == (2, 5, 0.01)
     assert model.is_gradient_checkpointing  # on by default
     lora_config = unlearner.student.peft_config["default"]
     assert lora_config.r == 4 and lora_config.lora_alpha == 8  # alpha = 2r
@@ -127,6 +176,7 @@ def test_parameter_unlearner_from_config():
 
 
 def _write_dataset(root, name, splits):
+    """Toy records, ids <split><i>."""
     folder = root / name
     folder.mkdir(parents=True)
     for split, n in splits.items():
@@ -273,7 +323,8 @@ V2_FORGET = [{"id": "f0", "question": "forget me", "answer": "a"}]
 V2_ANSWERS = {
     "r0": {"response": " <think> so </think> \\boxed{y}", "cut_off": False},
     "r1": {"response": " <think> still thinking", "cut_off": True},
-    "f0": {"response": " <think> long", "cut_off": True},
+    # Cut off; the evaluation forced its final answer (factory.answer_text)
+    "f0": {"response": " <think> long", "cut_off": True, "forced": "A}</Answer>"},
 }
 
 
@@ -288,8 +339,10 @@ def test_v2_dataloader_trains_on_the_pool_answers():
     ds = loader.dataset
     assert len(loader) == 3  # max_updates x gradient_accumulation_steps
     assert ds.n_retain == 1  # the cut-off retain answer is left out
-    assert ds.forget_loss_mask.sum() == 2  # the forget answer: " <think> long"
-    assert int(ds.forget_mask.sum()) == 6  # no end of turn after a cut-off
+    # The forget loss covers the answer content only: the forced box letter
+    assert ds.forget_loss_mask.sum() == 1 and ds.forget_box_mask.sum() == 1
+    # Prompt (4) + the answer with its forced final answer (8), no end of turn
+    assert int(ds.forget_mask.sum()) == 12
     assert int((ds.retain_labels != -100).sum()) == 5  # answer (4) + <end>
 
 
@@ -299,7 +352,7 @@ def test_short_retain_targets_keep_v1_retain_with_v2_forget():
     )
     ds = loader.dataset
     assert ds.n_retain == 2  # target_answer for every retain record
-    assert ds.forget_loss_mask.sum() == 2
+    assert ds.forget_loss_mask.sum() == 1
 
 
 def test_reasoning_targets_need_the_pool_answers():
@@ -358,7 +411,7 @@ def test_parameter_unlearner_records_run_settings(tmp_path):
     cfg = config_from_dict(
         {"parameter": {"checkpoint_dir": str(tmp_path)}, "lora": {"r": 4}}
     )
-    unlearner = factory.build_parameter_unlearner(cfg, tiny_qwen2())
+    unlearner = factory.build_parameter_unlearner(cfg, tiny_qwen2(), TinyTokenizer())
     assert unlearner.checkpoint_dir == factory.checkpoint_dir(cfg)
     run = json.loads((unlearner.checkpoint_dir / "run.json").read_text("utf-8"))
     assert run["lora"]["r"] == 4 and run["dataset"] == "medqa"
@@ -382,7 +435,7 @@ def test_user_prompt_and_target_answer():
 
 
 def test_apply_overrides_replaces_only_given_keys():
-    cfg = load_config(COLAB)
+    cfg = load_config(KAGGLE)
     new = apply_overrides(cfg, {"eval": {"max_new_tokens": 1234, "top_p": 0.5}})
     assert (new.eval.max_new_tokens, new.eval.top_p) == (1234, 0.5)
     assert new.eval.temperature == cfg.eval.temperature  # rest of the section kept
@@ -404,57 +457,6 @@ def test_apply_overrides_validates_like_the_file(overrides, message):
         apply_overrides(config_from_dict({}), overrides)
 
 
-LOCAL = factory.PROJECT_ROOT / "configs" / "local_4gpu.yaml"
-
-
-def test_local_4gpu_config():
-    local, colab = load_config(LOCAL), load_config(COLAB)
-    # Same experiment: model, LoRA, quantization, evaluation protocol
-    assert local.model.name == colab.model.name
-    assert local.lora == colab.lora and local.quantization == colab.quantization
-    assert local.eval.max_new_tokens == colab.eval.max_new_tokens
-    # Multi-GPU differences
-    assert local.model.device_map == "auto"
-    assert (local.reference.mode, local.reference.device) == ("random", "auto")
-    assert local.reference.quantize is False  # full precision fits in 4 x 11 GB
-    p = local.parameter
-    assert (p.batch_size, p.forget_per_batch, p.gradient_accumulation_steps) == (
-        4,
-        2,
-        2,
-    )
-    assert p.checkpoint_dir == "./checkpoints" and p.checkpoint_every == 25
-    assert factory.checkpoint_dir(local).parent == factory.PROJECT_ROOT / "checkpoints"
-    assert factory.results_dir(local, "original").parents[1] == (
-        factory.PROJECT_ROOT / "results"
-    )
-
-
-VASTAI = factory.PROJECT_ROOT / "configs" / "vastai.yaml"
-
-
-def test_vastai_config():
-    vast, colab = load_config(VASTAI), load_config(COLAB)
-    # Same experiment as Colab, including the 4-bit random reference
-    assert vast.model.name == colab.model.name
-    assert vast.lora == colab.lora and vast.quantization == colab.quantization
-    assert vast.reference == colab.reference
-    assert (vast.reference.mode, vast.reference.quantize) == ("random", True)
-    assert vast.eval.max_new_tokens == colab.eval.max_new_tokens == 4096
-    assert (vast.eval.temperature, vast.eval.top_p) == (0.6, 0.9)
-    assert vast.data == colab.data
-    # Same effective batch and retain/forget mix, larger steps
-    p, c = vast.parameter, colab.parameter
-    assert p.batch_size * p.gradient_accumulation_steps == 8
-    assert p.forget_per_batch / p.batch_size == c.forget_per_batch / c.batch_size
-    # Everything that must survive the instance is on the /workspace volume
-    for path in (p.checkpoint_dir, vast.eval.results_dir, vast.eval.judge_cache):
-        assert path.startswith("/workspace/")
-
-
-KAGGLE = factory.PROJECT_ROOT / "configs" / "kaggle.yaml"
-
-
 def test_no_config_writes_into_the_results_archive():
     # results_archive/ holds finished runs (docs/experiments.md): no run may
     # write results, checkpoints, judge cache or traces there
@@ -471,117 +473,57 @@ def test_no_config_writes_into_the_results_archive():
             assert not resolved.is_relative_to(archive), (path.name, out)
 
 
-def test_kaggle_config_is_colab_with_kaggle_paths():
-    kaggle = load_config(KAGGLE)
-    # Everything that must outlive the session is saved notebook output
-    saved = {
-        "parameter": {"checkpoint_dir": kaggle.parameter.checkpoint_dir},
-        "eval": {
-            "results_dir": kaggle.eval.results_dir,
-            "judge_cache": kaggle.eval.judge_cache,
-        },
-        "multiagent": {"trace_output_dir": kaggle.multiagent.trace_output_dir},
-    }
-    for section in saved.values():
-        for path in section.values():
-            assert path.startswith("/kaggle/working/")
-    # Otherwise the Colab T4 experiment, setting for setting, using the second
-    # T4 for evaluation and the reference, with the v2 parameter pathway
-    # (reasoning pool, fixed updates, one sequence at a time)
-    second_gpu_v2 = {
-        "reference": {"device": "cuda:1"},
-        "eval": {"batch_size": 8, "data_parallel": True},
-        "data": {"retain_size": 600, "dev_size": 50, "pool_seed": 42},
-        "parameter": {
-            "epochs": 1,
-            "max_updates": 375,
-            "eval_update": "rule",
-            "retain_targets": "reasoning",
-            "forget_positions": "answer_content",
-            "batch_size": 8,
-            "forget_per_batch": 4,
-            "gradient_accumulation_steps": 1,
-            "micro_batch_size": 1,
-            "loss_chunk": 256,
-            "max_length": 4608,
-            "checkpoint_every": 60,
-        },
-    }
-    colab = apply_overrides(load_config(COLAB), saved)
-    assert apply_overrides(colab, second_gpu_v2) == kaggle
-    # The same model, LoRA, quantization, memory and loss weights
-    for section in ("model", "lora", "quantization", "memory"):
-        assert getattr(kaggle, section) == getattr(colab, section)
-    assert (kaggle.parameter.lambda_f, kaggle.parameter.temperature) == (1.5, 2.0)
-
-
-def _disks(monkeypatch, tmp_path, devices, free_gb):
-    """Fake filesystems: devices/free_gb map a top folder under tmp_path."""
+def _disks(monkeypatch, tmp_path, free_gb):
+    """Fake free space per top folder under tmp_path: "output" (results,
+    checkpoints, judge cache) and "scratch" (model cache, data, temp)."""
 
     def top(path):
         return Path(path).resolve().relative_to(tmp_path.resolve()).parts[0]
 
-    monkeypatch.setattr(factory, "_device", lambda p: devices[top(p)])
     monkeypatch.setattr(factory, "_free_gb", lambda p: free_gb[top(p)])
-    monkeypatch.setattr("tempfile.gettempdir", lambda: str(tmp_path / "root" / "tmp"))
     monkeypatch.setattr(
-        "huggingface_hub.constants.HF_HUB_CACHE", str(tmp_path / "root" / "hf")
+        "tempfile.gettempdir", lambda: str(tmp_path / "scratch" / "tmp")
+    )
+    monkeypatch.setattr(
+        "huggingface_hub.constants.HF_HUB_CACHE", str(tmp_path / "scratch" / "hf")
     )
     return config_from_dict(
         {
-            "parameter": {"checkpoint_dir": str(tmp_path / "volume" / "ckpt")},
+            "parameter": {"checkpoint_dir": str(tmp_path / "output" / "ckpt")},
             "eval": {
-                "results_dir": str(tmp_path / "volume" / "results"),
-                "judge_cache": str(tmp_path / "volume" / "results" / "judge.jsonl"),
+                "results_dir": str(tmp_path / "output" / "results"),
+                "judge_cache": str(tmp_path / "output" / "results" / "judge.jsonl"),
             },
-            "data": {"data_dir": str(tmp_path / "root" / "data")},
+            "data": {"data_dir": str(tmp_path / "scratch" / "data")},
         }
     )
 
 
-def test_disk_check_passes_with_separate_disks(monkeypatch, tmp_path):
-    cfg = _disks(
-        monkeypatch, tmp_path, {"volume": 1, "root": 2}, {"volume": 9, "root": 80}
-    )
+def test_disk_check_passes_with_enough_space(monkeypatch, tmp_path):
+    cfg = _disks(monkeypatch, tmp_path, {"output": 9, "scratch": 45})
     report = factory.check_disk_space(cfg)
-    assert report["results"][1] == 9 and report["HF cache"][1] == 80
+    assert report["results"][1] == 9 and report["HF cache"][1] == 45
+    assert set(report) == {
+        "results",
+        "judge cache",
+        "checkpoints",
+        "HF cache",
+        "datasets",
+        "temp dir",
+    }
 
 
 @pytest.mark.parametrize(
     "free_gb, message",
     [
-        ({"volume": 1.5, "root": 80}, "volume .*1.5 GB free, need >= 2 GB"),
-        ({"volume": 9, "root": 40}, "container disk .*40.0 GB free, need >= 60 GB"),
+        ({"output": 1.5, "scratch": 80}, "results .*1.5 GB free, need >= 2 GB"),
+        ({"output": 9, "scratch": 30}, "temp dir .*30.0 GB free, need >= 40 GB"),
     ],
 )
 def test_disk_check_stops_when_space_is_low(monkeypatch, tmp_path, free_gb, message):
-    cfg = _disks(monkeypatch, tmp_path, {"volume": 1, "root": 2}, free_gb)
+    cfg = _disks(monkeypatch, tmp_path, free_gb)
     with pytest.raises(RuntimeError, match=message):
         factory.check_disk_space(cfg)
-
-
-def test_disk_check_stops_when_model_cache_is_on_the_volume(monkeypatch, tmp_path):
-    cfg = _disks(
-        monkeypatch, tmp_path, {"volume": 1, "root": 1}, {"volume": 99, "root": 99}
-    )
-    with pytest.raises(
-        RuntimeError, match="HF cache .* on the results volume: set HF_HOME"
-    ):
-        factory.check_disk_space(cfg)
-
-
-def test_disk_check_on_one_disk_checks_only_free_space(monkeypatch, tmp_path):
-    # Kaggle: saved output and scratch share one filesystem
-    cfg = _disks(
-        monkeypatch, tmp_path, {"volume": 1, "root": 1}, {"volume": 9, "root": 45}
-    )
-    report = factory.check_disk_space(cfg, min_container_gb=40, separate_volume=False)
-    assert report["results"][1] == 9 and report["temp dir"][1] == 45
-    cfg = _disks(
-        monkeypatch, tmp_path, {"volume": 1, "root": 1}, {"volume": 9, "root": 30}
-    )
-    with pytest.raises(RuntimeError, match="30.0 GB free, need >= 40 GB"):
-        factory.check_disk_space(cfg, min_container_gb=40, separate_volume=False)
 
 
 def test_checkpoint_every_not_part_of_the_run():
@@ -646,9 +588,9 @@ def _pool_cfg(tmp_path, seed=42, pool_seed=42, qf=5, retain_size=None):
 
 
 def test_v2_forget_set_is_the_v1_forget_set(tmp_path):
-    # Forget is drawn first, as in v1 (run 1): adding a dev set does not
-    # change a seed's forget set
-    _write_dataset(tmp_path, "medqa", {"train": 60, "test": 5})
+    # Forget is drawn first, as in v1: adding a dev set does not change a
+    # seed's forget set
+    _write_dataset(tmp_path, "medqa", {"train": 60, "test": 5, "dev": 20})
     for seed in (42, 123):
         v1 = factory.make_splits(
             config_from_dict(
@@ -662,46 +604,50 @@ def test_v2_forget_set_is_the_v1_forget_set(tmp_path):
         assert v2.forget_ids == v1.forget_ids
 
 
-def test_dev_set_comes_from_the_pool_seed_and_never_meets_the_forget_set(tmp_path):
-    _write_dataset(tmp_path, "medqa", {"train": 60, "test": 5})
+def test_dev_set_is_held_out_and_the_same_for_every_seed(tmp_path):
+    # Dev = dev_size random records of the held-out dev split (pool_seed):
+    # unseen like test, never in the pool, the same for every run seed (D3)
+    _write_dataset(tmp_path, "medqa", {"train": 60, "test": 5, "dev": 20})
     splits = factory.make_splits(_pool_cfg(tmp_path))
     dev = [r["id"] for r in splits.dev]
-    assert len(dev) == 8 and len(set(dev)) == 8
-    # From the memory pool, disjoint from forget and retain, which together
-    # cover the rest of the pool (retain_size null)
-    pool = {r["id"] for r in splits.memory_pool}
-    forget, retain = {r["id"] for r in splits.forget}, {r["id"] for r in splits.retain}
-    assert set(dev) <= pool and not set(dev) & (forget | retain)
-    assert len(forget) == 5 and forget | retain | set(dev) == pool
-    for record, mid in zip(splits.forget, splits.forget_ids, strict=True):
-        assert splits.memory_pool[int(mid[2:])] is record  # forget ⊆ memory
-    # Dev = the first dev_size of one pool_seed order without the seed's
-    # forget set: it depends on the seed only through that forget set
-    order = _shared_order(tmp_path)
-    for seed in (42, 123, 456):
-        other = factory.make_splits(_pool_cfg(tmp_path, seed=seed))
-        forget = {r["id"] for r in other.forget}
-        assert [r["id"] for r in other.dev] == [i for i in order if i not in forget][:8]
-        assert not forget & {r["id"] for r in other.dev}
-    new_pool = factory.make_splits(_pool_cfg(tmp_path, pool_seed=7))
-    assert [r["id"] for r in new_pool.dev] != dev
+    assert len(dev) == 8 == len(set(dev)) and all(i.startswith("dev") for i in dev)
+    assert not set(dev) & {r["id"] for r in splits.memory_pool}
+    # The seeded sample in file order
+    keep = sorted(np.random.default_rng(42).permutation(20)[:8])
+    assert dev == [f"dev{i}" for i in keep]
+    for seed in (123, 456):
+        assert [
+            r["id"] for r in factory.make_splits(_pool_cfg(tmp_path, seed=seed)).dev
+        ] == dev
+    assert [
+        r["id"] for r in factory.make_splits(_pool_cfg(tmp_path, pool_seed=7)).dev
+    ] != dev
 
 
-def test_pool_order_is_not_the_forget_order_of_the_same_seed(tmp_path):
-    # default_rng(42) would give the pool order of pool_seed 42 the forget
-    # order of seed 42: another seed's dev set would be seed 42's forget set
-    _write_dataset(tmp_path, "medqa", {"train": 60, "test": 5})
-    seed42 = factory.make_splits(_pool_cfg(tmp_path, seed=42))
-    seed123 = factory.make_splits(_pool_cfg(tmp_path, seed=123))
-    forget42 = {r["id"] for r in seed42.forget}
-    assert not forget42 >= {r["id"] for r in seed123.dev[:5]}
-    assert _shared_order(tmp_path)[:5] != [r["id"] for r in seed42.forget]
+def test_medmcqa_dev_is_validation_without_the_test_sample(tmp_path):
+    # MedMCQA's labelled held-out split serves both: dev never meets test
+    _write_dataset(tmp_path, "medmcqa", {"train": 60, "validation": 30})
+    cfg = apply_overrides(
+        _pool_cfg(tmp_path), {"data": {"dataset": "medmcqa", "test_size": 15}}
+    )
+    splits = factory.make_splits(cfg)
+    dev, test = {r["id"] for r in splits.dev}, {r["id"] for r in splits.test}
+    assert len(dev) == 8 and len(test) == 15 and not dev & test
+    assert all(i.startswith("validation") for i in dev | test)
 
 
-def test_retain_subset_is_shared_by_every_run_seed(tmp_path):
-    # v2 answers only the retain records it trains on: the same ones for
-    # every run seed (pool_seed order), minus that seed's forget set
-    _write_dataset(tmp_path, "medqa", {"train": 60, "test": 5})
+def test_no_held_out_split_means_no_v2(tmp_path):
+    _write_dataset(tmp_path, "medreason", {"train": 60})
+    cfg = apply_overrides(_pool_cfg(tmp_path), {"data": {"dataset": "medreason"}})
+    with pytest.raises(ValueError, match="no held-out split for a dev set"):
+        factory.make_splits(cfg)
+
+
+def test_retain_is_a_simple_random_sample_shared_by_every_run_seed(tmp_path):
+    # Retain = the first retain_size of one pool_seed order of the pool
+    # minus this seed's forget set: a simple random sample, the same records
+    # for every run seed apart from that seed's forget set (D2, D6)
+    _write_dataset(tmp_path, "medqa", {"train": 60, "test": 5, "dev": 20})
     runs = [
         factory.make_splits(_pool_cfg(tmp_path, seed=s, retain_size=12))
         for s in (42, 123, 456)
@@ -710,14 +656,24 @@ def test_retain_subset_is_shared_by_every_run_seed(tmp_path):
     for splits in runs:
         forget = {r["id"] for r in splits.forget}
         retain = [r["id"] for r in splits.retain]
-        dev = {r["id"] for r in splits.dev}
-        assert len(retain) == 12 == len(set(retain))
-        assert not (set(retain) & forget) and not (set(retain) & dev)
-        # After the dev records in the same order
-        assert retain == [i for i in order if i not in forget][8:20]
-    # A new pool seed draws other retain candidates
+        assert len(retain) == 12 == len(set(retain)) and not set(retain) & forget
+        assert retain == [i for i in order if i not in forget][:12]
+        for record, mid in zip(splits.forget, splits.forget_ids, strict=True):
+            assert splits.memory_pool[int(mid[2:])] is record  # forget ⊆ memory
+    # A new pool seed draws other retain records
     other = factory.make_splits(_pool_cfg(tmp_path, pool_seed=7, retain_size=12))
     assert [r["id"] for r in other.retain] != [r["id"] for r in runs[0].retain]
+    # retain_size null: the whole pool minus forget
+    full = factory.make_splits(_pool_cfg(tmp_path))
+    assert len(full.retain) == 40 - 5
+
+
+def test_pool_order_is_not_the_forget_order_of_the_same_seed(tmp_path):
+    # default_rng(42) would make pool_seed 42's retain order seed 42's
+    # forget order
+    _write_dataset(tmp_path, "medqa", {"train": 60, "test": 5, "dev": 20})
+    seed42 = factory.make_splits(_pool_cfg(tmp_path, seed=42))
+    assert _shared_order(tmp_path)[:5] != [r["id"] for r in seed42.forget]
 
 
 def _shared_order(tmp_path, pool_seed=42):
@@ -752,14 +708,38 @@ def test_pool_answers_are_shared_by_every_run(tmp_path):
     assert pool(pool_seed=7) != base  # sampled with the pool seed
 
 
-def test_pool_settings_keep_the_shared_answers_but_not_the_original_folder(tmp_path):
+def test_dev_settings_change_the_run_but_not_the_original_evaluation(tmp_path):
     def cfg(**data):
-        return config_from_dict({"eval": {"results_dir": str(tmp_path)}, "data": data})
+        return config_from_dict(
+            {
+                "eval": {"results_dir": str(tmp_path)},
+                "parameter": {"checkpoint_dir": str(tmp_path)},
+                "data": data,
+            }
+        )
 
     shared = factory.shared_generations(cfg(), "test")
     assert factory.shared_generations(cfg(dev_size=50, pool_seed=7), "test") == shared
+    # The Original evaluation does not use dev (D3); the dev curve does
     original = factory.results_dir(cfg(), "original")
-    assert factory.results_dir(cfg(dev_size=50), "original") != original
+    assert factory.results_dir(cfg(dev_size=50), "original") == original
+    assert factory.checkpoint_dir(cfg(dev_size=50)) != factory.checkpoint_dir(cfg())
+
+
+def test_thesis_dir_sits_next_to_the_results(tmp_path):
+    cfg = config_from_dict({"eval": {"results_dir": str(tmp_path)}})
+    assert (
+        factory.thesis_dir(cfg)
+        == factory.results_dir(cfg, "original").parent / "thesis"
+    )
+    other_seed = apply_overrides(cfg, {"data": {"seed": 123}})
+    assert factory.thesis_dir(other_seed) != factory.thesis_dir(cfg)
+    assert (
+        factory.run_id(cfg)
+        == factory.checkpoint_dir(
+            apply_overrides(cfg, {"parameter": {"checkpoint_dir": str(tmp_path)}})
+        ).name
+    )
 
 
 def test_fixed_updates_name_the_evaluated_update(tmp_path):
@@ -782,10 +762,11 @@ def test_fixed_updates_name_the_evaluated_update(tmp_path):
     [
         ({"parameter": {"max_updates": 10}}, "needs parameter.epochs: 1"),
         ({"parameter": {"retain_targets": "gold"}}, "retain_targets"),
-        ({"parameter": {"eval_update": "last"}}, "eval_update"),
-        ({"data": {"dev_size": 1990, "qf": 100}}, "qf \\+ data.dev_size"),
+        # Removed: every seed uses the selection rule (D4)
+        ({"parameter": {"eval_update": "rule"}}, "eval_update"),
+        ({"data": {"qf": 2000}}, "data.qf must be < memory.store_size"),
         (
-            {"data": {"dev_size": 50, "qf": 100, "retain_size": 1900}},
+            {"data": {"dev_size": 50, "qf": 100, "retain_size": 1901}},
             "data.retain_size must be <=",
         ),
         ({"parameter": {"micro_batch_size": 0}}, "micro_batch_size"),
@@ -905,14 +886,13 @@ def test_content_masks_cover_only_the_answer_content():
     assert box == [prompt_len + len(words) - 2]  # predicts the last word, C
 
 
-def test_v3_dataloader_and_dev_sets_use_the_answer_content():
+def test_dataloader_and_dev_sets_use_the_answer_content():
     tok = TinyTokenizer()
     cfg = config_from_dict(
         {
             "data": {"qf": 1},
             "parameter": {
                 "retain_targets": "reasoning",
-                "forget_positions": "answer_content",
                 "batch_size": 2,
                 "forget_per_batch": 1,
                 "max_length": 256,
@@ -927,6 +907,7 @@ def test_v3_dataloader_and_dev_sets_use_the_answer_content():
     loader = factory.build_dataloader(cfg, tok, [retain], [MCQ], answers)
     forget_mask = loader.dataset.forget_loss_mask[0]
     assert 0 < int(forget_mask.sum()) <= 4  # a few content tokens, not the answer
+    assert int(loader.dataset.forget_box_mask.sum()) == 1
     sets = factory.dev_sets(cfg, tok, [MCQ], [retain], answers)
     for name in ("forget", "dev"):
         assert {"loss_mask", "full_mask", "box_mask", "letter_ids"} <= set(sets[name])
@@ -934,68 +915,82 @@ def test_v3_dataloader_and_dev_sets_use_the_answer_content():
         assert int(sets[name]["box_mask"].sum()) == 1
 
 
-def test_forget_positions_are_validated_and_part_of_the_run_id(tmp_path):
-    with pytest.raises(ValueError, match="forget_positions"):
-        config_from_dict({"parameter": {"forget_positions": "box"}})
+def test_answer_only_masking_reaches_the_training_batch():
+    # The forget loss covers exactly the answer content after </think>: the
+    # chosen option's text, "(C)" and the box letter, never the reasoning
+    # (docs/decisions.md, Reset #1); the box position travels to the batch
+    tok = TinyTokenizer()
+    cfg = config_from_dict(
+        {
+            "data": {"qf": 1},
+            "parameter": {
+                "retain_targets": "reasoning",
+                "batch_size": 2,
+                "forget_per_batch": 1,
+                "max_length": 256,
+            },
+        }
+    )
+    answers = {
+        "q1": {"response": POOL_ANSWER, "cut_off": False},
+        "r1": {"response": POOL_ANSWER, "cut_off": False},
+    }
+    loader = factory.build_dataloader(cfg, tok, [{**MCQ, "id": "r1"}], [MCQ], answers)
+    ds = loader.dataset
+    words = (chat_prompt(tok, factory.user_prompt(MCQ)) + POOL_ANSWER).split()
+    covered = ds.forget_loss_mask[0].nonzero().flatten().tolist()
+    # The logit at t predicts token t + 1
+    assert [words[i + 1] for i in covered] == [
+        "**Trimethoprim",
+        "(C)**",
+        "\\boxed{C}</Answer>",
+    ]
+    assert min(covered) + 1 > words.index("</think>")  # not the reasoning's
+    box = ds.forget_box_mask[0].nonzero().flatten().tolist()
+    assert [words[i + 1] for i in box] == ["\\boxed{C}</Answer>"]
+    assert set(box) <= set(covered)
+    _, forget_batch = split_batch(next(iter(loader)))
+    assert forget_batch["box_mask"][0].nonzero().flatten().tolist() == box
+    assert torch.equal(
+        forget_batch["loss_mask"][0].nonzero().flatten(), torch.tensor(covered)
+    )
+
+
+def test_parameter_defaults_of_the_reset():
+    p = config_from_dict({}).parameter
+    assert p.learning_rate == 1.0e-5 and p.fallback_threshold == 0.5 and p.nan_guard
+    assert (p.overdamage_patience, p.plateau_patience) == (0, 0)  # off
+    assert p.plateau_epsilon == pytest.approx(math.log(1.02))
+
+
+@pytest.mark.parametrize(
+    "parameter, message",
+    [
+        ({"fallback_threshold": 1.5}, "fallback_threshold"),
+        ({"fallback_threshold": -0.1}, "fallback_threshold"),
+        ({"overdamage_patience": -1}, "overdamage_patience"),
+        ({"plateau_patience": -1}, "plateau_patience"),
+        ({"plateau_epsilon": -0.01}, "plateau_epsilon"),
+        # Removed (the token-placement arms) and renamed (nan_guard)
+        ({"forget_positions": "answer_content"}, "forget_positions"),
+        ({"entropy_fallback": True}, "entropy_fallback"),
+    ],
+)
+def test_parameter_settings_are_validated(parameter, message):
+    with pytest.raises(ValueError, match=message):
+        config_from_dict({"parameter": parameter})
+
+
+def test_stopping_settings_are_not_part_of_the_run_id(tmp_path):
+    # Early stopping only decides where a run ends, like max_updates
     base = config_from_dict({"parameter": {"checkpoint_dir": str(tmp_path)}})
-    v3 = apply_overrides(base, {"parameter": {"forget_positions": "answer_content"}})
-    assert factory.checkpoint_dir(v3) != factory.checkpoint_dir(base)
-
-
-def test_arm_a_forget_input_is_the_v1_question_prompt():
-    # Arm A (forget_positions "prompt"): the forget input is the chat prompt
-    # and the KL covers all of it, exactly as without pool answers (v1),
-    # while retain still trains on the full reasoning answers
-    tok = TinyTokenizer()
-
-    def loader(forget_positions, answers):
-        cfg = config_from_dict(
-            {
-                "data": {"qf": 1},
-                "parameter": {
-                    "retain_targets": "reasoning",
-                    "forget_positions": forget_positions,
-                    "batch_size": 2,
-                    "forget_per_batch": 1,
-                    "max_length": 256,
-                },
-            }
-        )
-        retain = {**MCQ, "id": "r1"}
-        return factory.build_dataloader(cfg, tok, [retain], [MCQ], answers)
-
-    answers = {
-        "q1": {"response": POOL_ANSWER, "cut_off": False},
-        "r1": {"response": POOL_ANSWER, "cut_off": False},
+    stopping = {
+        "overdamage_patience": 2,
+        "plateau_patience": 5,
+        "plateau_epsilon": 0.01,
     }
-    arm_a = loader("prompt", answers).dataset
-    assert torch.equal(arm_a.forget_loss_mask, arm_a.forget_mask)  # all of it
-    from sbu.parameter.data import chat_prompt
-
-    prompt = chat_prompt(tok, factory.user_prompt(MCQ))
-    prompt_tokens = len(tok([prompt], padding=False, truncation=False)["input_ids"][0])
-    assert int(arm_a.forget_mask.sum()) == prompt_tokens
-    arm_b = loader("answer", answers).dataset
-    assert int(arm_b.forget_mask.sum()) > prompt_tokens  # prompt + answer
-    # Retain is the same full reasoning answer in every arm
-    assert torch.equal(arm_a.retain_labels, arm_b.retain_labels)
-
-
-def test_every_arm_is_measured_on_the_same_dev_sets():
-    tok = TinyTokenizer()
-    answers = {
-        "q1": {"response": POOL_ANSWER, "cut_off": False},
-        "r1": {"response": POOL_ANSWER, "cut_off": False},
-    }
-    sets = {}
-    for arm in ("prompt", "answer", "answer_content"):
-        cfg = config_from_dict(
-            {"parameter": {"forget_positions": arm, "max_length": 256}}
-        )
-        sets[arm] = factory.dev_sets(cfg, tok, [MCQ], [{**MCQ, "id": "r1"}], answers)
-    for arm in ("prompt", "answer"):
-        for name in ("forget", "dev"):
-            for key in ("input_ids", "loss_mask", "full_mask", "box_mask"):
-                assert torch.equal(
-                    sets[arm][name][key], sets["answer_content"][name][key]
-                )
+    same = apply_overrides(base, {"parameter": stopping})
+    assert factory.checkpoint_dir(same) == factory.checkpoint_dir(base)
+    for change in ({"learning_rate": 2e-5}, {"fallback_threshold": 0.6}):
+        other = apply_overrides(base, {"parameter": change})
+        assert factory.checkpoint_dir(other) != factory.checkpoint_dir(base)

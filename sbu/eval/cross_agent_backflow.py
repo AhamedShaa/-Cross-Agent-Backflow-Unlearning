@@ -205,7 +205,7 @@ def run_full_experiment(cfg: SBUConfig) -> dict:
     the Coordinator generates with the adapters on (unlearned), the Worker
     with the adapters off (the never-unlearned base weights). Both agents
     therefore share one copy of the base weights, which is what lets the 8B
-    model run both agents on a single Colab GPU.
+    model run both agents on a single T4.
     """
     splits = factory.make_splits(cfg)
     questions = [
@@ -220,7 +220,7 @@ def run_full_experiment(cfg: SBUConfig) -> dict:
         text = format_qa_text(record["question"], record["answer"])
         coordinator_memory.writer.write_episodic(text, item_id=factory.memory_id(i))
 
-    param_unlearner = factory.build_parameter_unlearner(cfg, model)
+    param_unlearner = factory.build_parameter_unlearner(cfg, model, tokenizer)
     dataloader = factory.build_dataloader(cfg, tokenizer, splits.retain, splits.forget)
     orchestrator = SBUOrchestrator(
         memory_unlearner=coordinator_memory.unlearner,

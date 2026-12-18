@@ -139,6 +139,9 @@ class SBUOrchestrator:
                 "epochs": param_epochs,
                 "final_loss": history[-1]["total"] if history else None,
                 "steps": len(history),
+                # Per batch: the losses, the entropy fallback's fired/checked
+                # answer-letter positions and the NaN guard
+                "history": history,
             }
             print("[SBU] Parameter pathway complete.\n")
 

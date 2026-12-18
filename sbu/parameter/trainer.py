@@ -53,7 +53,14 @@ Dev curve: with dev_sets ({name: encoding with loss_mask}, e.g. the forget
 and dev answers), every checkpoint (and update 0) records the mean
 per-token log-likelihood of each set under the student and keeps that
 update's adapters (update_NNNN/), so choose_update can pick one without
-retraining.
+retraining. Early stopping (docs/decisions.md, Reset #4): after every dev
+check, should_halt may end the run (over-damage or plateau); a halted run
+is never trained further, and max_updates is only a safety cap.
+
+Entropy fallback (Reset #2): at the position predicting the \\boxed{}
+letter, if the student's top option among A-D has probability above
+fallback_threshold, that position maximises the entropy over A-D instead
+of taking the KL. The NaN guard (nan_guard) is a separate crash guard.
 
 Paper reference: Section 3.2.2, Algorithm 1 Step B
 """
@@ -82,17 +89,25 @@ from transformers import AutoModelForCausalLM, BitsAndBytesConfig
 from sbu.session import SessionTimeUp, stop_message, time_up
 
 from .data import split_batch
-from .losses import combined_loss, forget_loss_entropy, forget_loss_kl
+from .losses import (
+    combined_loss,
+    fallback_positions,
+    forget_loss_entropy,
+    forget_loss_kl,
+    option_confidence,
+)
 
 REFERENCE_MODES = ("random", "uniform")
 
 # Written last, so a checkpoint folder holding it is complete
 TRAINER_STATE = "trainer_state.pt"
 DEV_CURVE = "dev_curve.json"
-# Checkpoint selection (choose_update): the forget log-likelihood has made
-# >= 90% of its total drop, and dev perplexity rose by at most 5%
-FORGET_DROP_SHARE = 0.9
+# Checkpoint selection and the over-damage halt (docs/decisions.md, Reset
+# #4): dev perplexity on the full answers may rise by at most 5%
 DEV_PERPLEXITY_RISE = 1.05
+# The plateau halt engages once some check's forget drop reached ln 1.05
+# (forget perplexity +5%): before that there is no progress to plateau on
+PLATEAU_FROM_FORGET_DROP = math.log(1.05)
 
 
 def update_dir(checkpoint_dir: str | Path, update: int) -> Path:
@@ -107,7 +122,10 @@ def log_line(step: int, steps: list[dict]) -> str:
     (mean per answer token, then over the step's retain sequences), Forget
     = KL(student ‖ reference) at temperature T, already x T² (mean per
     KL position, then over the step's forget sequences), λ_F·Forget = its
-    weighted share of the loss. Fallback: steps that used the entropy loss.
+    weighted share of the loss. Fallback fired: f/c = answer-letter
+    positions where the entropy fallback replaced the KL, of those checked
+    (summed over the steps). NaN guard: steps whose forget loss was not
+    finite and was replaced by the entropy.
     """
     n = len(steps)
 
@@ -115,147 +133,123 @@ def log_line(step: int, steps: list[dict]) -> str:
         return sum(s[key] for s in steps) / n
 
     lambda_f = steps[-1]["lambda_f"]
-    fallbacks = sum(bool(s["entropy_fallback_used"]) for s in steps)
+    fired = sum(s["fallback_fired"] for s in steps)
+    checked = sum(s["fallback_checked"] for s in steps)
+    share = f" ({fired / checked:.0%})" if checked else ""
+    guards = sum(bool(s["nan_guard_used"]) for s in steps)
     return (
         f"  Step {step} (mean of last {n}) | "
         f"Loss: {mean('total'):.4f} | CE: {mean('retain_ce'):.4f} | "
         f"Forget (KL·T²): {mean('forget'):.4f} | "
-        f"λ_F·Forget: {lambda_f * mean('forget'):.4f} | Fallback: {fallbacks}/{n}"
+        f"λ_F·Forget: {lambda_f * mean('forget'):.4f} | "
+        f"Fallback fired: {fired}/{checked}{share} | NaN guard: {guards}/{n}"
     )
 
 
-# Pilot pass rule (docs/decisions.md, fixed before the pilot): some
-# checkpoint with a forget drop >= ln 2 and >= 2x the dev drop (same
-# positions), dev perplexity on the full answers +5% at most, and the dev
-# letter rate down by 5 points at most
-PILOT_MIN_FORGET_DROP = math.log(2)
-PILOT_FORGET_DEV_RATIO = 2.0
-PILOT_MAX_LETTER_FALL = 5.0  # percentage points
-# The decision when no checkpoint passes: fail when dev perplexity rises
-# more than +5%, or when dev drops by at least this share of the forget
-# drop (answer content), a test applied only from a forget drop of
-# PILOT_MIN_FORGET_DROP / 2 (below it, both drops are too small to judge);
-# "unclear" (extend once, to 120 updates) when dev is within limits but
-# the forget drop is below ln 2
-PILOT_FAIL_DEV_SHARE = 0.5
-PILOT_RATIO_TEST_FROM = PILOT_MIN_FORGET_DROP / 2
+def _drops(curve: list[dict], key: str) -> list[float]:
+    """The drop of `key` from update 0 at every point of a sorted curve."""
+    return [curve[0][key] - p[key] for p in curve]
 
 
-def pilot_verdict(curve: list[dict], final: bool = False) -> dict:
-    """
-    The pilot decision on a dev curve (points with "forget", "dev" on the
-    answer content, "dev_full" and "dev_letter_rate"; docs/decisions.md).
-    Drops are from update 0, in mean log-likelihood per token.
-    - "pass": some checkpoint meets the pass rule (the earliest is taken);
-    - else, at the last checkpoint: "fail" if dev perplexity on the full
-      answers rises > 5%, or if dev drops by >= 0.5 x the forget drop (a
-      test applied only from a forget drop of ln 2 / 2 = 0.35); "unclear"
-      if dev is within those limits but the forget drop is below ln 2
-      (only when not `final`: the pilot is then extended once);
-      "fail" otherwise (the dev letter rate fell > 5 points, or below
-      ln 2 after the extension).
-    Returns {"decision", "passed", "update", "reason", "rows"}; "update" is
-    the passing checkpoint, else the last one.
-    """
+def _sorted_curve(curve: list[dict]) -> list[dict]:
     points = sorted(curve, key=lambda p: p["update"])
-    if not points or points[0]["update"] != 0 or len(points) < 2:
-        raise ValueError("the dev curve needs update 0 and at least one more")
-    first = points[0]
-    rows = []
-    for p in points[1:]:
-        row = {
-            "update": p["update"],
-            "forget_drop": first["forget"] - p["forget"],
-            "dev_drop": first["dev"] - p["dev"],
-            "dev_full_drop": first["dev_full"] - p["dev_full"],
-            "dev_letter_fall": 100 * (first["dev_letter_rate"] - p["dev_letter_rate"]),
-        }
-        row["passed"] = (
-            row["forget_drop"] >= PILOT_MIN_FORGET_DROP
-            and row["forget_drop"] >= PILOT_FORGET_DEV_RATIO * row["dev_drop"]
-            and row["dev_full_drop"] <= math.log(DEV_PERPLEXITY_RISE)
-            and row["dev_letter_fall"] <= PILOT_MAX_LETTER_FALL
-        )
-        rows.append(row)
-    passing = [r["update"] for r in rows if r["passed"]]
-    last = rows[-1]
-    if passing:
-        decision, reason = "pass", f"update {passing[0]} meets the pass rule"
-    elif last["dev_full_drop"] > math.log(DEV_PERPLEXITY_RISE):
-        decision, reason = "fail", "dev perplexity > +5% (full answers)"
-    elif (
-        last["forget_drop"] >= PILOT_RATIO_TEST_FROM
-        and last["dev_drop"] >= PILOT_FAIL_DEV_SHARE * last["forget_drop"]
-    ):
-        decision, reason = "fail", "dev drop >= 0.5 x forget drop (not selective)"
-    elif last["forget_drop"] < PILOT_MIN_FORGET_DROP:
-        decision = "fail" if final else "unclear"
-        reason = "dev within limits, forget drop below ln 2" + (
-            " after the extension" if final else ": extend to 120 updates"
-        )
-    else:
-        decision, reason = "fail", "dev letter rate fell more than 5 points"
-    return {
-        "decision": decision,
-        "passed": decision == "pass",
-        "update": passing[0] if passing else last["update"],
-        "reason": reason,
-        "rows": rows,
-    }
+    if not points or points[0]["update"] != 0:
+        raise ValueError("the dev curve needs update 0")
+    if any("forget" not in p or "dev_full" not in p for p in points):
+        raise ValueError("the dev curve needs forget and dev_full at every point")
+    return points
 
 
-def choose_update(
-    curve: list[dict], forget_key: str = "forget", dev_key: str = "dev"
-) -> dict:
+def choose_update(curve: list[dict]) -> dict:
     """
-    The checkpoint to evaluate, fixed before training (docs/decisions.md):
-    the earliest update u > 0 whose forget log-likelihood has made >= 90%
-    of its largest drop from update 0, with the dev log-likelihood at most
-    ln(1.05) below its update-0 value (dev perplexity +5% at most). If no
-    update meets the dev condition: the one with the largest forget drop -
-    dev drop, flagged. Returns {"update", "rule_met", "reason", "points"}.
+    The checkpoint to evaluate, fixed before training (docs/decisions.md,
+    Reset #4): among the updates u > 0 whose dev perplexity on the full
+    answers rose by at most 5% (dev_full drop <= ln 1.05), the one with the
+    largest forget drop (the forget answer content's mean log-likelihood
+    per token, from update 0); ties: the earliest. Selection uses dev only;
+    the test set is never used for it.
+    Returns {"update", "rule_met", "reason", "points"}: "update" None when
+    no checkpoint is within the dev limit; "rule_met" False then, or when
+    the forget log-likelihood never dropped.
     """
-    points = sorted(curve, key=lambda p: p["update"])
-    if not points or points[0]["update"] != 0 or len(points) < 2:
+    points = _sorted_curve(curve)
+    if len(points) < 2:
         raise ValueError("the dev curve needs update 0 and at least one more")
-    f0, d0 = points[0][forget_key], points[0][dev_key]
+    limit = math.log(DEV_PERPLEXITY_RISE)
+    forget, dev, dev_full = (
+        _drops(points, key) for key in ("forget", "dev", "dev_full")
+    )
     rows = [
         {
             "update": p["update"],
-            "forget_drop": f0 - p[forget_key],
-            "dev_drop": d0 - p[dev_key],
+            "forget_drop": forget[i],
+            "dev_drop": dev[i],
+            "dev_full_drop": dev_full[i],
+            "within_dev_limit": dev_full[i] <= limit,
         }
-        for p in points[1:]
+        for i, p in enumerate(points)
+        if i > 0
     ]
-    total = max(r["forget_drop"] for r in rows)
-    for r in rows:
-        if total > 0 and r["forget_drop"] >= FORGET_DROP_SHARE * total:
-            if r["dev_drop"] <= math.log(DEV_PERPLEXITY_RISE):
-                return {
-                    "update": r["update"],
-                    "rule_met": True,
-                    "reason": (
-                        f"earliest update with >= {FORGET_DROP_SHARE:.0%} of the "
-                        f"forget drop ({r['forget_drop']:.4f} of {total:.4f}) and "
-                        f"dev perplexity x{math.exp(r['dev_drop']):.3f}"
-                    ),
-                    "points": rows,
-                }
-    best = max(rows, key=lambda r: r["forget_drop"] - r["dev_drop"])
-    why = (
-        "the forget log-likelihood never dropped"
-        if total <= 0
-        else (
-            f"no update had both >= {FORGET_DROP_SHARE:.0%} of the forget drop "
-            f"and dev perplexity within x{DEV_PERPLEXITY_RISE}"
+    admissible = [r for r in rows if r["within_dev_limit"]]
+    if not admissible:
+        return {
+            "update": None,
+            "rule_met": False,
+            "reason": "no checkpoint kept dev perplexity (full answers) within +5%",
+            "points": rows,
+        }
+    best = max(admissible, key=lambda r: r["forget_drop"])  # first max: earliest
+    if best["forget_drop"] <= 0:
+        reason = "the forget log-likelihood never dropped within the dev limit"
+    else:
+        reason = (
+            f"largest forget drop within the dev limit ({best['forget_drop']:.4f}, "
+            f"forget perplexity x{math.exp(best['forget_drop']):.3f}; dev "
+            f"perplexity x{math.exp(best['dev_full_drop']):.3f})"
         )
-    )
     return {
         "update": best["update"],
-        "rule_met": False,
-        "reason": f"{why}: largest forget drop - dev drop instead",
+        "rule_met": best["forget_drop"] > 0,
+        "reason": reason,
         "points": rows,
     }
+
+
+def should_halt(
+    curve: list[dict],
+    overdamage_patience: int = 0,
+    plateau_patience: int = 0,
+    plateau_epsilon: float = math.log(1.02),
+) -> str | None:
+    """
+    The early-stopping decision on the dev curve so far (docs/decisions.md,
+    Reset #4; drops in mean log-likelihood per token from update 0):
+    - "over-damage": the dev_full drop exceeded ln 1.05 (dev perplexity on
+      the full answers +5%) at each of the last overdamage_patience checks;
+    - "plateau": once some check's forget drop reached ln 1.05, the best
+      forget drop of the last plateau_patience checks exceeds the best of
+      the checks before them by less than plateau_epsilon, and the latest
+      dev_full drop is within ln 1.05;
+    - None: continue. A patience of 0 turns that halt off.
+    """
+    if not (overdamage_patience or plateau_patience):
+        return None
+    points = _sorted_curve(curve)
+    forget, dev_full = _drops(points, "forget"), _drops(points, "dev_full")
+    limit = math.log(DEV_PERPLEXITY_RISE)
+    k = overdamage_patience
+    if k and len(points) > k and all(d > limit for d in dev_full[-k:]):
+        return "over-damage"
+    k = plateau_patience
+    if (
+        k
+        and len(points) > k
+        and max(forget) >= PLATEAU_FROM_FORGET_DROP
+        and max(forget[-k:]) - max(forget[:-k]) < plateau_epsilon
+        and dev_full[-1] <= limit
+    ):
+        return "plateau"
+    return None
 
 
 class ParameterUnlearner:
@@ -276,8 +270,8 @@ class ParameterUnlearner:
         reference_mode: str = "uniform",
         lambda_f: float = 1.5,
         temperature: float = 2.0,
-        learning_rate: float = 1e-4,
-        entropy_fallback: bool = True,
+        learning_rate: float = 1e-5,
+        nan_guard: bool = True,
         device: str = "cuda",
         reference_device: str | None = None,
         checkpoint_dir: str | Path | None = None,
@@ -287,6 +281,11 @@ class ParameterUnlearner:
         seed: int | None = None,
         micro_batch_size: int | None = None,
         loss_chunk: int = 1024,
+        letter_ids: list[int] | None = None,
+        fallback_threshold: float = 0.5,
+        overdamage_patience: int = 0,
+        plateau_patience: int = 0,
+        plateau_epsilon: float = math.log(1.02),
     ):
         """
         Args:
@@ -300,10 +299,11 @@ class ParameterUnlearner:
                                           distribution; no reference model
             lambda_f:         forgetting coefficient (paper optimal: 1.5)
             temperature:      softmax temperature (paper optimal: 2.0)
-            learning_rate:    AdamW learning rate. 1e-4, 10x the usual full
-                              fine-tuning rate: LoRA updates far fewer
-                              parameters (Biderman et al. 2024)
-            entropy_fallback: replace a NaN/inf KL batch with -H(p_θ)
+            learning_rate:    AdamW learning rate, tuned on dev over
+                              {1e-5, 2e-5, 5e-5} (docs/decisions.md,
+                              Reset #3)
+            nan_guard:        replace a NaN/inf forget loss with the
+                              full-vocabulary entropy -H(p_θ) (crash guard)
             device:           "cuda" or "cpu". Ignored for placement when the
                               student was loaded with device_map (accelerate
                               already placed it); inputs follow the student.
@@ -326,6 +326,18 @@ class ParameterUnlearner:
                               chunks of loss_chunk positions (long answers);
                               None = the whole batch in one forward pass
             loss_chunk:       answer positions per lm_head + loss chunk
+            letter_ids:       token ids of the option letters A-D (None = no
+                              entropy fallback)
+            fallback_threshold: the entropy fallback fires at an answer-letter
+                              position whose top option probability (softmax
+                              over A-D) is above this
+            overdamage_patience: halt after this many consecutive dev checks
+                              with dev perplexity (full answers) > +5%
+                              (0 = off)
+            plateau_patience: halt when the forget drop improved by less than
+                              plateau_epsilon over this many checks (0 = off;
+                              see should_halt)
+            plateau_epsilon:  the plateau's minimum improvement (nats/token)
         """
         if reference_mode not in REFERENCE_MODES:
             raise ValueError(f"reference_mode must be one of {REFERENCE_MODES}")
@@ -338,7 +350,15 @@ class ParameterUnlearner:
 
         self.lambda_f = lambda_f
         self.temperature = temperature
-        self.entropy_fallback = entropy_fallback
+        self.nan_guard = nan_guard
+        self.letter_ids = letter_ids
+        self.fallback_threshold = fallback_threshold
+        self.overdamage_patience = overdamage_patience
+        self.plateau_patience = plateau_patience
+        self.plateau_epsilon = plateau_epsilon
+        # Set by unlearn when early stopping ended the run
+        self.halted_at: int | None = None
+        self.halt_reason: str | None = None
         self.reference_mode = reference_mode
         self.checkpoint_dir = Path(checkpoint_dir) if checkpoint_dir else None
         self.gradient_accumulation_steps = gradient_accumulation_steps
@@ -462,7 +482,8 @@ class ParameterUnlearner:
             retain_labels = retain_batch["labels"].to(retain_logits.device)
 
         # --- Forget forward pass (both student and reference) ---
-        forget_student_logits = forget_reference_logits = forget_mask = None
+        forget_student_logits = forget_reference_logits = None
+        forget_mask = forget_box = None
         if forget_batch is not None:
             forget_student_logits = self._forward_student(forget_batch)
             forget_reference_logits = self._forward_reference(forget_batch)
@@ -471,6 +492,7 @@ class ParameterUnlearner:
                     forget_student_logits.device
                 )
             forget_mask = forget_batch["loss_mask"].to(forget_student_logits.device)
+            forget_box = forget_batch["box_mask"].to(forget_student_logits.device)
 
         # --- Combined loss (Equation 3) ---
         total_loss, loss_dict = combined_loss(
@@ -480,8 +502,11 @@ class ParameterUnlearner:
             forget_reference_logits=forget_reference_logits,
             lambda_f=self.lambda_f,
             temperature=self.temperature,
-            entropy_fallback=self.entropy_fallback,
+            nan_guard=self.nan_guard,
             forget_attention_mask=forget_mask,
+            forget_box_mask=forget_box,
+            letter_ids=self.letter_ids,
+            fallback_threshold=self.fallback_threshold,
         )
 
         # --- Backpropagate (scaled: the update averages accumulated batches) ---
@@ -535,12 +560,33 @@ class ParameterUnlearner:
             )
         return total / max(len(positions), 1)
 
-    def _forget_sequence_loss(self, ids, mask, loss_mask) -> tuple[torch.Tensor, bool]:
-        """Mean KL-to-reference (x T²) over the loss_mask positions of one
-        sequence; the entropy loss instead if the KL is not finite."""
+    def _forget_sequence_loss(
+        self, ids, mask, loss_mask, box_mask=None
+    ) -> tuple[torch.Tensor, bool, int, int]:
+        """Mean forget loss over the loss_mask positions of one sequence:
+        KL-to-reference (x T²), except at an answer-letter position
+        (box_mask) where the student's top option among A-D has probability
+        above fallback_threshold: there -H over A-D (the entropy fallback,
+        combined_loss). The full-vocabulary entropy instead of a non-finite
+        result (nan_guard). Returns (loss, nan_guard_used, fallback_fired,
+        fallback_checked)."""
         positions = loss_mask[0].nonzero().flatten().to(self.device)
         hidden = self._hidden(self.student, ids.to(self.device), mask.to(self.device))
         _, head = self._decoder_and_head(self.student)
+        fire = torch.zeros(len(positions), dtype=torch.bool, device=self.device)
+        checked = 0
+        if box_mask is not None and self.letter_ids:
+            is_box = box_mask[0].to(self.device)[positions].bool()
+            checked = int(is_box.sum())
+            if checked:
+                with torch.no_grad():
+                    fire[is_box] = fallback_positions(
+                        head(hidden[positions[is_box]]),
+                        torch.ones(checked, dtype=torch.bool, device=self.device),
+                        self.letter_ids,
+                        self.fallback_threshold,
+                    )
+        kl_positions, fired_positions = positions[~fire], positions[fire]
         reference_hidden = ref_head = None
         if self.reference is not None:
             with torch.no_grad():
@@ -548,7 +594,7 @@ class ParameterUnlearner:
                     self.reference,
                     ids.to(self.reference_device),
                     mask.to(self.reference_device),
-                )[positions.to(self.reference_device)]
+                )[kl_positions.to(self.reference_device)]
             _, ref_head = self._decoder_and_head(self.reference)
 
         def kl(h, ref_h):
@@ -559,23 +605,31 @@ class ParameterUnlearner:
             mean = forget_loss_kl(head(h)[None], reference_logits, self.temperature)
             return mean * h.shape[0]
 
+        def option_entropy(h):
+            return forget_loss_entropy(head(h)[None][..., self.letter_ids]) * h.shape[0]
+
         def entropy(h):
             return forget_loss_entropy(head(h)[None]) * h.shape[0]
 
-        chunks = self._chunks(torch.arange(len(positions), device=self.device))
         total = hidden.new_zeros((), dtype=torch.float32)
-        for chunk in chunks:
+        for chunk in self._chunks(torch.arange(len(kl_positions), device=self.device)):
             ref_h = None if reference_hidden is None else reference_hidden[chunk.cpu()]
             total = total + checkpoint(
-                kl, hidden[positions[chunk]], ref_h, use_reentrant=False
+                kl, hidden[kl_positions[chunk]], ref_h, use_reentrant=False
             )
-        if torch.isfinite(total) or not self.entropy_fallback:
-            return total / max(len(positions), 1), False
+        if len(fired_positions):
+            total = total + checkpoint(
+                option_entropy, hidden[fired_positions], use_reentrant=False
+            )
+        fired = int(fire.sum())
+        n = max(len(positions), 1)
+        if torch.isfinite(total) or not self.nan_guard:
+            return total / n, False, fired, checked
         total = sum(
             checkpoint(entropy, hidden[positions[c]], use_reentrant=False)
-            for c in chunks
+            for c in self._chunks(torch.arange(len(positions), device=self.device))
         )
-        return total / max(len(positions), 1), True
+        return total / n, True, fired, checked
 
     def _train_step_per_sequence(self, batch: dict) -> dict:
         """train_step with every sequence alone: L = mean_r CE_r + λ_F mean_f
@@ -584,7 +638,8 @@ class ParameterUnlearner:
         forget_rows = batch["is_forget"].nonzero().flatten().tolist()
         scale = 1 / self.gradient_accumulation_steps
         retain_ce = forget = 0.0
-        fallback_used = False
+        guard_used = False
+        fired = checked = 0
         for row in retain_rows:
             width = int(batch["attention_mask"][row].sum())
             loss = self._retain_sequence_loss(
@@ -597,22 +652,26 @@ class ParameterUnlearner:
             retain_ce += loss.item() / len(retain_rows)
         for row in forget_rows:
             width = int(batch["attention_mask"][row].sum())
-            loss, fell_back = self._forget_sequence_loss(
+            loss, guarded, n_fired, n_checked = self._forget_sequence_loss(
                 *(
                     batch[k][row : row + 1, :width]
-                    for k in ("input_ids", "attention_mask", "loss_mask")
+                    for k in ("input_ids", "attention_mask", "loss_mask", "box_mask")
                 )
             )
             (loss * self.lambda_f * scale / len(forget_rows)).backward()
             forget += loss.item() / len(forget_rows)
-            fallback_used |= fell_back
+            guard_used |= guarded
+            fired += n_fired
+            checked += n_checked
         return {
             "total": retain_ce + self.lambda_f * forget,
             "retain_ce": retain_ce,
             "forget": forget,
             "lambda_f": self.lambda_f,
             "temperature": self.temperature,
-            "entropy_fallback_used": fallback_used,
+            "fallback_fired": fired,
+            "fallback_checked": checked,
+            "nan_guard_used": guard_used,
         }
 
     @torch.no_grad()
@@ -625,8 +684,11 @@ class ParameterUnlearner:
         - "letter_rate", "letter_mass" (with "box_mask" and "letter_ids"):
           at the position predicting the box letter, the share of answers
           whose most likely token is an option letter, and the mean
-          probability on the option letters. Teacher-forced on the original
-          answer, no generation.
+          probability on the option letters; "letter_ll": the mean
+          log-probability of the original answer's letter; "letter_conf": the
+          mean top option probability among A-D (softmax over the four letter
+          logits, what the entropy fallback checks). Teacher-forced on the
+          original answer, no generation.
         """
         was_training = self.student.training
         self.student.eval()
@@ -634,7 +696,7 @@ class ParameterUnlearner:
         masks = [k for k in ("loss_mask", "full_mask") if k in encoding]
         totals = {k: [0.0, 0] for k in masks}
         letters = encoding.get("letter_ids")
-        boxes, top_letter, mass, letter_ll = 0, 0, 0.0, 0.0
+        boxes, top_letter, mass, letter_ll, conf = 0, 0, 0.0, 0.0, 0.0
         try:
             with self._attention_kernels():
                 for row in range(len(encoding["input_ids"])):
@@ -656,9 +718,9 @@ class ParameterUnlearner:
                     if letters is not None and "box_mask" in encoding:
                         box = encoding["box_mask"][row, :width].nonzero().flatten()
                         if len(box):
-                            probs = F.softmax(
-                                head(hidden[box[:1].to(self.device)]).float(), -1
-                            )[0]
+                            logits = head(hidden[box[:1].to(self.device)]).float()
+                            probs = F.softmax(logits, -1)[0]
+                            conf += option_confidence(logits, letters).item()
                             boxes += 1
                             top_letter += int(int(probs.argmax()) in letters)
                             mass += probs[letters].sum().item()
@@ -673,6 +735,7 @@ class ParameterUnlearner:
             stats["letter_rate"] = top_letter / boxes
             stats["letter_mass"] = mass / boxes
             stats["letter_ll"] = letter_ll / boxes
+            stats["letter_conf"] = conf / boxes
         return stats
 
     def memory_test(self, dataset) -> dict:
@@ -680,14 +743,17 @@ class ParameterUnlearner:
         longest forget sequence of an UnlearningDataset (micro_batch_size
         1 path): {"retain_tokens", "forget_tokens", "peak_gb": {device: GB}}."""
 
-        def longest(ids, mask, third):
+        def longest(ids, mask, *rest):
             row = int(mask.sum(dim=1).argmax())
             width = int(mask[row].sum())
-            return [t[row : row + 1, :width] for t in (ids, mask, third)]
+            return [t[row : row + 1, :width] for t in (ids, mask, *rest)]
 
         retain = longest(dataset.retain_ids, dataset.retain_mask, dataset.retain_labels)
         forget = longest(
-            dataset.forget_ids, dataset.forget_mask, dataset.forget_loss_mask
+            dataset.forget_ids,
+            dataset.forget_mask,
+            dataset.forget_loss_mask,
+            dataset.forget_box_mask,
         )
         cuda = torch.cuda.is_available()
         if cuda:
@@ -695,7 +761,7 @@ class ParameterUnlearner:
                 torch.cuda.reset_peak_memory_stats(i)
         with self._attention_kernels():
             self._retain_sequence_loss(*retain).backward()
-            loss, _ = self._forget_sequence_loss(*forget)
+            loss, *_ = self._forget_sequence_loss(*forget)
             loss.backward()
         self.optimizer.zero_grad(set_to_none=True)
         peaks = {}
@@ -723,6 +789,7 @@ class ParameterUnlearner:
                 ("letter_rate", "letter_rate"),
                 ("letter_mass", "letter_mass"),
                 ("letter_ll", "letter_ll"),
+                ("letter_conf", "letter_conf"),
             ):
                 if key in stats:
                     point[f"{name}_{suffix}"] = stats[key]
@@ -747,6 +814,24 @@ class ParameterUnlearner:
             self.student, load_peft_weights(str(folder), device=self.device)
         )
         print(f"Loaded the adapters of update {update}: {folder}")
+
+    def _halted(self) -> bool:
+        """Early stopping on the dev curve so far (should_halt): sets
+        halted_at and halt_reason, and says whether the run ends here."""
+        if len(self.dev_curve) < 2:
+            return False
+        reason = should_halt(
+            self.dev_curve,
+            self.overdamage_patience,
+            self.plateau_patience,
+            self.plateau_epsilon,
+        )
+        if reason is None:
+            return False
+        self.halted_at = max(p["update"] for p in self.dev_curve)
+        self.halt_reason = reason
+        print(f"HALTED at update {self.halted_at}: {reason} (early stopping)")
+        return True
 
     def _update(self) -> None:
         """Apply the accumulated gradients and clear them."""
@@ -819,6 +904,9 @@ class ParameterUnlearner:
 
         With a checkpoint_dir, training resumes at the batch after the last
         checkpoint (every checkpoint_every updates, and every epoch end).
+        With dev_sets, early stopping (should_halt) may end the run after a
+        dev check; a halted run is recognised from its dev curve on a re-run
+        and never trained further.
 
         Args:
             dataloader: DataLoader yielding mixed batches (its batch sampler's
@@ -835,20 +923,24 @@ class ParameterUnlearner:
         start_epoch, skip, history = (
             self._load_checkpoint() if self.checkpoint_dir else (0, 0, [])
         )
+        # Before any return: a finished run's re-run needs its dev curve
+        if self.checkpoint_dir and (self.checkpoint_dir / DEV_CURVE).exists():
+            self.dev_curve = json.loads((self.checkpoint_dir / DEV_CURVE).read_text())
         sampler = getattr(dataloader, "batch_sampler", None)
         fixed_length = getattr(sampler, "num_batches", None) is not None
         if fixed_length and epochs == 1 and 0 < len(history) < len(dataloader):
-            # A shorter finished run (the pilot, max_updates 60) continues to
-            # this run's length: the batch order does not depend on it
+            # A run stopped short (a smaller max_updates, a halt) continues
+            # to this run's length unless the dev curve halts it below: the
+            # batch order does not depend on the length
             start_epoch, skip = 0, len(history)
         if start_epoch >= epochs:
             print(f"Already trained for {start_epoch} epoch(s): skipping training")
             return history
         global_step = len(history)
         save_every = self.checkpoint_every * self.gradient_accumulation_steps
-        if self.checkpoint_dir and (self.checkpoint_dir / DEV_CURVE).exists():
-            self.dev_curve = json.loads((self.checkpoint_dir / DEV_CURVE).read_text())
         self._dev_check(len(history) // self.gradient_accumulation_steps)
+        if self._halted():
+            return history
 
         for epoch in range(start_epoch, epochs):
             if hasattr(sampler, "set_epoch"):
@@ -870,6 +962,8 @@ class ParameterUnlearner:
                         self._dev_check(
                             len(history) // self.gradient_accumulation_steps
                         )
+                        if self._halted():
+                            return history
                         if time_up():
                             raise SessionTimeUp(stop_message())
 
@@ -890,6 +984,8 @@ class ParameterUnlearner:
                 self._dev_check(
                     math.ceil(len(history) / self.gradient_accumulation_steps)
                 )
+                if epoch + 1 < epochs and self._halted():
+                    return history
                 if time_up() and epoch + 1 < epochs:
                     raise SessionTimeUp(stop_message())
 

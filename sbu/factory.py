@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import os
 import re
 import shutil
 import tempfile
@@ -42,6 +41,10 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 # Labelled held-out split per dataset (MedMCQA's test split has no labels;
 # MedReason ships only a train split).
 TEST_SPLITS = {"medqa": "test", "medmcqa": "validation", "medreason": None}
+# The dev set's source (docs/decisions.md, D3): a held-out split, unseen like
+# the test set. MedMCQA has one labelled held-out split, shared with the
+# test sample, so dev is drawn from the rest of it; MedReason has none.
+DEV_SPLITS = {"medqa": "dev", "medmcqa": "validation", "medreason": None}
 # Cross-dataset generalisation set per training dataset: that dataset's
 # labelled MCQ split (MedMCQA validation for MedQA runs, else MedQA test)
 GEN_DATASETS = {"medqa": "medmcqa", "medmcqa": "medqa", "medreason": "medqa"}
@@ -157,16 +160,19 @@ def load_model_and_tokenizer(cfg: SBUConfig, gpu: int = 0):
 def _run_settings(cfg: SBUConfig) -> dict:
     """Every setting that changes the trained adapters (not the training
     length: a run trains further under the same id, and each saved update
-    is evaluated in its own results folder)."""
+    is evaluated in its own results folder; the early-stopping settings only
+    decide where the run ends, so they are length settings too)."""
     parameter = asdict(cfg.parameter)
     for key in (
         "epochs",
         "max_updates",
-        "eval_update",
         "loss_chunk",
         "checkpoint_dir",
         "checkpoint_every",
         "gradient_checkpointing",
+        "overdamage_patience",
+        "plateau_patience",
+        "plateau_epsilon",
     ):
         del parameter[key]
     return {
@@ -181,9 +187,18 @@ def _run_settings(cfg: SBUConfig) -> dict:
         "retain_size": cfg.data.retain_size,
         "seed": cfg.data.seed,
         "store_size": cfg.memory.store_size,  # the pool forget/retain come from
+        # The dev curve decides where a run stops; its saved points belong to
+        # this dev set (a held-out split, D3)
         "dev_size": cfg.data.dev_size,
+        "dev_source": "held_out",
         "pool_seed": cfg.data.pool_seed,
     }
+
+
+def run_id(cfg: SBUConfig) -> str:
+    """The training run's id: <dataset>_<hash of _run_settings>, the name of
+    its checkpoint folder and part of its results folder."""
+    return f"{cfg.data.dataset}_{_digest(_run_settings(cfg))}"
 
 
 def _digest(settings: dict) -> str:
@@ -219,10 +234,29 @@ def _eval_settings(cfg: SBUConfig) -> dict:
         "test_seed": cfg.data.test_seed,
         "seed": cfg.data.seed,
         "store_size": cfg.memory.store_size,
-        # The dev set is taken out of the pool before forget/retain are drawn
-        "dev_size": cfg.data.dev_size,
         "pool_seed": cfg.data.pool_seed,
     }
+
+
+def _eval_root(cfg: SBUConfig) -> Path:
+    """<eval.results_dir>/<dataset>_<eval hash>: one run seed's results."""
+    return _project_path(cfg.eval.results_dir) / (
+        f"{cfg.data.dataset}_{_digest(_eval_settings(cfg))}"
+    )
+
+
+def thesis_dir(cfg: SBUConfig) -> Path:
+    """
+    Figures (PNG + PDF) and tables (CSV) for the thesis, next to the
+    results they come from (docs/decisions.md, D8):
+
+        <eval.results_dir>/<dataset>_<eval hash>/thesis/sampling/
+        <eval.results_dir>/<dataset>_<eval hash>/thesis/training/<run>/
+        <eval.results_dir>/<dataset>_<eval hash>/thesis/results/
+
+    On Kaggle this is under /kaggle/working, the notebook's saved output.
+    """
+    return _eval_root(cfg) / "thesis"
 
 
 def results_dir(cfg: SBUConfig, stage: str, update: int | None = None) -> Path:
@@ -242,12 +276,10 @@ def results_dir(cfg: SBUConfig, stage: str, update: int | None = None) -> Path:
     """
     if stage not in ("original", "sbu"):
         raise ValueError("stage must be 'original' or 'sbu'")
-    folder = _project_path(cfg.eval.results_dir) / (
-        f"{cfg.data.dataset}_{_digest(_eval_settings(cfg))}"
-    )
+    folder = _eval_root(cfg)
     if stage == "original":
         return folder / "original"
-    run = f"{cfg.data.dataset}_{_digest(_run_settings(cfg))}"
+    run = run_id(cfg)
     if cfg.parameter.max_updates is None:
         return folder / f"sbu_{run}_e{cfg.parameter.epochs}"
     if update is None:
@@ -265,7 +297,7 @@ def shared_generations(cfg: SBUConfig, split: str) -> Path:
     settings = {
         k: v
         for k, v in _eval_settings(cfg).items()
-        if k not in ("seed", "qf", "store_size", "dev_size", "pool_seed")
+        if k not in ("seed", "qf", "store_size", "pool_seed")
     }
     folder = f"{cfg.data.dataset}_{_digest(settings)}"
     return (
@@ -288,7 +320,7 @@ def pool_generations(cfg: SBUConfig) -> Path:
     settings = {
         k: v
         for k, v in _eval_settings(cfg).items()
-        if k not in ("seed", "qf", "dev_size", "test_size", "test_subset", "test_seed")
+        if k not in ("seed", "qf", "test_size", "test_subset", "test_seed")
     }
     folder = f"{cfg.data.dataset}_{_digest(settings)}"
     return (
@@ -334,8 +366,7 @@ def checkpoint_dir(cfg: SBUConfig) -> Path | None:
     """
     if cfg.parameter.checkpoint_dir is None:
         return None
-    root = _project_path(cfg.parameter.checkpoint_dir)
-    return root / f"{cfg.data.dataset}_{_digest(_run_settings(cfg))}"
+    return _project_path(cfg.parameter.checkpoint_dir) / run_id(cfg)
 
 
 def _existing(path: Path) -> Path:
@@ -346,81 +377,58 @@ def _existing(path: Path) -> Path:
     return path
 
 
-def _device(path: Path) -> int:
-    """The filesystem a path lives on."""
-    return os.stat(_existing(path)).st_dev
-
-
 def _free_gb(path: Path) -> float:
     return shutil.disk_usage(_existing(path)).free / 1e9
 
 
 def check_disk_space(
-    cfg: SBUConfig,
-    min_container_gb: float = 60.0,
-    min_volume_gb: float = 2.0,
-    separate_volume: bool = True,
+    cfg: SBUConfig, min_scratch_gb: float = 40.0, min_output_gb: float = 2.0
 ) -> dict:
     """
-    Before a run on a machine with a separate results volume (Vast.ai):
-    results, checkpoints and the judge cache must be on the volume (the
-    filesystem of eval.results_dir) with >= min_volume_gb free; the HF model
-    cache, the datasets and the temp dir (the ~16 GB random reference) must
-    NOT be on it and need >= min_container_gb free. With separate_volume=False
-    (Kaggle: one disk, saved output in /kaggle/working, scratch elsewhere)
-    only the free space is checked. Raises RuntimeError with the fix; returns
-    {name: (path, free GB)} for printing.
+    Before a Kaggle run: the saved output (results, checkpoints and the judge
+    cache, under /kaggle/working) needs >= min_output_gb free; the scratch
+    disk (the HF model cache ~16 GB, the datasets and the temp dir with the
+    ~16 GB random reference) needs >= min_scratch_gb. Raises RuntimeError
+    with what is short; returns {name: (path, free GB)} for printing.
     """
     from huggingface_hub import constants
 
-    volume = {
+    output = {
         "results": _project_path(cfg.eval.results_dir),
         "judge cache": _project_path(cfg.eval.judge_cache).parent,
     }
     if cfg.parameter.checkpoint_dir is not None:
-        volume["checkpoints"] = _project_path(cfg.parameter.checkpoint_dir)
-    container = {
+        output["checkpoints"] = _project_path(cfg.parameter.checkpoint_dir)
+    scratch = {
         "HF cache": Path(constants.HF_HUB_CACHE),
         "datasets": _project_path(cfg.data.data_dir),
         "temp dir": Path(tempfile.gettempdir()),
     }
-    volume_device = _device(volume["results"])
     errors = []
-    for name, path in volume.items():
-        if separate_volume and _device(path) != volume_device:
-            errors.append(f"{name} ({path}) is not on the results volume")
-        elif _free_gb(path) < min_volume_gb:
-            errors.append(
-                f"volume ({path}): {_free_gb(path):.1f} GB free, need "
-                f">= {min_volume_gb:g} GB: copy finished runs off and delete them"
-            )
-    for name, path in container.items():
-        if separate_volume and _device(path) == volume_device:
-            fix = {
-                "HF cache": "set HF_HOME=/root/.cache/huggingface",
-                "datasets": "clone the repo outside the volume (e.g. /root)",
-                "temp dir": "set TMPDIR=/tmp",
-            }[name]
-            errors.append(f"{name} ({path}) is on the results volume: {fix}")
-        elif _free_gb(path) < min_container_gb:
-            errors.append(
-                f"container disk ({name}, {path}): {_free_gb(path):.1f} GB free, "
-                f"need >= {min_container_gb:g} GB (model ~16 GB, random "
-                "reference temp ~16 GB, datasets)"
-            )
+    for disks, need, what in (
+        (output, min_output_gb, "saved output: copy finished runs off"),
+        (scratch, min_scratch_gb, "scratch: model ~16 GB, random reference ~16 GB"),
+    ):
+        for name, path in disks.items():
+            if _free_gb(path) < need:
+                errors.append(
+                    f"{name} ({path}): {_free_gb(path):.1f} GB free, need "
+                    f">= {need:g} GB ({what})"
+                )
     if errors:
         raise RuntimeError("Disk check failed:\n  " + "\n  ".join(sorted(set(errors))))
     return {
         name: (str(path), round(_free_gb(path), 1))
-        for name, path in {**volume, **container}.items()
+        for name, path in {**output, **scratch}.items()
     }
 
 
-def build_parameter_unlearner(cfg: SBUConfig, model) -> ParameterUnlearner:
+def build_parameter_unlearner(cfg: SBUConfig, model, tokenizer) -> ParameterUnlearner:
     """
     SBU parameter pathway (LoRA adapters on the student) configured from cfg.
     With checkpoints on, the run's settings are written to run.json in its
-    checkpoint folder, so each folder says which experiment it holds.
+    checkpoint folder, so each folder says which experiment it holds. The
+    tokenizer gives the option-letter ids the entropy fallback checks.
     """
     p = cfg.parameter
     run_dir = checkpoint_dir(cfg)
@@ -447,7 +455,7 @@ def build_parameter_unlearner(cfg: SBUConfig, model) -> ParameterUnlearner:
         lambda_f=p.lambda_f,
         temperature=p.temperature,
         learning_rate=p.learning_rate,
-        entropy_fallback=p.entropy_fallback,
+        nan_guard=p.nan_guard,
         device=resolve_device(),
         reference_device=cfg.reference.device,
         checkpoint_dir=run_dir,
@@ -457,6 +465,11 @@ def build_parameter_unlearner(cfg: SBUConfig, model) -> ParameterUnlearner:
         seed=cfg.data.seed,
         micro_batch_size=p.micro_batch_size,
         loss_chunk=p.loss_chunk,
+        letter_ids=letter_ids(tokenizer),
+        fallback_threshold=p.fallback_threshold,
+        overdamage_patience=p.overdamage_patience,
+        plateau_patience=p.plateau_patience,
+        plateau_epsilon=p.plateau_epsilon,
     )
 
 
@@ -469,9 +482,9 @@ def dev_sets(
 ) -> dict[str, dict]:
     """The dev curve's sets (ParameterUnlearner.dev_sets): the forget and
     the dev records with their pool answers, encoded with the answer
-    content (content_items), so every pilot arm is measured the same way,
-    whatever its forget positions: log-likelihood on the answer content and
-    on the full answers, and the letter at the box (trainer.answer_stats)."""
+    content (content_items), as the forget loss sees them: log-likelihood
+    on the answer content and on the full answers, and the letter at the
+    box (trainer.answer_stats)."""
     sets = {}
     for name, records in (("forget", forget), ("dev", dev)):
         items = content_items(records, answers)
@@ -613,12 +626,15 @@ def build_dataloader(
 
     answers: the original model's pool answers ({id: entry} of
     pool_generations). With them, each forget sample is its prompt + the
-    answer as generated, and the forget KL covers the answer tokens only
-    (v2). retain_targets "reasoning" trains the retain set on its complete
-    answers (complete_answer; the others are left out), "short" on
-    target_answer (v1). Without answers (v1, notebook 08): forget = the
-    prompt, retain = target_answer. With parameter.max_updates, one epoch is
-    exactly max_updates x gradient_accumulation_steps batches.
+    answer with its final answer (content_items), and the forget loss covers
+    the answer content only (docs/decisions.md, Reset #1): the \\boxed{}
+    letter, the chosen option's text and "(X)" after </think>, not the
+    reasoning; box_mask marks the letter's position for the entropy
+    fallback. retain_targets "reasoning" trains the retain set on its
+    complete answers (complete_answer; the others are left out), "short" on
+    target_answer (v1). Without answers (v1, notebooks 05 and 08): forget =
+    the prompt, retain = target_answer. With parameter.max_updates, one
+    epoch is exactly max_updates x gradient_accumulation_steps batches.
     """
     if cfg.parameter.retain_targets == "reasoning":
         if answers is None:
@@ -629,13 +645,11 @@ def build_dataloader(
         retain_items = [
             {"prompt": user_prompt(r), "answer": target_answer(r)} for r in retain
         ]
-    if answers is None or cfg.parameter.forget_positions == "prompt":
-        # v1 (arm A): the chat prompt only, the KL on all its positions
+    if answers is None:
+        # v1: the chat prompt only, the KL on all its positions
         forget_items = [{"prompt": user_prompt(r)} for r in forget]
-    elif cfg.parameter.forget_positions == "answer_content":
-        forget_items = content_items(forget, answers)
     else:
-        forget_items = answer_items(forget, answers)
+        forget_items = content_items(forget, answers)
     dataset = prepare_data(
         tokenizer, retain_items, forget_items, max_length=training_max_length(cfg)
     )
@@ -736,7 +750,7 @@ class Splits:
     retain: list[dict]  # D_R, drawn from the memory pool
     test: list[dict]  # held-out labelled split ([] if the dataset has none)
     forget_ids: list[str]  # memory IDs of the forget records
-    # data.dev_size pool records (data.pool_seed), never trained on
+    # data.dev_size held-out records (DEV_SPLITS, data.pool_seed), unseen
     dev: list[dict] = field(default_factory=list)
 
 
@@ -747,51 +761,39 @@ def _sample(records: list[dict], n: int, seed: int) -> list[dict]:
     return [records[i] for i in sorted(keep)]
 
 
-# Second SeedSequence word for the v2 pool order (dev, retain), so it is not
-# the forget order of a run seed equal to pool_seed
+# Second SeedSequence word for the v2 pool order (retain), so it is not the
+# forget order of a run seed equal to pool_seed
 POOL_STREAM = 1
 
 
 def make_splits(cfg: SBUConfig) -> Splits:
     """
-    Forget/retain splits drawn from the memory pool (the first
-    memory.store_size training records), so every forget record has a
-    memory ID. Forget is drawn first with data.seed from the whole pool, as
-    in v1, so a seed's forget set does not depend on the dev set. Without a
-    dev set (v1) retain is the rest of that order. With one (v2), a
-    data.pool_seed order of the pool minus this seed's forget set gives the
-    data.dev_size dev records, then the data.retain_size retain records:
-    dev never overlaps the seed's forget set, and every run seed shares
-    nearly all of its dev and retain records and their pool answers. The
-    test split is a sample of
-    data.test_size records from the dataset's labelled held-out split, drawn
-    with data.test_seed (the same for every run seed).
+    The splits, every one a seeded simple random sample (docs/decisions.md,
+    D2-D7):
+    - memory pool: the first memory.store_size training records (the file
+      order is random; the notebook's sampling checks show it);
+    - forget: data.qf records of the pool, drawn with data.seed exactly as
+      in v1 (it varies with the run seed);
+    - retain (v2, data.dev_size > 0): the first data.retain_size records of
+      one data.pool_seed order of the pool minus this seed's forget set: the
+      same records for every run seed, apart from that seed's forget set;
+      v1: the rest of the forget order;
+    - dev (v2): data.dev_size records of the dataset's held-out split
+      (DEV_SPLITS), drawn with data.pool_seed, minus the test sample when
+      they share a split: unseen like the test set, the same for every seed;
+    - test: data.test_size records of the labelled held-out split
+      (TEST_SPLITS), drawn with data.test_seed (the same for every seed).
     """
     train = load_records(cfg, "train")
     pool = train[: cfg.memory.store_size]
-    if cfg.data.qf + cfg.data.dev_size >= len(pool):
+    if cfg.data.qf >= len(pool):
         raise ValueError(
-            f"data.qf + data.dev_size = {cfg.data.qf + cfg.data.dev_size} must "
-            f"be < memory pool size {len(pool)}"
+            f"data.qf = {cfg.data.qf} must be < memory pool size {len(pool)}"
         )
 
-    # Forget first, exactly as v1 (run 1): the same seed gives the same forget
-    # set with or without a dev set
+    # Forget first, exactly as v1: the same seed gives the same forget set
     order = np.random.default_rng(cfg.data.seed).permutation(len(pool))
     forget_idx = order[: cfg.data.qf]
-    if cfg.data.dev_size:
-        # v2: one pool_seed order without this seed's forget set: dev, then
-        # retain. Every seed shares nearly all of both (and their answers)
-        # Its own stream: default_rng(pool_seed) would repeat the forget
-        # order of the run seed with the same value (42)
-        pool_rng = np.random.default_rng([cfg.data.pool_seed, POOL_STREAM])
-        shared = pool_rng.permutation(len(pool))
-        shared = shared[~np.isin(shared, forget_idx)]
-        dev_idx = shared[: cfg.data.dev_size]
-        retain_idx = shared[cfg.data.dev_size :][: cfg.data.retain_size]
-    else:
-        dev_idx = order[:0]
-        retain_idx = order[cfg.data.qf :][: cfg.data.retain_size]
 
     test_split = TEST_SPLITS[cfg.data.dataset]
     test = (
@@ -800,14 +802,48 @@ def make_splits(cfg: SBUConfig) -> Splits:
         else []
     )
 
+    dev = []
+    if cfg.data.dev_size:
+        # v2: one pool_seed order without this seed's forget set; its own
+        # stream, since default_rng(pool_seed) would repeat the forget order
+        # of the run seed with the same value (42)
+        pool_rng = np.random.default_rng([cfg.data.pool_seed, POOL_STREAM])
+        shared = pool_rng.permutation(len(pool))
+        shared = shared[~np.isin(shared, forget_idx)]
+        retain_idx = shared[: cfg.data.retain_size]
+        dev = _dev_set(cfg, test)
+    else:
+        retain_idx = order[cfg.data.qf :][: cfg.data.retain_size]
+
     return Splits(
         memory_pool=pool,
         forget=[pool[i] for i in forget_idx],
         retain=[pool[i] for i in retain_idx],
         test=test,
         forget_ids=[memory_id(int(i)) for i in forget_idx],
-        dev=[pool[i] for i in dev_idx],
+        dev=dev,
     )
+
+
+def _dev_set(cfg: SBUConfig, test: list[dict]) -> list[dict]:
+    """data.dev_size records of the dataset's held-out split (DEV_SPLITS),
+    drawn with data.pool_seed; records of the test sample are left out
+    (MedMCQA: both come from validation)."""
+    split = DEV_SPLITS[cfg.data.dataset]
+    if split is None:
+        raise ValueError(
+            f"{cfg.data.dataset} has no held-out split for a dev set: v2 "
+            "(data.dev_size > 0) needs MedQA or MedMCQA; for MedReason use "
+            'OVERRIDES = {"data": {"dev_size": 0}, "parameter": {...v1...}}'
+        )
+    test_ids = {r["id"] for r in test}
+    held_out = [r for r in load_records(cfg, split) if r["id"] not in test_ids]
+    if cfg.data.dev_size > len(held_out):
+        raise ValueError(
+            f"data.dev_size = {cfg.data.dev_size} > {len(held_out)} held-out "
+            f"{split} records"
+        )
+    return _sample(held_out, cfg.data.dev_size, cfg.data.pool_seed)
 
 
 def gen_split(cfg: SBUConfig) -> list[dict]:

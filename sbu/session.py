@@ -6,8 +6,8 @@ A Kaggle session is killed at 12 h, and the output of a killed version can
 be lost. The Kaggle setup cell sets SBU_STOP_AT (a Unix time, before the
 limit): generation then starts no new batch and training stops after its
 next checkpoint, everything done so far is saved, and SessionTimeUp ends
-the notebook. The next version resumes from this one's output. Unset (Colab,
-Vast, local), nothing ever stops.
+the notebook. The next version resumes from this one's output. Unset (the
+local smoke test), nothing ever stops.
 """
 
 import os
