@@ -2,14 +2,16 @@
 Evaluation results on disk
 ==========================
 
-Small JSON helpers for the per-stage results folders that
-sbu.factory.results_dir lays out. Writes are atomic (temporary file, then
-rename), so a disconnect mid-write never leaves a corrupt file behind.
+Small helpers for the per-stage results folders that
+sbu.factory.results_dir lays out, and for the thesis figures and tables
+(sbu.factory.thesis_dir). Writes are atomic (temporary file, then rename),
+so a disconnect mid-write never leaves a corrupt file behind.
 
     <dataset>_<eval hash>/
         summary.json            one row per stage, written after each stage
         original/ ...           metrics.json, mia.json, meta.json, *_generations.jsonl
         sbu_<run id>_e<N>/ ...  the same plus training.json, memory.json
+        thesis/ ...             figures (PNG + PDF) and tables (CSV)
 """
 
 from __future__ import annotations
@@ -38,6 +40,31 @@ def load_json(path: str | Path):
         return None
     with open(path, encoding="utf-8") as f:
         return json.load(f)
+
+
+def save_csv(table, folder: str | Path, name: str) -> Path:
+    """Write a pandas DataFrame to <folder>/<name>.csv, atomically."""
+    path = Path(folder) / f"{name}.csv"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    table.to_csv(tmp)
+    os.replace(tmp, path)
+    return path
+
+
+def save_figure(fig, folder: str | Path, name: str) -> list[Path]:
+    """Write a matplotlib figure as <name>.png (300 dpi) and <name>.pdf
+    (vector, for the thesis)."""
+    folder = Path(folder)
+    folder.mkdir(parents=True, exist_ok=True)
+    paths = []
+    for suffix, options in ((".png", {"dpi": 300}), (".pdf", {})):
+        path = folder / f"{name}{suffix}"
+        tmp = path.with_name(f"{name}.tmp{suffix}")
+        fig.savefig(tmp, bbox_inches="tight", **options)
+        os.replace(tmp, path)
+        paths.append(path)
+    return paths
 
 
 def update_summary(stage_dir: str | Path, label: str, row: dict) -> dict:

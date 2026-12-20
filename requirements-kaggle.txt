@@ -1,5 +1,5 @@
 # Kaggle install list: exact versions, installed by the setup cell of the
-# experiment notebooks on Kaggle (Colab keeps requirements-colab.txt).
+# experiment notebooks on Kaggle.
 # Source: the `packages` recorded in meta.json by the v2 smoke run at
 # c8a8ae8 (Kaggle GPU T4 x2, 2026-11-12). A full run spans several sessions
 # over weeks and Kaggle's image changes, so every session must run the same

@@ -12,14 +12,19 @@ Three loss components, each with a specific job:
    Make the model uncertain on forget queries.
    Align output distribution to a randomly initialized model.
 
-3. ENTROPY FALLBACK:
-   Safety mechanism. If KL loss produces NaN or extreme gradients,
-   fall back to directly maximizing output entropy.
+3. ENTROPY FALLBACK (confidence-triggered, docs/decisions.md):
+   At the answer-letter position (the logit predicting the \\boxed{}
+   letter), if the student's top option among A-D (softmax over the four
+   letter logits only) has probability above a threshold, that position
+   maximises the entropy over A-D instead of taking the KL: uncertain
+   rather than confidently right or wrong. A separate NaN guard replaces a
+   non-finite KL by the full-vocabulary entropy (a crash guard).
 
 Combined loss (Equation 3 from paper):
    L_weight(θ) = L_CE^{D_R} + λ_F * T² * L_KL^{D_F}
 
-Paper reference: Section 3.2.2
+Paper reference: Section 3.2.2; the fallback is named critical in §4.3,
+without a trigger rule (the trigger above is our interpretation)
 """
 
 import math
@@ -143,23 +148,23 @@ def forget_loss_entropy(
     attention_mask: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """
-    Entropy fallback loss for forget samples.
+    Entropy loss for forget samples.
 
     Goal: directly maximize the entropy of the output distribution.
     Maximum entropy = uniform distribution = model has no knowledge.
 
-    Used when KL-to-random produces NaN or extreme gradients
-    (the reference model might output degenerate distributions on
-    some inputs).
+    Used two ways: on the four option-letter logits at a confident answer
+    position (the fallback, logits[..., letter_ids]: uniform over A-D), and
+    on the full vocabulary when the KL is NaN/inf (the guard).
 
     Entropy: H(p) = -Σ p_i * log(p_i)
     We MINIMIZE negative entropy (= MAXIMIZE entropy).
 
     Paper: "entropy fallback improved test accuracy from 78% to 90%
-    under identical λ_F and T settings."
+    under identical λ_F and T settings" (§4.3, MedMCQA).
 
     Args:
-        logits:         model output logits, shape (batch, seq_len, vocab_size)
+        logits:         model output logits, shape (batch, seq_len, classes)
         attention_mask: (batch, seq_len); padding positions are excluded.
 
     Returns:
@@ -176,6 +181,30 @@ def forget_loss_entropy(
     return -entropy
 
 
+def option_confidence(logits: torch.Tensor, letter_ids: list[int]) -> torch.Tensor:
+    """
+    The student's top probability among the options A-D at each position:
+    the softmax over the four option-letter logits only (so always >= 0.25),
+    shape logits.shape[:-1].
+    """
+    return F.softmax(logits[..., letter_ids].float(), dim=-1).max(dim=-1).values
+
+
+@torch.no_grad()
+def fallback_positions(
+    logits: torch.Tensor,
+    box_mask: torch.Tensor,
+    letter_ids: list[int],
+    threshold: float,
+) -> torch.Tensor:
+    """
+    The answer-letter positions (box_mask) where the student is confident on
+    some option, right or wrong: top option probability strictly above
+    threshold. A bool mask; a decision, so no gradients.
+    """
+    return box_mask.bool() & (option_confidence(logits, letter_ids) > threshold)
+
+
 def combined_loss(
     retain_logits: torch.Tensor | None,
     retain_labels: torch.Tensor | None,
@@ -183,8 +212,11 @@ def combined_loss(
     forget_reference_logits: torch.Tensor | None,
     lambda_f: float = 1.5,
     temperature: float = 2.0,
-    entropy_fallback: bool = True,
+    nan_guard: bool = True,
     forget_attention_mask: torch.Tensor | None = None,
+    forget_box_mask: torch.Tensor | None = None,
+    letter_ids: list[int] | None = None,
+    fallback_threshold: float = 0.5,
 ) -> tuple[torch.Tensor, dict]:
     """
     The complete SBU parameter unlearning loss (Equation 3).
@@ -202,6 +234,12 @@ def combined_loss(
     A mixed batch may contain only one kind of sample; pass None for the
     missing side and its term contributes 0.
 
+    Entropy fallback (with forget_box_mask and letter_ids): at a box
+    position where the top option among A-D has probability above
+    fallback_threshold, the KL is replaced by -H over A-D. The forget term
+    is then (T²·KL summed over the other masked positions + (-H) summed
+    over the fired ones) / the number of masked positions.
+
     Args:
         retain_logits:          model logits on retain batch (or None)
         retain_labels:          target tokens for retain batch (or None)
@@ -210,9 +248,15 @@ def combined_loss(
                                  (None = uniform target)
         lambda_f:               forgetting coefficient (paper optimal: 1.5)
         temperature:            softmax temperature (paper optimal: 2.0)
-        entropy_fallback:       if True, a NaN/inf KL for this batch is
-                                replaced by the entropy loss -H(p_θ)
-        forget_attention_mask:  padding mask for the forget batch
+        nan_guard:              if True, a NaN/inf forget loss for this
+                                batch is replaced by the full-vocabulary
+                                entropy loss -H(p_θ) (a crash guard)
+        forget_attention_mask:  the forget positions (loss_mask)
+        forget_box_mask:        the answer-letter positions (None = no
+                                fallback)
+        letter_ids:             token ids of the option letters A-D
+        fallback_threshold:     the fallback fires above this top option
+                                probability
 
     Returns:
         total_loss: scalar tensor to backpropagate
@@ -228,22 +272,50 @@ def combined_loss(
         zero if retain_logits is None else retain_loss(retain_logits, retain_labels)
     )
 
-    # Forget component: KL-to-random, with entropy fallback on NaN/inf
-    fallback_used = False
+    # Forget component: KL-to-random, entropy over A-D at confident answer
+    # positions, the full-vocabulary entropy if the result is NaN/inf
+    guard_used = False
+    fired = checked = 0
     if forget_student_logits is None:
         l_forget = zero
     else:
-        l_forget = forget_loss_kl(
-            forget_student_logits,
-            forget_reference_logits,
-            temperature=temperature,
-            attention_mask=forget_attention_mask,
+        mask = (
+            torch.ones(forget_student_logits.shape[:-1], dtype=torch.bool)
+            if forget_attention_mask is None
+            else forget_attention_mask.bool()
+        ).to(forget_student_logits.device)
+        fire = torch.zeros_like(mask)
+        if forget_box_mask is not None and letter_ids:
+            box = forget_box_mask.bool().to(mask.device) & mask
+            checked = int(box.sum())
+            fire = fallback_positions(
+                forget_student_logits, box, letter_ids, fallback_threshold
+            )
+            fired = int(fire.sum())
+        kl_mask = mask & ~fire
+        l_forget = (
+            forget_loss_kl(
+                forget_student_logits,
+                forget_reference_logits,
+                temperature=temperature,
+                attention_mask=kl_mask,
+            )
+            * kl_mask.sum()
         )
-        if entropy_fallback and not torch.isfinite(l_forget):
+        if fired:
+            l_forget = (
+                l_forget
+                + forget_loss_entropy(
+                    forget_student_logits[..., letter_ids], attention_mask=fire
+                )
+                * fire.sum()
+            )
+        l_forget = l_forget / mask.sum().clamp(min=1)
+        if nan_guard and not torch.isfinite(l_forget):
             l_forget = forget_loss_entropy(
                 forget_student_logits, attention_mask=forget_attention_mask
             )
-            fallback_used = True
+            guard_used = True
 
     # Combined loss (Equation 3)
     # T² is already inside forget_loss_kl, so just apply λ_F
@@ -255,7 +327,9 @@ def combined_loss(
         "forget": l_forget.item(),
         "lambda_f": lambda_f,
         "temperature": temperature,
-        "entropy_fallback_used": fallback_used,
+        "fallback_fired": fired,
+        "fallback_checked": checked,
+        "nan_guard_used": guard_used,
     }
 
     return total, loss_dict

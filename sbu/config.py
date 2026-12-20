@@ -6,7 +6,7 @@ Every tunable value lives in a YAML file under configs/. Switching model,
 hardware or any hyperparameter means editing (or choosing) a config file,
 never the source code:
 
-    cfg = load_config("configs/colab_qlora.yaml")
+    cfg = load_config("configs/kaggle.yaml")
 
 Per-run changes (a smoke test, a quick tweak) are applied on top of the file
 with apply_overrides, validated exactly like the file:
@@ -19,6 +19,7 @@ the dataclass defaults and as defaults for components used without a config.
 
 from __future__ import annotations
 
+import math
 from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
 
@@ -45,12 +46,6 @@ REFERENCE_MODES = ("random", "uniform")
 # Retain targets: "short" = "The answer is X. text \boxed{X}" (v1, run 1);
 # "reasoning" = the original model's own complete answer from the pool (v2)
 RETAIN_TARGETS = ("short", "reasoning")
-# Which positions the forget KL covers (the 3-arm pilot, docs/decisions.md):
-# "prompt" = the question tokens only, the forget input is the chat prompt
-# (v1, arm A); "answer" = every token of the original model's answer (v2,
-# arm B); "answer_content" = only the answer content after </think>: the
-# letter in \boxed{}, the chosen option's text and "(X)" (arm C)
-FORGET_POSITIONS = ("prompt", "answer", "answer_content")
 BNB_QUANT_TYPES = ("nf4", "fp4")
 # Attention + MLP projections of Qwen2/Qwen3 (and most Llama-style models)
 LORA_TARGET_MODULES = (
@@ -112,17 +107,22 @@ class ReferenceConfig:
 class ParameterConfig:
     lambda_f: float = 1.5  # forgetting coefficient (paper Eq. 3, value §4.3)
     temperature: float = 2.0  # softmax temperature T
-    learning_rate: float = 1.0e-4  # LoRA rate (Biderman et al. 2024)
+    # AdamW rate, tuned on dev over {1e-5, 2e-5, 5e-5} (docs/decisions.md,
+    # Reset #3)
+    learning_rate: float = 1.0e-5
     epochs: int = 3
     # Fixed training length in optimizer updates, independent of the retain
     # size (one "epoch" of max_updates x gradient_accumulation_steps batches;
     # needs epochs: 1). None = epochs over the retain set
     max_updates: int | None = None
-    # The update whose adapters are evaluated: "rule" = factory.choose_update
-    # on the dev curve (seed 42), or a number (later seeds use seed 42's)
-    eval_update: str | int = "rule"
+    # Early stopping after each dev check (trainer.should_halt; 0 = off):
+    # halt after this many consecutive checks with dev perplexity > +5%
+    overdamage_patience: int = 0
+    # ... or when the forget drop improved by less than plateau_epsilon
+    # (nats per token) over this many checks, once it reached ln 1.05
+    plateau_patience: int = 0
+    plateau_epsilon: float = math.log(1.02)
     retain_targets: str = "short"
-    forget_positions: str = "answer"
     batch_size: int = 2  # sequences per optimizer batch (sampler)
     # Sequences per forward pass within a batch; None = the whole batch. With
     # 1, each sequence runs alone and the logits and losses are computed in
@@ -133,7 +133,10 @@ class ParameterConfig:
     max_length: int | None = None
     forget_per_batch: int = 1  # forget samples in every batch; the rest retain
     gradient_accumulation_steps: int = 4  # effective batch = batch_size x this
-    entropy_fallback: bool = True  # use -H(p) when the KL is NaN/inf
+    # Entropy fallback: at the answer-letter position, -H over A-D instead of
+    # the KL when the top option probability (softmax over A-D) is above this
+    fallback_threshold: float = 0.5
+    nan_guard: bool = True  # use -H(p) when the forget loss is NaN/inf
     gradient_checkpointing: bool = True  # trade compute for activation memory
     # Root folder for per-run checkpoints (adapters + optimizer, every epoch);
     # relative paths resolve against the project root. None = no checkpoints.
@@ -195,9 +198,11 @@ class DataConfig:
     # every run is scored on the same questions and the original model's
     # test/gen answers are generated once (factory.shared_generations)
     test_seed: int = 42
-    # The dev set: dev_size records of the pool picked with pool_seed (fixed
-    # across run seeds), never trained on or reported; forget and retain come
-    # from the rest. 0 = no dev set
+    # The dev set: dev_size records drawn with pool_seed from the dataset's
+    # held-out split (factory.DEV_SPLITS: MedQA dev, MedMCQA validation minus
+    # the test sample), unseen like the test set and the same for every run
+    # seed; never trained on or reported (docs/decisions.md, D3). pool_seed
+    # also orders the pool for the retain sample. 0 = no dev set (v1)
     dev_size: int = 0
     pool_seed: int = 42
 
@@ -228,8 +233,8 @@ class EvalConfig:
     judge_model: str = "openai/gpt-4o-mini"
     judge_cache: str = "outputs/judge_cache.jsonl"
     # Root for evaluation results (generations, metrics, MIA, summary) saved
-    # as they are computed; relative paths resolve against the project root.
-    # The notebooks point it at Google Drive.
+    # as they are computed; relative paths resolve against the project root
+    # (kaggle.yaml: /kaggle/working/sbu_results, the notebook's saved output)
     results_dir: str = "outputs/results"
 
 
@@ -289,17 +294,15 @@ class SBUConfig:
             errors.append("eval.top_p must be in (0, 1]")
         if self.parameter.retain_targets not in RETAIN_TARGETS:
             errors.append(f"parameter.retain_targets must be one of {RETAIN_TARGETS}")
-        if self.parameter.forget_positions not in FORGET_POSITIONS:
-            errors.append(
-                f"parameter.forget_positions must be one of {FORGET_POSITIONS}"
-            )
+        if not 0 <= self.parameter.fallback_threshold <= 1:
+            errors.append("parameter.fallback_threshold must be in [0, 1]")
+        for name in ("overdamage_patience", "plateau_patience"):
+            if getattr(self.parameter, name) < 0:
+                errors.append(f"parameter.{name} must be >= 0 (0 = off)")
+        if self.parameter.plateau_epsilon < 0:
+            errors.append("parameter.plateau_epsilon must be >= 0")
         if self.parameter.max_updates is not None and self.parameter.epochs != 1:
             errors.append("parameter.max_updates needs parameter.epochs: 1")
-        eval_update = self.parameter.eval_update
-        if eval_update != "rule" and not (
-            isinstance(eval_update, int) and not isinstance(eval_update, bool)
-        ):
-            errors.append('parameter.eval_update must be "rule" or an update number')
         if self.parameter.micro_batch_size not in (None, 1):
             errors.append("parameter.micro_batch_size must be 1 or null")
         if not 0 <= self.eval.gate_think_share <= 1:
@@ -308,18 +311,16 @@ class SBUConfig:
             errors.append("eval.gate_max_box_fall must be in [0, 100] (points)")
         if self.data.dev_size < 0:
             errors.append("data.dev_size must be >= 0")
-        if self.data.qf + self.data.dev_size >= self.memory.store_size:
-            errors.append("data.qf + data.dev_size must be < memory.store_size")
+        # Forget and retain come from the memory pool; dev does not (D3). v2
+        # answers exactly retain_size records, so they must exist
+        if self.data.qf >= self.memory.store_size:
+            errors.append("data.qf must be < memory.store_size")
         elif (
             self.data.dev_size
             and self.data.retain_size is not None
-            and self.data.qf + self.data.dev_size + self.data.retain_size
-            > self.memory.store_size
+            and self.data.qf + self.data.retain_size > self.memory.store_size
         ):
-            errors.append(
-                "data.qf + data.dev_size + data.retain_size must be <= "
-                "memory.store_size"
-            )
+            errors.append("data.qf + data.retain_size must be <= memory.store_size")
         if self.parameter.lambda_f < 0:
             errors.append("parameter.lambda_f must be >= 0")
         if self.memory.semantic_weight < 0 or self.memory.keyword_weight < 0:

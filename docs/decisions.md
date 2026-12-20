@@ -7,6 +7,22 @@ cites its section; [paper_facts.md](paper_facts.md) has the full list.
 Where the paper says nothing, the entry reads "not specified by the paper;
 our choice". Runs and their numbers are in [experiments.md](experiments.md).
 
+> **Reset, 2026-12-16 (the user's decision).** An audit found that every
+> earlier parameter run used a wrong learning rate (1e-4) and an entropy
+> fallback that only replaced a NaN/inf KL and never fired. Run 1, Run 2,
+> pilot arm A and pilot arm C are therefore **debugging, not results**.
+> Their numbers below are kept as history only. They are not reported and
+> justify no current parameter; the runs themselves live in git history
+> (tags `run1-short-retain`, `run3-armC-pilot`). The current design is the
+> section [Reset 2026-12-16](#reset-2026-12-16-current-design) at the end
+> of this file; the entries it replaces say so in their status. The
+> original model's answers (pool, Original test/gen) are original-model
+> generations, untouched by the bug, and stay in use.
+>
+> **2026-12-18:** the sampling design, the dev source, the per-seed rules
+> and Kaggle-only are in
+> [Decisions of 2026-12-18](#decisions-of-2026-12-18-sampling-design-dev-source-seeds-kaggle-only).
+
 ## Model: II-Medical-8B
 - **What:** `Intelligent-Internet/II-Medical-8B`, based on Qwen3-8B. It
   replaced the stage-1 Qwen2.5-0.5B config (f5166ed, 2026-10-06).
@@ -30,7 +46,7 @@ our choice". Runs and their numbers are in [experiments.md](experiments.md).
   - alpha = 2r follows Biderman et al. 2024 (README).
 - **Evidence:** run 1 trained 1500 steps on one T4, with the reference on
   the second.
-- **Status:** done.
+- **Status:** done. Restated 2026-12-16 in [QLoRA](#10-qlora-hardware).
 
 ## 4-bit random reference
 - **What:** the frozen, randomly initialised θ₀, built in 4-bit with the
@@ -166,6 +182,10 @@ our choice". Runs and their numbers are in [experiments.md](experiments.md).
   updates with a dev curve, and batch 2 × accumulation 4 → 8 sequences
   (4 + 4) per update, one at a time (see the entries below). The v1 values
   stay in the other configs and in run 1.
+- **Superseded 2026-12-16:** the learning rate 1e-4 was wrong. See
+  [Learning rate](#3-learning-rate-tuned-on-dev),
+  [Budget and stopping](#4-budget-and-stopping-automatic) and
+  [Batch](#6-batch-effective-8-4-forget--4-retain).
 
 ## Compute: Colab → local 4-GPU → Vast.ai → Kaggle
 - **What:**
@@ -244,6 +264,8 @@ our choice". Runs and their numbers are in [experiments.md](experiments.md).
     reasoning on every question.
 - **Status:** implemented. Its run (Run 2) stopped at update 60 as not
   selective. It is arm B of the three-arm pilot (below).
+- **Superseded 2026-12-16:** removed. The forget KL covers the answer only
+  ([Forget target](#1-forget-target-answer-only)).
 
 ## Answer-token unlearning (v3)
 - **What** (`parameter.forget_positions: answer_content`, `kaggle.yaml`):
@@ -318,6 +340,9 @@ our choice". Runs and their numbers are in [experiments.md](experiments.md).
      If SBU's share stays near the Original's while box accuracy falls,
      the forgetting is only in the box, and it is reported that way.
 - **Status:** implemented; arm C of the three-arm pilot (below), not run yet.
+- **Superseded 2026-12-16:** this answer content is now the only forget
+  target ([Forget target](#1-forget-target-answer-only)); the pilot framing
+  is gone. The reasoning check stays.
 
 ## Three-arm pilot (fixed before running)
 - **Why three arms:** v1 → v2 changed two things at once:
@@ -480,6 +505,10 @@ our choice". Runs and their numbers are in [experiments.md](experiments.md).
     forgetting, with the dev box rate −37.5 points
     ([experiments.md](experiments.md#run-3-pilot-arm-c-answer-content)).
   - Next: arm A, then B.
+- **Superseded 2026-12-16:** the pilot is ended and its arms, pass rule
+  (`trainer.pilot_verdict`) and notebook `ARM`/`PILOT` switches are removed.
+  Its runs were debugging (wrong learning rate, a fallback that never
+  fired). See [Reset 2026-12-16](#reset-2026-12-16-current-design).
 
 ## Reasoning pool = the memory pool, with a dev set
 - **What:**
@@ -550,6 +579,16 @@ our choice". Runs and their numbers are in [experiments.md](experiments.md).
   - question and option lengths: KS p = 0.77 and 0.69;
   - no drift with file position.
 - **Status:** done.
+- **Superseded in part 2026-12-16:** the pool, forget-first order and pool
+  answers stay. Dev is now 100 and retain a stratified draw of 600
+  ([Retain](#7-retain-stratified-retain_size-600),
+  [Dev](#8-dev--100)).
+- **Superseded in part 2026-12-18:** dev now comes from MedQA's official
+  dev split ([D3](#d3-dev-set-from-medqas-official-dev-split-unseen)) and
+  retain is the first 600 of the `pool_seed` order minus forget, a simple
+  random sample ([D2](#d2-sampling-method-simple-random-sampling-with-checks-no-stratification),
+  [D7](#d7-retain-size-600-re-justified-by-the-training-budget)). The
+  pool, the forget-first order and the pool answers stay.
 
 ## Session plan (Kaggle, 12 h sessions, ~30 GPU h per week)
 - **Measured (Run 2):**
@@ -592,6 +631,8 @@ our choice". Runs and their numbers are in [experiments.md](experiments.md).
 - **Seeds 123, 456:** ~1.3 h pool + training + ~10 h evaluation each.
 - **Not specified by the paper; our choice.** The estimates are updated
   from each session's log.
+- **2026-12-16:** these timings come from debugging runs. The new plan's
+  per-update and per-check times are taken from the first new run's log.
 
 ## One sequence at a time, chunked logits
 - **What:**
@@ -674,6 +715,9 @@ our choice". Runs and their numbers are in [experiments.md](experiments.md).
   the unjustified 3 epochs, and no longer depends on the retain size.
 - **Evidence:** none yet (Run 2).
 - **Status:** done (implemented).
+- **Superseded 2026-12-16:** the fixed 375 updates and a dev point every
+  60 are replaced by automatic stopping with a safety cap
+  ([Budget and stopping](#4-budget-and-stopping-automatic)).
 
 ## Checkpoint selection rule (fixed before training)
 - **What:** `trainer.choose_update(curve)`.
@@ -703,6 +747,9 @@ our choice". Runs and their numbers are in [experiments.md](experiments.md).
     narrow.
 - **Evidence:** unit tests (`test_choose_update`); Run 2 pending.
 - **Status:** done (implemented).
+- **Superseded 2026-12-16:** `choose_update` now takes the largest forget
+  drop among the checkpoints with dev perplexity within +5%
+  ([Budget and stopping](#4-budget-and-stopping-automatic)).
 
 ## Gate before the full evaluation
 - **What:**
@@ -720,6 +767,9 @@ our choice". Runs and their numbers are in [experiments.md](experiments.md).
   questions.
 - **Evidence:** Run 2 pending.
 - **Status:** done (implemented).
+- **2026-12-16:** the gate is kept. It now runs only for the chosen
+  learning rate: while tuning (`LR_TUNING = True`) the notebook stops after
+  the dev curve and the checkpoint choice, before any generation.
 
 ## Package versions
 - **What:**
@@ -756,3 +806,494 @@ our choice". Runs and their numbers are in [experiments.md](experiments.md).
   - notebook 08 (cross-agent): it has no pool answers, so
     `retain_targets: reasoning` stops it with a clear error.
 - **Status:** planned.
+
+## Reset 2026-12-16: current design
+Fixed before any new run, the user's decisions (2026-12-16). No number
+from Runs 1–3 or arm A is used as evidence here. "Drop" always means the
+fall from update 0 of a mean per-token log-likelihood under the student,
+teacher-forced on the original model's pool answers: `forget` and `dev`
+on the answer content, `dev_full` on the full dev answers.
+
+### 1. Forget target: answer-only
+- **What:** the forget KL covers only the answer content after the last
+  `</think>` of each forget answer (`factory.answer_content`): the letter
+  in `\boxed{}`, the chosen option's text (3+ characters) and "(X)". Never
+  the reasoning, never the wrapper shared by every answer. A cut-off
+  answer gets its forced answer (`factory.answer_text`). This is the only
+  forget target when pool answers exist; `parameter.forget_positions` and
+  the pilot arms are removed. Without pool answers (notebooks 05, 08, not
+  adapted yet) the v1 prompt input stays.
+- **Paper:** §3.2.2 Eq. 3: L_KL = E_{x∈D_F}[KL(p_θ ‖ p_θ0)] on the output
+  distribution p(·∣x); which token positions it covers is not specified.
+  Our choice: the positions where the model gives its answer to x.
+- **Why:** the paper's KL is on the output distribution and never
+  mentions the reasoning.
+- **Known limitation:** this gives **box-only forgetting**: the fact can
+  persist in the reasoning while only the boxed answer changes. The
+  reasoning check (`mcq.reasoning_check`, does the reasoning still reach
+  the gold answer?) measures it on every evaluated run. We report it as a
+  finding: it motivates the multi-agent stage, where a reasoning trace
+  passed between agents can carry the fact.
+- **Status:** implemented 2026-12-16.
+
+### 2. Entropy fallback: confidence-triggered, fires on any option
+- **What:** at the answer-letter position (the logit that predicts the
+  `\boxed{}` letter, `box_mask`), take the student's softmax over the four
+  option letters A–D only. If the top option's probability is **strictly
+  above** `parameter.fallback_threshold` (default 0.5), that position takes
+  the entropy-maximisation loss −H over A–D instead of the KL, pushing
+  towards uniform over the options. Otherwise it takes the KL as before.
+  It fires whether the confident option is right or wrong.
+  - The forget loss of a sequence = (T²·KL summed over the non-fired
+    answer-content positions + (−H over A–D) summed over the fired box
+    positions) / the number of answer-content positions. −H is not
+    multiplied by T², like the guard below.
+  - The trigger is a decision, computed without gradients.
+  - Every update logs `fallback_fired / fallback_checked` (box positions
+    fired / box positions seen) in the training log and in `training.json`.
+- **NaN/inf guard (separate):** a non-finite KL is still replaced by the
+  full-vocabulary entropy −H(p_θ), as a crash guard. Its config key is
+  renamed `entropy_fallback` → `nan_guard`, so it is not confused with the
+  paper's fallback.
+- **Paper:** §4.3 calls the entropy fallback critical ("improving test
+  accuracy from 78% to 90% and reducing forget accuracy from 80% to 68%",
+  MedMCQA) but gives no trigger rule. §3.2.2 states the goal: "maximally
+  uncertain rather than confidently wrong", and prefers KL-to-random over
+  directly maximising entropy as the main objective (over-unlearning risk).
+  The trigger, the position and the A–D restriction are **our
+  interpretation**.
+- **Why fire on any option:** the paper's goal is uncertainty, not a
+  different confident answer.
+- **Why A–D only:** entropy over the whole vocabulary would push the box
+  towards non-letter tokens; over A–D the box keeps a letter and only the
+  choice becomes uncertain.
+- **Future work:** a real "I don't know" would need refusal training.
+- **Status:** implemented 2026-12-16.
+
+### 3. Learning rate (tuned on dev)
+- **What:** `parameter.learning_rate`, tuned on the dev set over
+  {1e-5, 2e-5, 5e-5}; default 1e-5 (`kaggle.yaml`, the dataclass and the
+  trainer). Each rate is its own run (the rate is part of the run id).
+  The rate is chosen with the same rule as the checkpoint (entry 4) across
+  the three runs, from their dev-curve charts (our extension).
+- **Paper:** η appears only as a symbol (Alg. 1); not specified. Our
+  choice.
+- **Why:** 1e-4 is an outlier for this kind of unlearning. ATU and ALU use
+  ~1e-5 (ATU 1e-5 to 6e-5). Flooding Spread reports both 1e-5 and 1e-4,
+  so it supports the range but not a single value.
+- **Status:** implemented 2026-12-16 (config value; tuning not run).
+
+### 4. Budget and stopping (automatic)
+- **What:**
+  - a dev check every 10 updates (`checkpoint_every` 10): the forget and
+    dev log-likelihoods, forward passes only, no generation; each check
+    keeps its adapters (`update_NNNN/`; since 2026-12-20 only the copies
+    the rule could still choose:
+    [D10](#d10-keep-only-the-adapter-copies-the-selection-rule-could-still-choose));
+  - **over-damage halt** (`overdamage_patience` 2): the `dev_full` drop is
+    above ln 1.05 (dev perplexity more than +5%) at 2 consecutive checks;
+  - **plateau halt** (`plateau_patience` 5, `plateau_epsilon` ln 1.02):
+    engages only once some check's forget drop has reached ln 1.05; then
+    halts when the best forget drop of the last 5 checks exceeds the best
+    of all earlier checks by less than ln 1.02, while the latest check's
+    `dev_full` drop is within ln 1.05 (our operationalisation of "improves
+    by less than ln 1.02 over the last 5 checks");
+  - `max_updates` 800: a far safety cap, not the expected length;
+  - a halted run is never trained further: on a re-run the trainer
+    recognises the halt from the run's saved dev curve (the same rule on
+    the same points), and the notebook records `halted_at` and the reason
+    in the results' `dev_curve.json`;
+  - **checkpoint selection** after the run (`trainer.choose_update`): the
+    largest forget drop among the checkpoints u > 0 whose `dev_full` drop
+    is at most ln 1.05 (ties: the earliest). No admissible checkpoint, or
+    a forget log-likelihood that never dropped: nothing is evaluated (a
+    planned stop);
+  - the full evaluation (forget/test/gen accuracy + MIA) runs only at the
+    selected checkpoint. Selection uses dev; results are reported on test,
+    which is never used for selection.
+- **Paper:** Alg. 1 has "iterations T_max" without a value; not specified.
+  Our choice.
+- **Why:** standard early stopping (Goodfellow, Bengio and Courville,
+  *Deep Learning*, §7.8): train while a held-out measure improves, keep the
+  best validation checkpoint. Field anchor for the scale: ATU 10 epochs,
+  ALU 5–8 epochs (entry 5: 125–250 updates). The earlier fixed "60 updates"
+  came from broken runs and does not transfer to a 10× smaller rate.
+- **Status:** implemented 2026-12-16.
+
+### 5. Epoch (a reference unit)
+- **What:** one epoch = one pass over the forget set = 100 forget / 4 per
+  update = **25 updates**. Used only to relate the budget to the field
+  anchors; training length is controlled by entry 4.
+- **Paper:** not specified; our choice (the usual unlearning convention).
+- **Status:** documented.
+
+### 6. Batch: effective 8 (4 forget + 4 retain)
+- **What:** one update = 4 forget + 4 retain sequences (1:1;
+  `batch_size` 8, `forget_per_batch` 4). Memory forces micro-batch 1
+  (`micro_batch_size` 1): each sequence runs and backpropagates alone and
+  the update averages them, i.e. effective batch 8 by accumulation.
+- **Paper:** each mini-batch holds both retain and forget samples (§3.2.2,
+  Alg. 1 line 10); the size is not specified. Our choice.
+- **Why:** within the field's range (ATU and ALU 16, MUSE 4). λ_F balances
+  the forget/retain mix. Held fixed while only the learning rate is tuned.
+- **Status:** unchanged settings, documented 2026-12-16.
+
+### 7. Retain: stratified, `retain_size: 600`
+- **Superseded 2026-12-18:** retain is a simple random sample, not a
+  letter-stratified draw
+  ([D2](#d2-sampling-method-simple-random-sampling-with-checks-no-stratification)),
+  and 600 is re-justified by the training budget
+  ([D7](#d7-retain-size-600-re-justified-by-the-training-budget)). The
+  check below was computed for the stratified draw and is kept as history.
+- **What:** `data.retain_size` 600, drawn by `factory.make_splits`
+  (`_stratified_draw`) from the eligible pool: the memory pool minus this
+  seed's forget set minus the dev set, in the shared `pool_seed` order.
+  - **The strata are the answer letter only.** The normalised records have
+    no topic or meta_info field (MedQA: id, question, options,
+    answer_idx, answer), and MedQA's raw `subject_name` is empty
+    ([pool_check.md](pool_check.md)).
+  - Each letter keeps its share of the eligible pool: largest-remainder
+    quotas, filled by walking the `pool_seed` order, so already-answered
+    records come first. Representative in the answer letter by
+    construction.
+  - Records without `answer_idx` form one stratum (the draw is then the
+    first n of the order).
+- **Paper:** the size of D_R is not specified (Eq. 3, Alg. 1); D_F ⊆ M
+  (§3.2.1). Our choice.
+- **Why:** a representative subsample of the retain-eligible pool. The
+  full complement would need every pool record answered by the original
+  model; 600 needs 52 new pool answers.
+- **Representativeness evidence:** the KS test on question length (drawn
+  retain vs the rest of the eligible pool) below. The letter balance holds
+  by construction and needs no test. The pool itself (the first 2000
+  records) is checked in [pool_check.md](pool_check.md).
+- **Check result** (2026-12-16, the implemented `make_splits` on
+  `kaggle.yaml` and the real MedQA pool; read-only, no generation):
+
+  | Seed | Eligible | Retain A / B / C / D | Share gap (max) | New retain answers | KS on question length |
+  |---|---|---|---|---|---|
+  | 42 | 1800 | 147 / 156 / 149 / 148 | 0.001 | 52 | D = 0.058, p = 0.13 |
+  | 123 | 1800 | 146 / 157 / 149 / 148 | 0.000 | 54 | D = 0.058, p = 0.14 |
+  | 456 | 1800 | 148 / 156 / 150 / 146 | 0.001 | 53 | D = 0.053, p = 0.20 |
+
+  - Eligible-pool shares (seed 42): A .246, B .261, C .248, D .246; the
+    retain shares match to within 0.001 at every seed.
+  - KS: drawn retain (600) vs the rest of the eligible pool (1200),
+    question length in characters. There is no evidence of a length
+    difference at α = 0.05 for any seed. This does not prove
+    representativeness on unmeasured features (topic).
+  - New answers are counted against what the earlier pool answered: seed
+    42's forget set and the first 650 records of the old pool order (dev
+    50 + retain 600). Dev 100 needs none at any seed. Seeds 123 and 456
+    also need answers for 60 and 63 of their forget records; that is a
+    cost of running those seeds, not of the retain draw.
+  - The draw is deterministic: two calls give the same retain set.
+- **Status:** implemented 2026-12-16.
+
+### 8. Dev = 100
+- **Superseded 2026-12-18:** dev now comes from MedQA's official dev split,
+  not from the pool
+  ([D3](#d3-dev-set-from-medqas-official-dev-split-unseen)). The size stays
+  100, for the reason below.
+- **What:** `data.dev_size` 100 (was 50), the first 100 of the
+  `pool_seed` order without this seed's forget set; never trained on or
+  reported.
+- **Paper:** not specified; our choice.
+- **Why:** the dev set must be big enough to detect the changes we choose
+  between (Ng, *Machine Learning Yearning*, on dev-set size): at 100
+  questions one question is 1 point. Honest caveat: an accuracy on 100
+  questions still has a standard error of ~3 points; the dev curve uses the
+  per-token log-likelihood over every answer token, many more observations
+  than 100.
+- **Status:** implemented 2026-12-16.
+
+### 9. Test and gen = 200
+- **What:** `data.test_size` 200 for test and gen (unchanged).
+- **Paper:** size and selection not specified (§4.1); our choice.
+- **Why:** the standard error of an accuracy at n = 200 is at most
+  √(0.25 / 200) = ±3.5 points (p = 0.5, the worst case).
+- **Status:** unchanged, documented.
+
+### 10. QLoRA (hardware)
+- **What:** a frozen 4-bit NF4 student with LoRA adapters (r 16, alpha 32)
+  and a frozen 4-bit random reference.
+- **Paper:** the tuning method is not stated (§3.2.2, Alg. 1 line 13
+  updates θ by gradient descent): a **documented difference**.
+- **Why:** hardware. The 4-bit student and the 4-bit reference fit on two
+  T4s (16 GB each). Full fine-tuning of an 8B model does not: its bf16
+  weights alone are ~16 GB, and gradients plus AdamW states add several
+  times that.
+- **Status:** unchanged, documented.
+
+### 11. Selectivity decision rule (pre-registered)
+- **What:** a run is selective when the forget drop is clearly larger
+  than the dev drop (answer content) and dev perplexity rises by at most 5%
+  (full dev answers). The decision is made from the dev learning-curve
+  chart (the notebook's SBU cell: forget, dev and `dev_full` drops, the
+  +5% line, the selected and halt updates), not from raw logs.
+- **The paper's bar** (MedQA, QF = 100, Table 2, SBU row, checked against
+  the arXiv HTML v1 on 2026-12-16; the table is not in our local text
+  copy): forget 73.00 ± 1.41, test 92.50 ± 2.12, gen 90.50 ± 0.71,
+  MIA AUC 0.552, MIA score 0.8953 ± 0.0181.
+  - The figures forget 68% / test 90% are from the **MedMCQA**
+    sensitivity study (§4.3), not MedQA.
+  - **Inconsistency in the paper, not resolved:** §4.2 says "NPO attains
+    the lowest forget (74.00%) but suffers severe generalization collapse
+    (gen: 41.67%)", but Table 2's own NPO row is forget 90.00 ± 5.29, gen
+    88.33 ± 2.31, and SBU's 73.00 is the lowest forget in Table 2. We do
+    not guess where 74.00 / 41.67 come from and do not use them.
+- **Paper:** the rule is not specified; our choice.
+- **Status:** fixed 2026-12-16, before any new run.
+
+### References to fill
+Full references (authors, year, venue, section of the cited setting) for
+ATU, ALU, Flooding Spread, MUSE and TOFU: please fill.
+
+## Decisions of 2026-12-18: sampling design, dev source, seeds, Kaggle only
+Taken with the user on 2026-12-18 and written here before any code change.
+Each entry gives the question, the choice, the reasons, the evidence or
+source, and its status. They supersede parts of the 2026-12-16 reset
+(#7 retain, #8 dev) and of the "Reasoning pool" entry; those entries say
+so.
+
+### D1. Kaggle only
+- **What:** every experiment runs on Kaggle (2× T4). The Colab, Vast.ai and
+  local multi-GPU configs (`colab_qlora.yaml`, `vastai.yaml`,
+  `local_4gpu.yaml`) and every code and doc path for them are removed.
+  `local_smoke.yaml` and `scripts/smoke_notebooks.py` stay: they are the
+  local pre-push check of the notebooks on a tiny model.
+- **Why:** one platform and one config are easier to audit and to describe
+  in the thesis.
+- **Status:** decided by the user, 2026-12-18.
+
+### D2. Sampling method: simple random sampling with checks, no stratification
+- **What:** every set is a seeded simple random sample: the memory pool,
+  forget, retain, dev, test and gen. The representativeness checks run in
+  the notebook and are saved (D8, D9).
+- **Stratified sampling, defined:** partition the whole population into
+  non-overlapping groups (strata) that together cover every record, then
+  draw a random sample inside each group. Saying "stratified" is only
+  meaningful once the groups are named and shown to cover the population.
+- **There are no content groups in our data.** Our MedQA copy
+  (`openlifescienceai/medqa`: id, question, 4 options, answer) has an
+  empty `subject_name` for all 10,178 train questions. The only possible
+  partition is the answer letter: A 2,584 / B 2,654 / C 2,557 / D 2,383.
+  It records where the correct option was placed, not what the question is
+  about. Stratifying by it guarantees letter balance, not coverage of
+  medical content.
+- **Why simple random sampling is adequate here:**
+  1. the lists are complete and every draw is seeded, so every record has
+     the same chance;
+  2. the samples are large: with the finite-population correction, the
+     standard error of a letter share is ±0.9 points for the pool (2,000
+     of 10,178) and ±1.4 points for retain (600 of 1,900);
+  3. no subgroup must be guaranteed in the sample or reported separately;
+  4. the seed-to-seed variation includes forget-set sampling (D5).
+- **When to stratify instead:** when a meaningful group, known for every
+  record, affects the outcome and the sample is small (for example the
+  forget set, n = 100, by USMLE exam step).
+- **Future option, not planned:** the original MedQA release
+  (`GBaker/MedQA-USMLE-4-options`) has `meta_info` (step1 / step2&3).
+  Joining it by question text would give a content stratum.
+- **Evidence:** the pool is the first 2,000 records of a randomly ordered
+  file. The ids are random UUIDs, question length does not drift with
+  file position (Spearman ρ = −0.001), and the pool matches the rest of
+  train (letters χ² p = 0.48, question length KS p = 0.77;
+  [pool_check.md](pool_check.md)). It is therefore effectively a simple
+  random sample. The same checks now run in the notebook (D9).
+- **Check result (2026-12-18, the implemented `make_splits` and
+  `sbu/eval/sampling.py` on `data/medqa`, seeds 42 / 123 / 456):** no test
+  finds evidence of a difference.
+  - Train file order: Spearman ρ = −0.004 (p = 0.70); letters across
+    blocks χ² p = 0.92.
+  - Pool vs rest of train: letters p = 0.48, length KS p = 0.83.
+  - Forget vs rest of pool: letters p = 0.93 / 0.98 / 0.21, length
+    p = 0.41 / 0.98 / 0.32.
+  - Retain vs the rest of the pool it was drawn from: letters
+    p = 0.11 / 0.10 / 0.16, length p = 0.21 / 0.31 / 0.17.
+  - The largest letter deviation is retain's D share: 21.2% vs 24.5% in
+    the pool (seed 42), within chance.
+  - Details: [pool_check.md](pool_check.md).
+- **Paper:** how the 2,000 memory entries, D_F and D_R are chosen is not
+  specified (§3.2.1, §4.1); our choice.
+- **Supersedes:** the letter-stratified retain draw of 2026-12-16
+  ([Reset #7](#7-retain-stratified-retain_size-600)), and a stratified
+  pool considered earlier on 2026-12-18 and dropped for the reasons above.
+- **Status:** decided by the user, 2026-12-18.
+
+### D3. Dev set from MedQA's official dev split (unseen)
+- **What:** dev = 100 questions drawn at random (`data.pool_seed`) from
+  MedQA's official dev split (1,272 questions). Until now dev was 100
+  *train* questions: seen by the original model, held out only from
+  unlearning.
+- **Why:** the dev set chooses the learning rate and the checkpoint, so it
+  should come from the same distribution as the test set the results are
+  reported on (Ng, *Machine Learning Yearning*, on dev and test sets). The
+  paper defines test as "unseen samples from the same distribution"
+  (§4.1).
+- **Evidence (2026-12-18, read-only on `data/medqa`):** the dev and test
+  splits share no question text with train (0 of 1,272 and 0 of 1,273).
+  Dev vs test: answer letters χ² p = 0.79, question length KS p = 0.13.
+- **Check result (2026-12-18, the implemented split):** the 100 dev and
+  200 test questions share no id or question text with train or with each
+  other. Dev vs test: letters χ² p = 0.33, length KS p = 0.39. Dev is the
+  same for every seed.
+- **Caveat:** "unseen" means not in MedQA train. Whether II-Medical-8B's
+  own training data included MedQA's dev or test split cannot be verified
+  here.
+- **Other datasets:** MedMCQA's dev = its validation split minus the test
+  sample (the two never overlap). MedReason has no held-out split, so v2
+  (`data.dev_size` > 0) raises an error for it.
+- **Cost:** ~100 new original-model answers (~2 h on Kaggle).
+- **Supersedes:** [Reset #8](#8-dev--100) (dev from the pool). The size,
+  100, stays.
+- **Status:** decided by the user, 2026-12-18.
+
+### D4. The evaluated checkpoint of every seed: the same rule
+- **What:** each seed (42, 123, 456) runs early stopping and chooses its
+  checkpoint with the same pre-registered, dev-only rule
+  ([Reset #4](#4-budget-and-stopping-automatic)). The learning rate stays
+  fixed from seed 42's tuning. The `parameter.eval_update: N` option
+  (later seeds reuse seed 42's update) is removed.
+- **Why:** a different forget set and initialisation can need a different
+  training length. The rule uses dev only, so the test set is never used
+  for selection. Reusing seed 42's update number could even fail: a seed
+  that halts earlier has no checkpoint N.
+- **Status:** decided by the user, 2026-12-18.
+
+### D5. What varies with the seed
+- **Varies:** the forget set (100 of the pool); LoRA initialisation, the
+  random reference θ₀ and the batch order; generation sampling at
+  evaluation.
+- **Fixed:** the memory pool, the retain set (D6), dev, test and gen, the
+  learning rate (after tuning) and the selection rule (D4).
+- **Reporting:** each seed's Original and SBU rows, the paired drop (SBU
+  minus that seed's own Original) and the mean ± std of the drops. The
+  Original forget accuracy and MIA differ per seed (different forget
+  sets); test and gen are the same questions for every seed. With three
+  seeds the std is rough, so the per-seed values are reported too.
+- **Paper:** "mean ± std over 3 runs"; which seeds and which factors vary
+  is not specified (§4.1). Our choice.
+- **Status:** confirmed by the user's approval of the plan, 2026-12-18.
+
+### D6. Retain is fixed across seeds
+- **What:** every seed uses the same random retain sample: the first 600
+  of the `pool_seed` order of the pool, minus that seed's forget
+  questions.
+- **Why:** the variation the claim is about is which questions are
+  forgotten and the training randomness. Retain answers are reused at no
+  extra cost; a new retain sample per seed would need ~600 new answers
+  (~12 h) each.
+- **Stated limitation:** the seed std does not include retain sampling.
+- **Status:** decided by the user, 2026-12-18.
+
+### D7. Retain size: 600, re-justified by the training budget
+- **History of 600:** set in v2 (commit `1375abd`) from two anchors: the
+  cost of the original model's answers (73 s per question; the whole pool
+  would take ~38 h), and Run 1's 375 updates × 4 = 1,500 retain draws with
+  ~3 passes, like v1's 3 epochs. The second anchor is stale: 375 came from
+  a debugging run, and the length is now set by early stopping.
+- **The rule now:** retain is used 4 questions per update, so training
+  only ever looks at 4 × (number of updates) retain questions. The field
+  anchor for the length is 5–10 passes over the forget set (ATU 10, ALU
+  5–8; [Reset #5](#5-epoch-a-reference-unit)) = 125–250 updates = 500–1,000
+  retain draws. The retain size is set so that each retain question is
+  used about once or twice within that budget: 600 random pool questions
+  give ~510 with a complete answer (85% complete in the pool), each used
+  ~1–2 times.
+- **Why not larger:** the textbook retain set is everything except the
+  forget set, D \ D_F (here 1,900). Within the budget most of it would
+  never be drawn, at a cost of ~1,250 extra answers (~25 h). 1,200 would
+  cost ~550 answers (~11 h) for at most one use each.
+- **Why not smaller:** the same few questions would repeat many times: a
+  risk of overfitting to them, and a narrower reminder of what to keep.
+- **Safety:** at the 800-update cap each would be used ~6 times. Early
+  stopping is expected long before that, and the dev curve shows
+  over-damage.
+- **Evidence:** the sample is random and checked in the notebook (letters
+  χ², question length KS against the rest of the pool).
+- **Cost (checked 2026-12-18):** 0 new answers for any seed, because all
+  600 were answered for the earlier runs. With D3, seed 42 needs exactly
+  100 new answers (the dev questions). Seeds 123 and 456 then need only
+  their own forget answers: 60 and 63.
+- **Paper:** the size of D_R is not specified (Eq. 3, Alg. 1); our choice.
+- **Status:** confirmed by the user's approval of the plan, 2026-12-18.
+
+### D8. Thesis artifacts are saved
+- **What:** every curve and table goes to
+  `<results>/<dataset>_<eval hash>/thesis/` (on Kaggle
+  `/kaggle/working/sbu_results/...`, kept with every notebook version) as
+  CSV plus PNG (300 dpi) and PDF: the sampling checks, each run's dev
+  curve and training curves, the learning-rate comparison, the gate and
+  the final results per seed. The tables across seeds (per-seed values,
+  paired drops, mean ± std) go to `<results>/thesis/`.
+- **Status:** decided by the user, 2026-12-18; implemented the same day
+  (`factory.thesis_dir`, `results.save_figure` / `save_csv`).
+
+### D9. The sampling checks run in the notebook
+- **What:** a notebook section "Sampling design and checks" runs, shows
+  and saves the checks for the pool, forget, retain, dev and test, so they
+  can be confirmed by eye and cited in the thesis. It replaces the
+  one-off computation behind [pool_check.md](pool_check.md).
+- **Status:** decided by the user, 2026-12-18; implemented the same day
+  (`sbu/eval/sampling.py`, notebook section 1b; numbers in
+  [pool_check.md](pool_check.md)).
+
+## Decisions of 2026-12-20: adapter copies, the code workflow
+Taken with the user on 2026-12-20 and written here before any code change.
+
+### D10. Keep only the adapter copies the selection rule could still choose
+- **In simple words:** every 10 updates the dev check saves a snapshot of
+  the trained adapters (`update_NNNN/`). The selection rule
+  ([Reset #4](#4-budget-and-stopping-automatic)) later evaluates one of
+  them. Kaggle's output disk is small, so only two snapshots are kept: the
+  best one so far (the "current champion") and the newest one.
+- **What:** after each dev check, `trainer.ParameterUnlearner._prune_updates`
+  deletes every `update_NNNN/` folder except two:
+  - the best admissible update so far, i.e. `choose_update`'s current
+    pick: the largest forget drop with a `dev_full` drop of at most
+    ln 1.05, ties to the earliest;
+  - the latest check: a resumed run and the smoke test's fallback use it.
+
+  The resume checkpoint `last/` (adapters and optimizer) is unchanged. Only
+  curves with `dev_full` are pruned; every curve from `factory.dev_sets`
+  has it.
+- **Why (measured, Run 3 Kaggle log):**
+  - the adapters have 43,646,976 trainable parameters, ~175 MB per copy in
+    fp32;
+  - `/kaggle/working`, the saved output, is a 20 GB filesystem
+    (`/dev/loop2 20G`).
+
+  With a copy every 10 updates, one learning rate keeps ~26 copies
+  (~4.5 GB) at 250 updates, and ~81 copies (~14 GB) at the 800-update cap.
+  Three rates plus the restored earlier output (~1.4 GB at Run 3's start)
+  can fill the disk mid-run. With pruning, a run keeps at most two copies
+  (~350 MB) plus `last/` (~0.5 GB).
+- **Exact: it changes no result.** The rule picks the largest forget drop
+  among the admissible checks. Later checks only add candidates, and a past
+  check's admissibility never changes. A copy that is not the best so far
+  can therefore never become the final pick.
+- **Stated limitation:** checkpoints other than the chosen one cannot be
+  evaluated later; for example, an accuracy-at-every-check figure would
+  need them. The dev curve (CSV and JSON) keeps every measured number.
+- **Paper:** checkpoints are not specified; our choice.
+- **Status:** explained to and approved by the user, 2026-12-20.
+
+### D11. Code reaches Kaggle through a reviewed pull request
+- **What:** every change goes branch → pull request → CI green (lint and
+  tests on Linux) → merge with "Create a merge commit". Squash and rebase
+  merges rewrite commit hashes, so they are not used. Kaggle clones
+  `main`, and every result records the commit it ran on (`git_commit` in
+  `meta.json`).
+- **Why:** `main` must always work, because a broken `main` wastes Kaggle
+  GPU hours. The pull request runs CI before the code reaches `main` and
+  leaves a record of each change. For a one-person project, committing
+  straight to `main` would also be common; the user chose pull requests.
+- **Status:** decided by the user, 2026-12-20.
+
+### Timing correction (Run 3 Kaggle log)
+On the same hardware, 10 updates plus one dev check took ~1,374 s, i.e.
+~137 s per update with checks. Speed depends on the hardware, not on the
+learning rate, so this timing still holds. At the field-anchored length of
+125–250 updates, one learning rate therefore needs ~5–10 h of training.
+The earlier estimate of 3–6.5 h (93 s per update) was too low.

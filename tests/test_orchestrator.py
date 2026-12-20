@@ -33,6 +33,8 @@ def test_memory_runs_before_parameters():
         "epochs": 2,
         "final_loss": 1.0,
         "steps": 2,
+        # Every batch's losses, incl. the fallback counts (training.json)
+        "history": [{"total": 1.0}] * 2,
     }
 
 

@@ -3,7 +3,7 @@ Run the experiment notebooks end to end, cell by cell, before a push.
 
     uv run python scripts/smoke_notebooks.py
 
-Executes the generated notebooks 03 (MedQA, every pilot arm) and 04 (MedMCQA) as
+Executes the generated notebooks 03 (MedQA) and 04 (MedMCQA) as
 Kaggle does (nbclient, working directory notebooks/), with
 SBU_CONFIG=local_smoke: kaggle.yaml's v2 settings on a tiny model, short
 generations, output under outputs/smoke/. Needs a CUDA GPU and the cached
@@ -13,7 +13,8 @@ A tiny random model never writes a complete answer, so one injected cell
 (after the model is loaded) writes complete fake pool answers; everything else runs
 for real. Two more checks:
 - the pool cell's own generation, on a fresh pool (03 up to that cell);
-- notebook 05 (MedReason) stops in the pool cell with its v2 message.
+- notebook 05 (MedReason) stops in the splits cell: v2 needs a held-out
+  dev split, which MedReason does not have.
 
 Executed copies are saved next to the output for inspection. Exit code 1
 if any check fails.
@@ -39,6 +40,7 @@ ANSI = re.compile(r"\x1b\[[0-9;]*m")  # colours in tracebacks
 POOL_CELL_START = (
     "import time\n\nfrom sbu.eval import generate_answers, load_generations"
 )
+SPLITS_CELL_START = "splits = factory.make_splits(cfg)"
 
 FAKE_POOL_CELL = """# smoke_notebooks.py: complete fake pool answers (a tiny model never
 # writes one), so the v2 training path has retain targets
@@ -113,16 +115,6 @@ def main() -> int:
         nb.cells.insert(model_at + 1, nbformat.v4.new_code_cell(FAKE_POOL_CELL))
         results.append(_run(name, nb, "full"))
 
-    # 1b. The other pilot arms (03): A = question tokens, B = all answer tokens
-    for arm in ("A", "B"):
-        name = "03_medqa_experiments.ipynb"
-        nb = nbformat.read(NOTEBOOKS / name, as_version=4)
-        flags = next(c for c in nb.cells if 'ARM = "C"' in c.source)
-        flags.source = flags.source.replace('ARM = "C"', f'ARM = "{arm}"', 1)
-        model_at = _cell_index(nb, "# Re-run safe: free a model")
-        nb.cells.insert(model_at + 1, nbformat.v4.new_code_cell(FAKE_POOL_CELL))
-        results.append(_run(name, nb, f"arm{arm}"))
-
     # 2. The pool cell's own generation (fresh results folder), 03 up to it
     shutil.rmtree(OUT / "results", ignore_errors=True)
     shutil.rmtree(OUT / "checkpoints", ignore_errors=True)
@@ -131,13 +123,13 @@ def main() -> int:
     nb.cells = nb.cells[: _cell_index(nb, POOL_CELL_START) + 1]
     results.append(_run(name, nb, "pool"))
 
-    # 3. MedReason stops in the pool cell with its message (needs its data)
+    # 3. MedReason stops in the splits cell with its message (needs its data)
     name = "05_medreason_experiments.ipynb"
     if (ROOT / "data" / "medreason").exists():
         nb = nbformat.read(NOTEBOOKS / name, as_version=4)
-        nb.cells = nb.cells[: _cell_index(nb, POOL_CELL_START) + 1]
-        expected = "The v2 pool needs MCQ answers"
-        results.append(_run(name, nb, "pool", expect_error=expected))
+        nb.cells = nb.cells[: _cell_index(nb, SPLITS_CELL_START) + 1]
+        expected = "has no held-out split for a dev set"
+        results.append(_run(name, nb, "splits", expect_error=expected))
     else:
         print(f"SKIP {name}: data/medreason not downloaded")
 

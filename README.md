@@ -49,12 +49,10 @@ sbu-project/
 │   ├── score_audit.py          # Parser-vs-human agreement of a labelled audit
 │   └── reparse.py              # Re-score saved responses (no GPU)
 ├── configs/
-│   ├── colab_qlora.yaml        # II-Medical-8B, QLoRA, one Colab GPU
-│   ├── kaggle.yaml             # the same on one Kaggle T4 (final results)
-│   ├── vastai.yaml             # the same on one Vast.ai RTX 3090 (24 GB)
-│   └── local_4gpu.yaml         # the same on a local 4 x 11 GB GPU machine
+│   ├── kaggle.yaml             # the experiment: II-Medical-8B, QLoRA, Kaggle GPU T4 x2
+│   └── local_smoke.yaml        # tiny-model notebook check before a push (never results)
 ├── data/                       # Downloaded datasets (gitignored)
-├── requirements.txt            # Pinned dependencies
+├── requirements-kaggle.txt     # Exact package pins installed on Kaggle
 ├── pyproject.toml              # Package + tooling configuration
 ├── .gitignore
 └── README.md
@@ -84,59 +82,62 @@ uv sync --extra dev
 
 **CPU-only machines:** Edit `pyproject.toml`, remove the `[tool.uv.sources]` block, then `uv sync --extra dev`. PyTorch CPU wheels install from PyPI automatically.
 
-### 3. GPU setup
+### 3. Where things run
 
 The experiments (notebooks 03-05, 08) unlearn II-Medical-8B with QLoRA and
-run on one Google Colab GPU (T4 15 GB is enough; L4 or A100 is faster).
+run **only on Kaggle** (GPU T4 x2; `configs/kaggle.yaml`;
+`docs/decisions.md`, D1). Locally you run notebooks 01, 02, 06 and 07 (no
+GPU), the tests, and the pre-push smoke test
+(`uv run python scripts/smoke_notebooks.py`: notebooks 03-04 on a tiny model,
+a local CUDA GPU, `configs/local_smoke.yaml`).
 
-**Locally (multi-GPU):** `uv sync --extra dev`, put `OPENROUTER_API_KEY` in
-`.env`, select the "SBU Project" kernel and run the notebook. It detects that
-it is not on Colab, checks CUDA, prints the GPUs and uses
-`configs/local_4gpu.yaml` (checkpoints in `./checkpoints`, results in
-`./results`, saved during training/evaluation so a crash resumes).
+**Config selection:** notebooks 03-05 and 08 use `kaggle` when
+`KAGGLE_KERNEL_RUN_TYPE` is set; `SBU_CONFIG=<name of a file in configs/>`
+overrides it (the smoke test sets `local_smoke`); anywhere else the
+environment cell stops with a message.
 
-With the VS Code Colab extension:
-1. Push your code to GitHub (the notebook setup cell clones / pulls it on the runtime)
-2. Open a notebook and pick a Colab GPU runtime as the kernel
-3. Run the cells: setup installs `requirements-colab.txt`, downloads the dataset and asks for the OpenRouter key if no Colab secret is set
-4. Run once with `SMOKE_TEST = True`, then set it to `False` for the full run
-5. LoRA checkpoints are saved every epoch (to Google Drive when it mounts): after a disconnect, re-run the notebook and training resumes; a finished run is reused
+### 3a. Running on Kaggle (GPU T4 x2)
 
-**Config selection:** notebooks 03-05 and 08 pick the config themselves:
-`colab_qlora` on Colab, `kaggle` when `KAGGLE_KERNEL_RUN_TYPE` is set,
-`vastai` when `VAST_CONTAINERLABEL` is set, `local_4gpu` otherwise. `SBU_CONFIG=<name of a file in configs/>` (e.g.
-`SBU_CONFIG=vastai`) overrides the detection.
+> **All reported results come from `configs/kaggle.yaml`.**
 
-### 3a. Running on Kaggle (one T4; final results)
-
-> **All final reported results must come from the Kaggle config
-> (`configs/kaggle.yaml`). Colab and Vast.ai runs are for debugging only**
-> and are not reported, not mixed into tables, and not aggregated with
-> Kaggle runs.
-
-`configs/kaggle.yaml` is the Colab T4 experiment (`colab_qlora.yaml`,
-4-bit random reference, `max_new_tokens` 4096) with Kaggle paths. Kaggle's
-GPU T4 x2 accelerator has two T4s and a run uses both: evaluation
+`configs/kaggle.yaml` is the experiment (4-bit student and random
+reference, `max_new_tokens` 4096, Kaggle paths). Kaggle's GPU T4 x2
+accelerator has two T4s and a run uses both: evaluation
 generates on both (`eval.data_parallel`: one copy of the student per GPU,
 batch 8 each), training keeps the student on the first and puts the random
-reference on the second (`reference.device: cuda:1`). Training settings are
-those of `colab_qlora.yaml`.
+reference on the second (`reference.device: cuda:1`).
 
-**Parameter pathway v2 (kaggle.yaml).** Run 1 (archived in
-`results_archive/run1_short_retain/`) trained on short retain answers and
-the model stopped reasoning. v2 first lets the original model answer the
-memory-pool questions a run needs once (forget, dev and 600 retain
-candidates shared by every seed): the pool cell, resumable, ~73 s per
-question on both T4s, ~13 h for seed 42. Training then uses those
+**Sampling (`docs/decisions.md`, D2-D7; numbers in `docs/pool_check.md`).**
+Every set is a seeded simple random sample. The memory pool is the first
+2,000 MedQA train records (the file order is random); forget is 100 random
+pool questions (they vary with the seed); retain is 600 random pool
+questions (the same for every seed); dev is 100 random questions of the
+held-out dev split and test 200 of the held-out test split (unseen, the
+same for every seed). Section 1b of the notebook runs the representativeness
+checks (answer letters, question length, file order, overlap) and saves
+them.
+
+**Parameter pathway v2 (kaggle.yaml; `docs/decisions.md`, "Reset
+2026-12-16: current design").** The original model first answers the
+questions a run needs once: forget, retain and dev. This is the pool cell:
+resumable, ~73 s per question on both T4s. Training then uses those
 answers:
 - **retain:** CE on the complete answers;
-- **forget:** KL on the answer tokens only;
-- **length:** 375 updates of 4 + 4 sequences;
-- **dev curve:** recorded every 60 updates on a held-out dev set of 50;
-  the evaluated checkpoint is chosen by a fixed rule.
+- **forget:** the loss on the answer content only (box letter, chosen
+  option text, "(X)"), with the confidence-triggered entropy fallback at
+  the box letter;
+- **learning rate:** tuned on dev over {1e-5, 2e-5, 5e-5}, one session
+  per rate (`LR_TUNING`);
+- **length:** early stopping on the dev curve, checked every 10 updates
+  of 4 + 4 sequences. A run halts on over-damage or a plateau, with a
+  safety cap of 800 updates. The evaluated checkpoint is the largest
+  forget drop with dev perplexity within +5%.
 
-A gate of 20 dev questions checks that the model still reasons before
-the full evaluation. Details and reasons: `docs/decisions.md`.
+The archived runs (`results_archive/`) are debugging, not results: they
+used learning rate 1e-4 and an entropy fallback that never fired.
+
+Before the full evaluation, a gate of 40 dev and 20 forget questions
+checks that the model still reasons.
 
 **Evaluation protocol (all configs).** Every batch of questions samples
 with its own seed (from `data.seed` and the batch's question ids), so an
@@ -158,11 +159,13 @@ numbers to estimate a full run.
 | `/kaggle/working` | results (`sbu_results/`), checkpoints (`sbu_checkpoints/`), judge cache, traces | yes: saved as the version's output (~20 GB limit) | ≥ 2 GB free (one run) |
 | `/kaggle/temp` (scratch) | the repo (`sbu-project/`, with `data/`), HF cache (`hf/`, ~16 GB), temp dir (`tmp/`, random reference ~16 GB while training) | no: gone when the session ends | ≥ 40 GB free |
 
-`factory.check_disk_space(..., separate_volume=False)` checks both before
-every run and stops with the numbers if space is short (one disk, so no
-separate-volume rule). `df` may report the whole disk for `/kaggle/working`,
-not the 20 GB output limit: keep `du -sh /kaggle/working` well below 20 GB
-(one finished run: ~0.5 GB checkpoint plus its generations).
+`factory.check_disk_space(cfg)` checks both before every run and stops
+with the numbers if space is short. `df` may report the whole disk for `/kaggle/working`,
+not the 20 GB output limit (a real 20 GB disk in Run 3's log): keep
+`du -sh /kaggle/working` well below 20 GB. One run keeps ~0.9 GB: `last/`
+(adapters + optimizer, ~0.5 GB) and at most two update snapshots of ~175 MB
+(the best so far and the latest; `docs/decisions.md`, D10), plus its
+generations.
 
 **One-time setup**
 1. Kaggle → Create → New Notebook. File → Import Notebook → upload
@@ -188,6 +191,24 @@ has the same versions) and `pip install -e . --no-deps`. The
 next cells print `Environment: detected Kaggle | config:
 ../configs/kaggle.yaml`, both GPUs, the `Disk OK` lines, and download
 the datasets the notebook needs into the repo's `data/`.
+
+**Experiment order** (one dataset; `docs/decisions.md`, Reset #3, D4-D6)
+1. Smoke test (below).
+2. Seed 42, learning-rate tuning: `LR_TUNING = True`, one version per rate
+   in {1e-5, 2e-5, 5e-5} (`OVERRIDES = {"parameter": {"learning_rate":
+   2.0e-5}}`), each with `RESUME_FROM` the previous one. Each version
+   trains with early stopping, saves its dev curve and stops. Training
+   takes ~137 s per update with the dev checks (measured in Run 3's
+   log), so ~5-10 h per rate at 125-250 updates: a rate may need two
+   versions. The third
+   shows all three rates in `thesis/lr_comparison.png`: choose the rate
+   from it (`docs/decisions.md`, Reset #11).
+3. Seed 42, `LR_TUNING = False` with the chosen rate: the trained run is
+   reused; the gate and the full evaluation run.
+4. Seeds 123 and 456: `LR_TUNING = False`,
+   `OVERRIDES = {"data": {"seed": 123}}` (plus the chosen rate if not
+   1e-5). Each seed applies the same stopping and selection rule to its
+   own dev curve.
 
 **Run**
 1. Smoke test, interactively: leave `SMOKE_TEST = True` and Run All
@@ -220,8 +241,8 @@ the datasets the notebook needs into the repo's `data/`.
 **How checkpoints and results are saved.** Everything lives under
 `/kaggle/working`, keyed by the run's settings (not by the path):
 - LoRA adapters + optimizer + loss history: `sbu_checkpoints/<dataset>_<hash>/last/`,
-  every 25 optimizer updates and after every epoch; a finished run is
-  marked as such and never retrained.
+  every 10 optimizer updates (`checkpoint_every`, also a dev check) and
+  after every epoch; a finished or halted run is never trained further.
 - Evaluation: `sbu_results/<dataset>_<hash>/<stage>/`, generations saved
   per batch, metrics/MIA per stage; `sbu_results/runs/<dataset>_qf<qf>_seed<seed>.json`
   per finished run.
@@ -257,94 +278,8 @@ the datasets the notebook needs into the repo's `data/`.
    "/kaggle/input/notebooks/<user>/sbu-05-medreason"]`.
 
 **Download the results**: the version's Output tab → Download, or
-`kaggle kernels output <user>/<notebook-slug> -p ./kaggle_backup`. The
-artifacts are those listed in the Vast.ai table below, with `sbu_results/`
-and `sbu_checkpoints/` at the top of the output.
-
-### 3b. Running on Vast.ai (one RTX 3090)
-
-`configs/vastai.yaml`: the Colab experiment (4-bit random reference,
-`max_new_tokens` 4096) with batches sized for 24 GB.
-
-> Debugging only: all final reported results come from `configs/kaggle.yaml`
-> (section 3a).
-
-**Two disks.** Check both before starting: `df -h / /workspace`.
-
-| Disk | Mount | Holds | Needed |
-|---|---|---|---|
-| Container disk | `/` | the repo (`/root/sbu-project`), datasets (`data/`), the HF model cache (`~/.cache/huggingface`, ~16 GB), the random-reference temp files (`/tmp`, ~16 GB while training) | ≥ 60 GB free |
-| Volume (10 GB) | `/workspace` | results (`/workspace/sbu_results`), checkpoints (`/workspace/sbu_checkpoints`), judge cache | ≥ 2 GB free |
-
-The notebooks check this before every run (`factory.check_disk_space`) and
-stop with the fix if a path is on the wrong disk or space is short. Budget:
-each finished run's checkpoint is ~0.5 GB (LoRA adapters + optimizer), so
-18 runs (3 datasets x 3 seeds x 2 forget sizes) do not fit on 10 GB beside
-the results. Copy finished runs off (below) and delete them from the volume.
-
-**1. Clone onto the container disk** (not `/workspace`). The repo is
-private: use a fine-grained GitHub token with read access to this repo.
-```bash
-cd /root
-git clone https://x-access-token:<TOKEN>@github.com/AhamedShaa/-Cross-Agent-Backflow-Unlearning.git sbu-project
-cd sbu-project
-git remote set-url origin https://github.com/AhamedShaa/-Cross-Agent-Backflow-Unlearning.git  # token off disk
-```
-
-**2. Install** into the image's Python, keeping its CUDA build of torch:
-```bash
-pip install -r requirements-colab.txt
-pip install -e . --no-deps
-pip install ipykernel pandas pytest   # Colab ships these; the Vast image may not
-python -c "import torch, bitsandbytes; print(torch.__version__, torch.cuda.get_device_name(0), torch.cuda.is_bf16_supported())"
-```
-
-**3. Keys.** Put them in `.env` in the repo root (loaded by the notebooks):
-```bash
-cat > .env <<'EOF'
-OPENROUTER_API_KEY=sk-or-...
-HF_TOKEN=hf_...
-EOF
-echo "HF_HOME=${HF_HOME:-unset}"   # must not be under /workspace
-```
-`HF_TOKEN` gives faster, authenticated model downloads. The HF cache must
-stay on the container disk: the default `~/.cache/huggingface` is fine. If
-the image sets `HF_HOME` under `/workspace`, add
-`export HF_HOME=/root/.cache/huggingface` to `~/.bashrc` and restart the
-kernel (setting it in `.env` is too late: the cache path is read at import).
-
-**4. Data** (all three: each run's generalisation set comes from another dataset):
-```bash
-python scripts/download_data.py
-```
-
-**5. Run.** Connect VS Code with Remote-SSH (`ssh -p <port> root@<ip>`;
-the port is `VAST_TCP_PORT_22` in the Vast console, e.g. 26643), open
-`/root/sbu-project`, pick the image's Python as the kernel and run notebook
-03 with `SMOKE_TEST = True` first. Its first cells print `Environment:
-detected Vast.ai | config: ../configs/vastai.yaml`, the disk check and the
-GPU. In the smoke test the test and gen sets have at least one full eval
-batch (16 questions), and every evaluation set and the MIA print `peak GPU
-memory ... (eval.batch_size 16)`: that line confirms the batch size (the
-inspect cell's peak is one question at a time). Above 90%, use
-`OVERRIDES = {"eval": {"batch_size": 8}}`. Before the post-unlearning
-evaluation the notebook prints the GPU memory left (the student only; the
-random reference is freed) and warns if more is allocated. Then set
-`SMOKE_TEST = False`. Use `tmux` or keep VS Code connected for long runs:
-the notebook resumes after an interruption.
-
-**6. Copy everything off before destroying the instance.** Run from your
-own machine (the volume is tied to that host; do not rely on it):
-```bash
-PORT=26643; IP=<instance ip>
-rsync -avz -e "ssh -p $PORT" root@$IP:/workspace/sbu_results     ./vast_backup/
-rsync -avz -e "ssh -p $PORT" root@$IP:/workspace/sbu_checkpoints ./vast_backup/
-# or: vastai copy C.<instance id>:/workspace/sbu_results ./vast_backup/sbu_results
-# Check before destroying: same file count and size on both sides
-ssh -p $PORT root@$IP "find /workspace/sbu_results /workspace/sbu_checkpoints -type f | wc -l; du -sh /workspace/sbu_*"
-find ./vast_backup -type f | wc -l; du -sh ./vast_backup/*
-```
-What a run leaves behind:
+`kaggle kernels output <user>/<notebook-slug> -p ./kaggle_backup`. What a
+run leaves behind, under `sbu_results/` and `sbu_checkpoints/`:
 
 | Artifact | Where |
 |---|---|
@@ -353,8 +288,13 @@ What a run leaves behind:
 | Raw responses (full text, reasoning included) | `.../<stage>/{forget,test,gen}_generations.jsonl` (joined by `id`) |
 | Per-sample MIA losses with question ids | `.../<stage>/mia.json` |
 | LoRA adapter (+ optimizer, loss history) | `sbu_checkpoints/<dataset>_<hash>/last/` (`adapter_model.safetensors`) |
+| **Thesis: sampling checks** (tables CSV, figures PNG + PDF) | `sbu_results/<dataset>_<hash>/thesis/sampling/` |
+| **Thesis: dev curve, training curves, settings per learning rate** | `.../thesis/training/lr<rate>_<run id>/` |
+| **Thesis: learning-rate comparison** | `.../thesis/lr_comparison.{csv,png,pdf}` |
+| **Thesis: gate and Original vs SBU table** | `.../thesis/results/` |
+| **Thesis: per-seed and mean ± std tables (paired drops)** | `sbu_results/thesis/` |
 
-### 3c. Checking the answer parser
+### 3b. Checking the answer parser
 
 The parser must extract the model's **final** answer, right or wrong; it is
 judged only against a human reading of the raw response, never against
@@ -438,26 +378,28 @@ Our choices, not from the paper (reasons in `docs/decisions.md`):
 | Parameter | Value | What it controls |
 |-----------|-------|------------------|
 | LoRA r / alpha | 16 / 32 | Adapter rank and scaling (alpha = 2r) |
-| batch / accumulation | 2 (1 retain + 1 forget) / 4 | Effective batch 8 |
-| learning_rate | 1e-4 | AdamW on the LoRA adapters |
-| epochs | 3 | Passes over the retain set |
+| batch / accumulation | 8 (4 retain + 4 forget) / 1 | Effective batch 8, one sequence at a time |
+| learning_rate | 1e-5, tuned on dev over {1e-5, 2e-5, 5e-5} (seed 42) | AdamW on the LoRA adapters |
+| training length | early stopping on the dev curve; cap 800 updates | Over-damage or plateau halt, checked every 10 updates |
+| retain / dev | 600 random pool questions / 100 random held-out dev questions | Retain sized by the training budget; dev unseen like test |
 
 ## Decisions not specified by the paper
 
 | Decision | Our choice | Justification |
 |----------|-----------|---------------|
 | Training method | QLoRA: 4-bit frozen base, LoRA r=16 on all attention + MLP projections | Algorithm 1 does not fix which parameters receive gradients; full fine-tuning of 8B does not fit the hardware (T4 15 GB / 4 x 11 GB) |
-| Reference model | Frozen, randomly initialised (the paper's θ₀); 4-bit on Colab, fp16 locally | Random weights give near-uniform outputs in either precision: checked on a small model (`test_quantized_random_reference`: the 4-bit and fp16 random references both reach >95% of the maximum entropy and agree within 5%) |
+| Reference model | Frozen, randomly initialised (the paper's θ₀), 4-bit | Random weights give near-uniform outputs in either precision: checked on a small model (`test_quantized_random_reference`: the 4-bit and fp16 random references both reach >95% of the maximum entropy and agree within 5%) |
 | LoRA alpha | 2r | Biderman et al. 2024 |
-| Learning rate | 1e-4 | Usual LoRA rate (~10x full fine-tuning) |
+| Learning rate | Tuned on dev over {1e-5, 2e-5, 5e-5} (kaggle.yaml default 1e-5) | 1e-4 is an outlier for unlearning; ATU and ALU use ~1e-5 (`docs/decisions.md`, Reset #3) |
 | Batching | Every batch mixes retain and forget samples (1:1), effective batch 8 (v2: 4 + 4 per update, one sequence at a time) | The paper's mixed mini-batches; batch size is a memory limit |
 | Evaluation format | Chat template + step-by-step reasoning + `\boxed{}` answer, sampled (T=0.6, top_p=0.9) | The II-Medical-8B model card protocol; answers parsed from the last box, with an answer-phrase fallback (counted); a response cut off at `max_new_tokens` answers after its reasoning is closed (forced, counted) |
-| Unlearning input format | The same chat-formatted prompt as evaluation; CE on the answer tokens only. v2: retain = the original model's complete reasoning answers; forget = prompt + its answer, KL on the answer tokens | Unlearning must act on the input the model is evaluated with; v1's short targets stopped the reasoning (run 1) |
+| Unlearning input format | The same chat-formatted prompt as evaluation; CE on the answer tokens only. v2: retain = the original model's complete reasoning answers; forget = prompt + its answer, the loss on the answer content only (box letter, chosen option text, "(X)") | Unlearning must act on the input the model is evaluated with; the paper's KL is on the output distribution and never mentions reasoning (`docs/decisions.md`, Reset #1) |
 | MedMCQA test split | Validation split | The official test split has no labels |
 | MedReason | Forget accuracy only (LLM judge) | No held-out split exists; test accuracy and MIA need a non-member set (open) |
 | Open-ended scoring | gpt-4o-mini via OpenRouter, temperature 0, cached | LLM-as-judge for answers without options |
-| Seeds | Mean ± std over seeds 42, 123, 456 | One seed (`data.seed`) drives the split, LoRA init, the random reference, batch order and evaluation sampling |
-| Generalisation (Gen) | Not implemented yet | Planned: cross-dataset MCQ evaluation (MedQA ↔ MedMCQA) |
+| Sampling | Seeded simple random samples; dev from the held-out dev split; checks in the notebook | The data has no content groups to stratify on; samples of 600-2,000 keep the letter mix within ~1-1.5 points (`docs/decisions.md`, D2, D3) |
+| Seeds | Mean ± std over seeds 42, 123, 456, with per-seed paired drops | The seed changes the forget set, LoRA init, the random reference, batch order and evaluation sampling; pool, retain, dev, test, the learning rate and the selection rule are fixed (D4-D6) |
+| Generalisation (Gen) | 200 random questions of another dataset (MedQA → MedMCQA validation, else MedQA test) | The paper's "held-out QA benchmarks" are not named (§4.1) |
 
 ## Baselines (planned, not implemented yet)
 

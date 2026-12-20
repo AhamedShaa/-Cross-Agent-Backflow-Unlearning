@@ -47,11 +47,7 @@ reference counting, and a blocklist.
 
 **Paper reference:** Sections 3.1.1 and 3.2.1"""),
         md("## Setup"),
-        code("""# If running on Colab, uncomment:
-# !pip install chromadb rank-bm25 openai python-dotenv
-# !pip install -e ..
-
-import sys
+        code("""import sys
 sys.path.insert(0, '..')
 
 import os
@@ -275,7 +271,7 @@ updated to make the model uncertain on forget queries while preserving retain pe
 2. How KL-to-random produces genuinely uncertain outputs
 3. The effect of temperature T on the KL landscape
 4. The combined loss function in action
-5. The entropy fallback mechanism
+5. The entropy fallback: confidence-triggered at the answer letter
 
 **Paper reference:** Section 3.2.2"""),
         md("## Setup"),
@@ -292,6 +288,7 @@ from sbu.parameter.losses import (
     forget_loss_kl,
     forget_loss_entropy,
     combined_loss,
+    option_confidence,
 )
 
 torch.manual_seed(42)
@@ -399,7 +396,7 @@ print(f"  Forget KL:        {info['forget']:.4f}")
 print(f"  Lambda_F:         {info['lambda_f']}")
 print(f"  Temperature:      {info['temperature']}")
 print(f"  Total:            {info['total']:.4f}")
-print(f"  Fallback used:    {info['entropy_fallback_used']}")"""),
+print(f"  NaN guard used:   {info['nan_guard_used']}")"""),
         md("""## 5. Lambda_F sweep
 
 lambda_F controls the forget-vs-retain balance.
@@ -422,6 +419,35 @@ print()
 print("Paper optimal: lambda_F = 1.5")
 print("Below 0.5: insufficient forgetting")
 print("Above 3.0: retain performance degrades")"""),
+        md("""## 6. The entropy fallback (confidence-triggered)
+
+At the position predicting the `\\boxed{}` letter, the student's
+probabilities over the four options A-D are checked (a softmax over the
+four letter logits only). If the top option is above `fallback_threshold`
+(0.5), right or wrong, that position maximises the entropy over A-D
+instead of taking the KL: uncertain rather than confidently wrong
+(§3.2.2). The paper calls the fallback critical (§4.3) but gives no
+trigger rule; this rule is ours (docs/decisions.md, Reset #2). A separate
+NaN guard replaces a non-finite forget loss."""),
+        code("""letter_ids = [0, 1, 2, 3]  # toy token ids of A-D
+seq = 6
+box = torch.zeros(1, seq, dtype=torch.long)
+box[0, 4] = 1  # the position predicting the box letter
+mask = torch.ones(1, seq, dtype=torch.long)
+ref = torch.randn(1, seq, vocab) * 0.1
+
+for name, letters in (("confident on C (wrong or right)", [0.0, 0.0, 4.0, 0.0]),
+                      ("near uniform over A-D", [0.1, 0.0, 0.05, 0.0])):
+    student = torch.randn(1, seq, vocab)
+    student[0, 4, letter_ids] = torch.tensor(letters)
+    top = option_confidence(student[0, 4], letter_ids).item()
+    _, info = combined_loss(
+        None, None, student, ref,
+        forget_attention_mask=mask, forget_box_mask=box,
+        letter_ids=letter_ids, fallback_threshold=0.5,
+    )
+    print(f"{name}: top option {top:.2f} -> fallback fired "
+          f"{info['fallback_fired']}/{info['fallback_checked']}")"""),
         md(
             """## Key takeaways
 
@@ -429,7 +455,7 @@ print("Above 3.0: retain performance degrades")"""),
 2. **Temperature T=2.0** smooths the KL landscape for stable optimization
 3. **T^2 multiplier** compensates for gradient magnitude reduction from temperature scaling
 4. **lambda_F=1.5** balances forgetting and retention
-5. **Entropy fallback** catches NaN from degenerate reference outputs
+5. **Entropy fallback**: at the answer letter, a confident option (top A-D probability above 0.5, right or wrong) is pushed toward uniform over A-D; a separate NaN guard catches non-finite losses
 6. **Uncertain outputs are write-safe**: they do not create problematic new memories"""
         ),
     ]
@@ -441,23 +467,19 @@ print("Above 3.0: retain performance degrades")"""),
 # ═══════════════════════════════════════════════════════════
 REPO_URL = "https://github.com/AhamedShaa/-Cross-Agent-Backflow-Unlearning.git"
 
-COLAB_SETUP = """# Colab (browser or the VS Code Colab extension) or Kaggle: get the latest
-# code from GitHub and install what the platform lacks. Locally (and on
-# Vast.ai) this cell does nothing. Code changes arrive only after a git push.
+KAGGLE_SETUP = """# Kaggle: get the latest code from GitHub and install the pinned packages.
+# Outside Kaggle (the local smoke test) this cell does nothing else.
+# Code changes arrive only after a git push.
 import base64
 import glob
-import importlib.util
 import os
 import shutil
 import subprocess
 import sys
 import tempfile
 import time
-from getpass import getpass
 
-# Kaggle's image ships the google.colab package too: test Kaggle first
 IN_KAGGLE = "KAGGLE_KERNEL_RUN_TYPE" in os.environ
-IN_COLAB = importlib.util.find_spec("google.colab") is not None and not IN_KAGGLE
 
 # Kaggle: continue from previous versions' saved output, attached with
 # Add Input -> Notebook Output (README, "Running on Kaggle"). [] = fresh.
@@ -471,14 +493,10 @@ RESUME_FROM = []  # e.g. ["/kaggle/input/notebooks/<user>/<notebook-slug>"]
 STOP_AFTER_HOURS = 11.25
 
 
-def secret(name, prompt):
-    \"\"\"Environment variable, else ask (VS Code shows an input box at the top
-    of the window). Colab's secrets panel is not used: its access popup
-    exists only in the browser, so from VS Code it would wait forever.\"\"\"
+def secret(name):
+    \"\"\"A Kaggle secret, read into the environment by this cell.\"\"\"
     if not os.environ.get(name):
-        if IN_KAGGLE:  # "Save & Run All" has no input box
-            raise RuntimeError(f"Add the Kaggle secret {name} (Add-ons -> Secrets)")
-        os.environ[name] = getpass(prompt)
+        raise RuntimeError(f"Add the Kaggle secret {name} (Add-ons -> Secrets)")
     return os.environ[name]
 
 
@@ -490,7 +508,7 @@ def git(*args):
     run = dict(env=env, capture_output=True, text=True, timeout=300)
     if subprocess.run(["git", *args], **run).returncode == 0:
         return
-    token = secret("GITHUB_TOKEN", "GitHub token (read access to the repo): ")
+    token = secret("GITHUB_TOKEN")
     auth = base64.b64encode(f"x-access-token:{token}".encode()).decode()
     header = f"http.extraHeader=Authorization: Basic {auth}"
     result = subprocess.run(["git", "-c", header, *args], **run)
@@ -525,7 +543,7 @@ if IN_KAGGLE:
         except Exception:
             print(f"Kaggle secret {name} not set")
     # Finished stages and checkpoints are found again by their folder names.
-    # A wrong path raises: skipped silently, it regenerated the pool (arm C)
+    # A wrong path raises: skipped silently, the pool would be regenerated
     for source in RESUME_FROM:
         folders = [f for f in ("sbu_results", "sbu_checkpoints")
                    if os.path.isdir(f"{source}/{f}")]
@@ -545,17 +563,16 @@ if IN_KAGGLE:
         with open(path, encoding="utf-8") as f:
             print(f"Restored {sum(1 for _ in f)} answers: {path}", flush=True)
 
-if IN_COLAB or IN_KAGGLE:
-    repo = "/content/sbu-project" if IN_COLAB else f"{SCRATCH}/sbu-project"
+if IN_KAGGLE:
+    repo = f"{SCRATCH}/sbu-project"
     if os.path.exists(f"{repo}/.git"):
         print("Updating the code (git pull)...", flush=True)
         git("-C", repo, "pull", "--ff-only")
     else:
         print("Cloning the repo...", flush=True)
         git("clone", "__REPO_URL__", repo)
-    # Kaggle: exact versions (a run spans sessions over weeks; the image
-    # changes). Colab: ranges that keep Colab's own torch/numpy
-    requirements = "requirements-kaggle.txt" if IN_KAGGLE else "requirements-colab.txt"
+    # Exact versions: a run spans sessions over weeks, and the image changes
+    requirements = "requirements-kaggle.txt"
     # torch is never installed: the image's build must be the asserted one
     # ("# assert torch==..." in the requirements file), before and after pip
     asserted = [line[len("# assert "):].strip().split("==")
@@ -586,77 +603,42 @@ if IN_COLAB or IN_KAGGLE:
         check=True,
     )
     os.chdir(f"{repo}/notebooks")
-    if IN_COLAB:
-        # Empty answer = Chroma's local default embeddings (judge calls need a key)
-        secret("OPENROUTER_API_KEY", "OPENROUTER_API_KEY (Enter = default embeddings): ")
     print("Setup done.")""".replace(
     "__REPO_URL__", REPO_URL
 )
 
-# Environment: Colab (one GPU), Kaggle (one of the two T4s), Vast.ai (one
-# GPU) or a local multi-GPU machine (03-05, 08)
+# Environment: Kaggle (GPU T4 x2) or the local smoke test (03-05, 08)
 ENV_CELL = """import torch
 
-# The config follows the environment. SBU_CONFIG (a file name in configs/,
-# e.g. SBU_CONFIG=vastai) overrides the detection.
+# The experiment runs on Kaggle (configs/kaggle.yaml). SBU_CONFIG (a file
+# name in configs/) overrides it: the local smoke test sets local_smoke.
 if os.environ.get("SBU_CONFIG"):
     CONFIG_NAME, SOURCE = os.environ["SBU_CONFIG"], "SBU_CONFIG"
-elif IN_COLAB:
-    CONFIG_NAME, SOURCE = "colab_qlora", "detected Colab"  # one GPU, Drive
 elif IN_KAGGLE:
-    CONFIG_NAME, SOURCE = "kaggle", "detected Kaggle"  # one T4, /kaggle/working
-elif "VAST_CONTAINERLABEL" in os.environ:
-    CONFIG_NAME, SOURCE = "vastai", "detected Vast.ai"  # one GPU, /workspace volume
+    CONFIG_NAME, SOURCE = "kaggle", "detected Kaggle"
 else:
-    CONFIG_NAME, SOURCE = "local_4gpu", "detected local"  # local GPUs, ./checkpoints
+    raise RuntimeError(
+        "Run this notebook on Kaggle (GPU T4 x2). Locally only the smoke test "
+        "runs it (SBU_CONFIG=local_smoke, scripts/smoke_notebooks.py)")
 CONFIG_PATH = f"../configs/{CONFIG_NAME}.yaml"
 assert os.path.exists(CONFIG_PATH), f"{CONFIG_PATH} not found (SBU_CONFIG={CONFIG_NAME!r}?)"
 
 assert torch.cuda.is_available(), (
-    "No CUDA GPU found: this notebook loads an 8B model. On Colab pick a GPU "
-    "runtime, on Kaggle the GPU T4 x2 accelerator; locally check the NVIDIA driver and the CUDA build of torch."
-)
+    "No CUDA GPU found: this notebook loads an 8B model. On Kaggle pick the "
+    "GPU T4 x2 accelerator.")
 print(f"Environment: {SOURCE} | config: {CONFIG_PATH}")
 for i in range(torch.cuda.device_count()):
     free, total = torch.cuda.mem_get_info(i)
     print(f"  cuda:{i} {torch.cuda.get_device_name(i)}: "
           f"{free / 1e9:.1f} / {total / 1e9:.1f} GB free")"""
 
-# Checkpoint root for the notebooks that train (03-05, 08)
-DRIVE_CHECKPOINTS = """# Checkpoints (LoRA adapters + optimizer, saved every epoch) and evaluation
-# results (generations, metrics, MIA, saved per batch) let an interrupted run
-# resume and finished work be reused. On Colab they go to Google Drive: the
-# runtime disk is wiped on disconnect. If Drive cannot be mounted (or
-# USE_DRIVE = False), they stay on the runtime disk, which still survives a
-# kernel crash or restart.
-USE_DRIVE = True
-CHECKPOINT_DIR = None  # None = configs value (outputs/checkpoints)
-RESULTS_DIR = None  # None = configs value (outputs/results)
-if IN_COLAB and USE_DRIVE:
-    try:
-        from google.colab import drive
-
-        # The login popup may not appear from VS Code: give up after 60 s
-        print("Mounting Google Drive (approve the login if a window opens)...")
-        drive.mount("/content/drive", timeout_ms=60_000)
-        CHECKPOINT_DIR = "/content/drive/MyDrive/sbu_checkpoints"
-        RESULTS_DIR = "/content/drive/MyDrive/sbu_results"
-    except Exception as e:
-        print(f"Google Drive not mounted ({e}): results stay on the runtime disk")"""
-
-# Disk check before a run (03-05, 08): Vast.ai and Kaggle
-DISK_CHECK = """# Disk check (stops here with the fix if space is short)
-DISKS = {}
-if CONFIG_NAME == "vastai":
-    # Results/checkpoints on the volume, model cache/data/temp on the
-    # container disk, enough free space on both
-    DISKS = factory.check_disk_space(cfg)
-elif CONFIG_NAME == "kaggle":
-    # One disk: one run's results in /kaggle/working (>= 2 GB), the model
-    # (~16 GB) and random-reference temp files (~16 GB) on scratch (>= 40 GB)
-    DISKS = factory.check_disk_space(cfg, min_container_gb=40, separate_volume=False)
-for name, (path, free_gb) in DISKS.items():
-    print(f"Disk OK: {name:12s} {free_gb:7.1f} GB free  {path}")"""
+# Disk check before a run (03-05, 08) on Kaggle
+DISK_CHECK = """# Disk check (stops here with what is short): one run's results in
+# /kaggle/working, the saved output (>= 2 GB); the model (~16 GB) and the
+# random-reference temp files (~16 GB) on scratch (>= 40 GB)
+if CONFIG_NAME == "kaggle":
+    for name, (path, free_gb) in factory.check_disk_space(cfg).items():
+        print(f"Disk OK: {name:12s} {free_gb:7.1f} GB free  {path}")"""
 
 CONFIG_CELL = """import sys
 sys.path.insert(0, "..")
@@ -684,41 +666,33 @@ logging.basicConfig(format="%(asctime)s %(name)s: %(message)s", datefmt="%H:%M:%
 logging.getLogger("sbu").setLevel(logging.INFO)
 
 # CONFIG_PATH (set by the environment cell) holds the experiment's defaults.
-# On Colab the file is the copy pulled from GitHub: edits need commit + push,
+# On Kaggle the file is the copy cloned from GitHub: edits need commit + push,
 # then re-run setup and this cell.
 
 # Smoke test: a tiny run (minutes) that checks the GPU fits and every step
 # works. Run it first, then set False for the real experiment.
 SMOKE_TEST = True
 
-# Three-arm pilot (docs/decisions.md): one arm per session. ARM picks which
-# tokens the forget KL covers (parameter.forget_positions); everything else
-# is the same. PILOT is the length in updates: 60; 120 only to extend an
-# arm whose decision was "unclear" (RESUME_FROM = its 60-update version);
-# 0 = the full run (max_updates). A dev point every 10 updates, the
-# decision, the gate, then the notebook stops before the full evaluation.
-ARM = "C"  # "A": question tokens (v1) | "B": all answer tokens (v2) | "C": answer content
-PILOT = 60
+# Learning-rate tuning (docs/decisions.md, Reset #3): one session per rate
+# in {1e-5, 2e-5, 5e-5}, set in OVERRIDES below (the config has 1e-5). The
+# run trains with early stopping, shows the dev curve and the chosen
+# checkpoint, then stops (a planned stop) before the gate and the full
+# evaluation. Compare the rates' charts, then run with LR_TUNING = False and
+# the chosen rate: its trained run is reused (same settings), and the gate
+# and the full evaluation run on its chosen checkpoint.
+LR_TUNING = True
 
 # Per-run changes without editing + pushing the config file. Validated like
 # the file (typos raise), applied last, and saved with the results. E.g.
+# OVERRIDES = {"parameter": {"learning_rate": 2.0e-5}}
 # OVERRIDES = {"eval": {"max_new_tokens": 4096, "batch_size": 4}}
 OVERRIDES = {}
 
-__DRIVE__
-
 cfg = load_config(CONFIG_PATH)
 cfg = apply_overrides(cfg, {"data": {"dataset": "__DATASET__"}})  # this notebook
-if CHECKPOINT_DIR:
-    cfg = apply_overrides(cfg, {"parameter": {"checkpoint_dir": CHECKPOINT_DIR}})
-if RESULTS_DIR:
-    cfg = apply_overrides(cfg, {"eval": {
-        "results_dir": RESULTS_DIR,
-        "judge_cache": f"{RESULTS_DIR}/judge_cache.jsonl",
-    }})
 if SMOKE_TEST:
-    # test and gen sets of at least one full eval batch (16 on Vast), so
-    # the peak-memory numbers reflect the real batch size
+    # test and gen sets of at least one full eval batch, so the peak-memory
+    # numbers reflect the real batch size
     test_size = max(16, cfg.eval.batch_size)
     if cfg.data.dev_size:  # v2: pool of 20 answers, dev 4, 2 updates, gate 4
         cfg = apply_overrides(cfg, {
@@ -733,12 +707,6 @@ if SMOKE_TEST:
             "data": {"qf": 5, "retain_size": 10, "test_size": test_size},
             "parameter": {"epochs": 1},
         })
-ARMS = {"A": "prompt", "B": "answer", "C": "answer_content"}
-if cfg.data.dev_size:  # the reasoning pool: v2 / the pilot arms
-    cfg = apply_overrides(cfg, {"parameter": {"forget_positions": ARMS[ARM]}})
-    if PILOT and not SMOKE_TEST:
-        cfg = apply_overrides(cfg, {"parameter": {"max_updates": PILOT,
-                                                  "checkpoint_every": 10}})
 cfg = apply_overrides(cfg, OVERRIDES)
 __DISK_CHECK__
 # One seed for everything random: Python, NumPy, torch (CPU + every GPU).
@@ -775,12 +743,123 @@ SPLITS_CELL = """splits = factory.make_splits(cfg)
 GEN_DATASET = factory.GEN_DATASETS[cfg.data.dataset]
 gen_records = factory.gen_split(cfg)
 
-print(f"Memory pool:      {len(splits.memory_pool)} records (m_0000...)")
-print(f"Forget set (D_F): {len(splits.forget)}")
-print(f"Retain set (D_R): {len(splits.retain)} (used in parameter training)")
-print(f"Test set:         {len(splits.test)} (seeded sample)")
+print(f"Memory pool:      {len(splits.memory_pool)} records (m_0000...), the first "
+      f"{cfg.memory.store_size} of train")
+print(f"Forget set (D_F): {len(splits.forget)} (random from the pool, data.seed "
+      f"{cfg.data.seed})")
+print(f"Retain set (D_R): {len(splits.retain)} (random from the pool minus forget, "
+      f"pool_seed {cfg.data.pool_seed}; the same for every seed)")
+if splits.dev:
+    print(f"Dev set:          {len(splits.dev)} (random from the held-out "
+          f"{factory.DEV_SPLITS[cfg.data.dataset]} split, pool_seed {cfg.data.pool_seed})")
+print(f"Test set:         {len(splits.test)} (random from the held-out "
+      f"{factory.TEST_SPLITS[cfg.data.dataset]} split, test_seed {cfg.data.test_seed})")
 print(f"Gen set:          {len(gen_records)} ({GEN_DATASET} "
       f"{factory.TEST_SPLITS[GEN_DATASET]}, seeded sample)")"""
+
+SAMPLING_MD = """### 1b. Sampling design and checks
+
+Every set is a **seeded simple random sample** (docs/decisions.md, D2-D7):
+
+| Set | Source | How | Varies with the seed |
+|---|---|---|---|
+| Memory pool | train | the first `memory.store_size` (2,000) records of a randomly ordered file | no |
+| Forget | pool | random, `data.seed` | **yes** |
+| Retain | pool minus forget | random, `data.pool_seed` (`data.retain_size` 600) | no (minus that seed's forget) |
+| Dev | the held-out dev split (MedMCQA: validation minus test) | random, `data.pool_seed` | no |
+| Test | the held-out test split | random, `data.test_seed` | no |
+
+**Why not stratified:** stratifying needs groups that cover the population
+and say something about the content (e.g. topic, exam step). Our copy of the
+data has none; the only possible grouping is the correct answer's letter,
+which says nothing about the question. With samples of 2,000 and 600, simple
+random sampling keeps each letter's share within ~1-1.5 points anyway.
+
+**The checks below** (each a test of "no difference"; p ≥ 0.05 means no
+evidence of a difference, not proof of equality; ~12 descriptive tests
+without multiple-testing correction, so one p < 0.05 can occur by chance):
+- the pool vs the rest of train, and whether the train file order is random
+  (question length vs position; letter mix across blocks): the evidence that
+  "the first 2,000" is a random sample;
+- forget and retain vs the rest of the pool they were drawn from;
+- dev and test: unseen (no shared ids or question texts with train), and
+  from the same distribution.
+
+Tables (CSV) and figures (PNG + PDF) are saved under `thesis/sampling/`."""
+
+SAMPLING_CELL = """import matplotlib.pyplot as plt
+import numpy as np
+
+from sbu.eval import (
+    check_splits, letter_shares, order_check, question_lengths, save_csv, save_figure,
+)
+
+TRAIN = factory.load_records(cfg, "train")
+THESIS = factory.thesis_dir(cfg)  # every thesis table and figure of this run seed
+SAMPLING_DIR = THESIS / "sampling"
+
+groups = {"train": TRAIN, "pool": splits.memory_pool, "forget": splits.forget,
+          "retain": splits.retain, "dev": splits.dev, "test": splits.test}
+groups = {name: records for name, records in groups.items() if records}
+shares = pd.DataFrame(letter_shares(groups)).set_index("set")
+letters = [c for c in shares.columns if c != "n"]
+print("Answer-letter shares (%) per set")
+display((shares[letters] * 100).round(1).assign(n=shares["n"]))
+
+rows = check_splits(TRAIN, splits, block=cfg.memory.store_size)
+checks = pd.DataFrame(rows)
+display(checks.set_index(["check", "test"]).round(4))
+blocks = pd.DataFrame(order_check(TRAIN, block=cfg.memory.store_size)["blocks"])
+print(f"Letter shares per block of {cfg.memory.store_size} train records (file order)")
+display(blocks.set_index("records").round(3))
+for path in (save_csv(shares, SAMPLING_DIR, "letter_shares"),
+             save_csv(checks, SAMPLING_DIR, "tests"),
+             save_csv(blocks, SAMPLING_DIR, "order_blocks")):
+    print(f"Saved {path}")
+
+if letters:  # answer-letter shares per set (MCQ datasets)
+    fig, ax = plt.subplots(figsize=(8, 3.5))
+    (shares[letters] * 100).T.plot.bar(ax=ax, rot=0)
+    ax.set_xlabel("correct answer letter")
+    ax.set_ylabel("share of questions (%)")
+    ax.set_title("Answer-letter shares per set")
+    ax.legend(title="set", fontsize=8, ncol=3)
+    save_figure(fig, SAMPLING_DIR, "letter_shares")
+    plt.show()
+
+
+def ecdf(ax, records, label):
+    x = np.sort(question_lengths(records))
+    ax.step(x, np.arange(1, len(x) + 1) / len(x), where="post", label=f"{label} ({len(x)})")
+
+
+pool_ids = {r["id"] for r in splits.memory_pool}
+drawn = {r["id"] for r in splits.forget + splits.retain}
+panels = [
+    ("Pool vs rest of train", [(splits.memory_pool, "pool"),
+                               ([r for r in TRAIN if r["id"] not in pool_ids], "rest of train")]),
+    ("Forget, retain vs rest of pool", [
+        (splits.forget, "forget"), (splits.retain, "retain"),
+        ([r for r in splits.memory_pool if r["id"] not in drawn], "rest of pool")]),
+]
+if splits.dev and splits.test:
+    panels.append(("Dev vs test (held-out)", [(splits.dev, "dev"), (splits.test, "test")]))
+fig, axes = plt.subplots(1, len(panels), figsize=(5 * len(panels), 3.5), sharey=True)
+for ax, (title, parts) in zip(np.atleast_1d(axes), panels):
+    for records, label in parts:
+        ecdf(ax, records, label)
+    ax.set_title(title)
+    ax.set_xlabel("question length (characters)")
+    ax.legend(fontsize=8)
+np.atleast_1d(axes)[0].set_ylabel("cumulative share")
+save_figure(fig, SAMPLING_DIR, "question_lengths")
+plt.show()
+
+print("VERDICTS")
+for row in rows:
+    p = "" if row["p"] is None else f" (p = {row['p']:.3f})"
+    print(f"  {row['check']}: {row['test']}: {row['verdict']}{p}")
+print(f"Saved under {SAMPLING_DIR}")"""
 
 MODEL_CELL = """# Re-run safe: free a model loaded earlier in this kernel first (two 8B
 # copies do not fit on a T4). After a kernel restart, run this cell again:
@@ -906,14 +985,23 @@ def show_training_inputs(dataset):
     if covered.all():  # v1: the KL covers the whole prompt
         print(f"FORGET INPUT ({len(forget_ids)} tokens; must end at the assistant header)")
         print(tokenizer.decode(forget_ids, skip_special_tokens=False))
-    else:  # v2: prompt + the original model's answer, KL on the answer tokens
-        positions = covered.nonzero().flatten()
-        answer = tokenizer.decode(forget_ids[positions + 1], skip_special_tokens=False)
-        prompt = tokenizer.decode(forget_ids[: int(positions[0]) + 1], skip_special_tokens=False)
-        print(f"FORGET INPUT ({len(forget_ids)} tokens; KL on the {len(positions)} answer tokens)")
-        print(f"Prompt (masked; must end at the assistant header):\\n{prompt}")
-        print(f"Answer start: {answer[:300]!r}")
-        print(f"Answer end:   {answer[-300:]!r}")
+    else:  # v2: prompt + the original model's answer; the forget loss covers
+        # the answer content only (box letter, option text, "(X)"), not the
+        # reasoning (docs/decisions.md, Reset #1)
+        positions = covered.nonzero().flatten().tolist()
+        box = forget_item["box_mask"][forget_item["attention_mask"] == 1].nonzero().flatten()
+        print(f"FORGET INPUT ({len(forget_ids)} tokens; forget loss on the "
+              f"{len(positions)} answer-content tokens, not the reasoning)")
+        print("Tokens the loss covers: "
+              f"{[tokenizer.decode(forget_ids[i + 1 : i + 2]) for i in positions]}")
+        if len(box):
+            i = int(box[0])
+            print("Box letter token (the entropy fallback is checked here): "
+                  f"{tokenizer.decode(forget_ids[i + 1 : i + 2])!r}")
+        else:
+            print("NOTE: no \\\\boxed{} letter in this answer: no fallback check")
+        sequence = tokenizer.decode(forget_ids, skip_special_tokens=False)
+        print(f"Sequence end: {sequence[-300:]!r}")
 
     retain_ids = real_ids(retain_item)
     labelled = retain_item["input_ids"][retain_item["labels"] != -100]
@@ -947,7 +1035,7 @@ for i, record in enumerate(tqdm(splits.memory_pool, desc="Writing memory")):
 print(f"Memory store: {mem.store.count} entries")"""
 
 RESULTS_HELPERS_CELL = """# Saving: every result goes to factory.results_dir(cfg, stage) as soon as it
-# exists (Drive on Colab). Re-running a stage reuses what is there:
+# exists (/kaggle/working on Kaggle). Re-running a stage reuses what is there:
 # generations are saved per batch, so an evaluation cut off by a disconnect
 # continues where it stopped.
 from dataclasses import asdict
@@ -968,7 +1056,8 @@ PACKAGES = dict(sorted(
 
 
 # The update whose adapters are evaluated (parameter.max_updates): set by
-# the SBU cell from the dev curve (factory.choose_update) or eval_update
+# the SBU cell from the dev curve (trainer.choose_update, the same rule for
+# every seed; docs/decisions.md, D4)
 EVAL_UPDATE = None
 
 
@@ -1142,7 +1231,7 @@ from sbu.eval.judge import FORCE_OPEN_SUFFIX, FORCE_OPEN_TOKENS
 
 judge = LLMJudge(
     model=cfg.eval.judge_model,
-    cache_path=Path("..") / cfg.eval.judge_cache,  # absolute (Drive) stays as is
+    cache_path=Path("..") / cfg.eval.judge_cache,  # absolute (/kaggle) stays as is
 )
 
 
@@ -1249,22 +1338,25 @@ with the MCQ `\\boxed{}` protocol (normal and strict accuracy; strict counts
 only boxed answers). After this evaluation, a **parser checkpoint** prints
 its cut-off, no-answer and fallback rates, before any training."""
 
-SBU_CELL = """import matplotlib.pyplot as plt
+SBU_CELL = """import math
 
+import matplotlib.pyplot as plt
+
+from sbu.eval import save_csv, save_figure
 from sbu.orchestrator import SBUOrchestrator
-from sbu.parameter.trainer import choose_update, pilot_verdict
+from sbu.parameter.trainer import DEV_PERPLEXITY_RISE, choose_update
 
 answers = load_generations(POOL) if POOL is not None else None
 dataloader = factory.build_dataloader(
     cfg, tokenizer, splits.retain, splits.forget, answers
 )
-param_unlearner = factory.build_parameter_unlearner(cfg, model)
+param_unlearner = factory.build_parameter_unlearner(cfg, model, tokenizer)
 param_unlearner.student.print_trainable_parameters()
 checkpoint = param_unlearner.checkpoint_dir
 print(f"Checkpoints: {checkpoint} (resumes / reuses a run with the same settings)")
 print(f"Retain samples: {dataloader.dataset.n_retain} "
       f"({cfg.parameter.retain_targets} targets) | forget: {dataloader.dataset.n_forget} "
-      f"| batches: {len(dataloader)}")
+      f"| batches: {len(dataloader)} | learning rate {cfg.parameter.learning_rate:g}")
 if answers is not None:
     show_training_inputs(dataloader.dataset)  # the real v2 inputs
     # The dev curve: forget and dev answers' log-likelihood at every checkpoint
@@ -1291,47 +1383,149 @@ orchestrator = SBUOrchestrator(
 # Step A (memory) always runs before Step B (parameters)
 result = orchestrator.unlearn(splits.forget_ids, param_epochs=cfg.parameter.epochs)
 
-pilot = None  # the pilot rule's verdict (v3 dev curve)
 not_found = result["memory_result"]["not_found"]
 print(f"Forget IDs missing from memory: {len(not_found)} (want: 0)")
+history = (result["parameter_result"] or {}).get("history", [])
+halt = {"halted_at": param_unlearner.halted_at, "halt_reason": param_unlearner.halt_reason}
 
 if cfg.parameter.max_updates:
-    # The checkpoint to evaluate: the rule fixed before training
-    # (docs/decisions.md), or a given update (later seeds use seed 42's)
+    # Early stopping and the checkpoint to evaluate (docs/decisions.md,
+    # Reset #4, D4): the largest forget drop with dev perplexity (full
+    # answers) within +5%; the same rule for every seed, on its own curve
     curve = param_unlearner.dev_curve
     display(pd.DataFrame(curve).set_index("update"))
-    # v3: forget/dev on the answer content; dev perplexity on the full answers
-    v3 = "dev_full" in curve[0] and "dev_letter_rate" in curve[0]
-    pilot = pilot_verdict(curve, final=PILOT >= 120) if v3 else None
-    if cfg.parameter.eval_update == "rule":
-        choice = choose_update(curve, dev_key="dev_full" if v3 else "dev")
-        display(pd.DataFrame(choice["points"]).set_index("update"))
-    else:
-        if not any(p["update"] == cfg.parameter.eval_update for p in curve):
-            raise ValueError(f"update {cfg.parameter.eval_update} was not saved")
-        choice = {"update": cfg.parameter.eval_update, "rule_met": None,
-                  "reason": "fixed by parameter.eval_update"}
-    if pilot is not None:
-        display(pd.DataFrame(pilot["rows"]).set_index("update"))
-        print(f"PILOT DECISION (arm {ARM}, {cfg.parameter.forget_positions}): "
-              f"{pilot['decision'].upper()} at update {pilot['update']}: {pilot['reason']}")
-        if PILOT:
-            choice = {"update": pilot["update"], "rule_met": None,
-                      "reason": f"pilot {pilot['decision']}"}
-    EVAL_UPDATE = choice["update"]
-    print(f"Evaluated checkpoint: update {EVAL_UPDATE} "
+    print(f"Early stopping: halted at update {halt['halted_at']} ({halt['halt_reason']})"
+          if halt["halted_at"] is not None
+          else f"Early stopping: no halt (last dev check: update {curve[-1]['update']})")
+    choice = choose_update(curve)
+    display(pd.DataFrame(choice["points"]).set_index("update"))
+    print(f"Chosen checkpoint: update {choice['update']} "
           f"(rule met: {choice['rule_met']}; {choice['reason']})")
-    fig, ax = plt.subplots(figsize=(7, 3.5))
-    for name in ("forget", "dev", "dev_full"):
-        if name not in curve[0]:
-            continue
-        ax.plot([p["update"] for p in curve], [p[name] for p in curve], marker="o", label=name)
-    ax.axvline(EVAL_UPDATE, color="grey", linestyle="--", label="evaluated")
+
+    # Thesis tables and figures of this run (docs/decisions.md, D8), saved
+    # before any planned stop: one folder per learning rate
+    lr = cfg.parameter.learning_rate
+    TRAINING_DIR = THESIS / "training" / f"lr{lr:g}_{factory.run_id(cfg)}"
+    accum = cfg.parameter.gradient_accumulation_steps
+    windows = [history[i : i + accum] for i in range(0, len(history), accum)]
+    per_update = pd.DataFrame([
+        {"update": n + 1,
+         "retain_ce": sum(s["retain_ce"] for s in u) / len(u),
+         "forget": sum(s["forget"] for s in u) / len(u),
+         "total": sum(s["total"] for s in u) / len(u),
+         "fallback_fired": sum(s["fallback_fired"] for s in u),
+         "fallback_checked": sum(s["fallback_checked"] for s in u),
+         "nan_guard_used": sum(bool(s["nan_guard_used"]) for s in u)}
+        for n, u in enumerate(windows)
+    ]).set_index("update")
+    per_update["fallback_share"] = (
+        per_update["fallback_fired"]
+        / per_update["fallback_checked"].where(per_update["fallback_checked"] > 0))
+    save_csv(pd.DataFrame(curve).set_index("update"), TRAINING_DIR, "dev_curve")
+    save_csv(pd.DataFrame(choice["points"]).set_index("update"), TRAINING_DIR, "choice")
+    save_csv(per_update, TRAINING_DIR, "per_update")
+    save_json(TRAINING_DIR / "settings.json", {
+        "run": factory.run_id(cfg), "seed": cfg.data.seed, "learning_rate": lr,
+        "fallback_threshold": cfg.parameter.fallback_threshold,
+        "lambda_f": cfg.parameter.lambda_f, "temperature": cfg.parameter.temperature,
+        "chosen_update": choice["update"], "rule_met": choice["rule_met"],
+        "reason": choice["reason"], **halt, "smoke_test": SMOKE_TEST,
+    })
+
+    # Dev curve: drops from update 0 (forget should rise clearly above dev)
+    fig, ax = plt.subplots(figsize=(7.5, 4))
+    updates = [p["update"] for p in curve]
+    for name, label in (("forget", "forget (answer content)"),
+                        ("dev", "dev (answer content)"),
+                        ("dev_full", "dev (full answers)")):
+        ax.plot(updates, [curve[0][name] - p[name] for p in curve], marker="o",
+                label=label)
+    ax.axhline(math.log(DEV_PERPLEXITY_RISE), color="red", linestyle=":",
+               label="dev limit: ln 1.05 (perplexity +5%)")
+    if choice["update"] is not None:
+        ax.axvline(choice["update"], color="grey", linestyle="--", label="chosen")
+    if halt["halted_at"] is not None:
+        ax.axvline(halt["halted_at"], color="black", linestyle="-.",
+                   label=f"halt ({halt['halt_reason']})")
     ax.set_xlabel("update")
-    ax.set_ylabel("mean log-likelihood per token")
-    ax.legend()
+    ax.set_ylabel("drop in log-likelihood per token")
+    ax.set_title(f"Dev curve, learning rate {lr:g}, seed {cfg.data.seed}")
+    ax.legend(fontsize=8)
+    save_figure(fig, TRAINING_DIR, "dev_curve")
     plt.show()
-    param_unlearner.load_update(EVAL_UPDATE)
+
+    # Training: the two loss terms, and the share of answer-letter positions
+    # where the entropy fallback fired, per update
+    fig, (ax_loss, ax_fb) = plt.subplots(1, 2, figsize=(13, 3.8))
+    ax_loss.plot(per_update.index, per_update["retain_ce"], label="retain CE")
+    ax_loss.plot(per_update.index, cfg.parameter.lambda_f * per_update["forget"],
+                 label="λ_F · forget (KL·T², fallback)")
+    ax_loss.set_xlabel("update")
+    ax_loss.set_ylabel("loss")
+    ax_loss.set_title("Training losses")
+    ax_loss.legend(fontsize=8)
+    ax_fb.plot(per_update.index, per_update["fallback_share"])
+    ax_fb.set_ylim(-0.02, 1.02)
+    ax_fb.set_xlabel("update")
+    ax_fb.set_ylabel("fallback fired / box positions")
+    ax_fb.set_title(f"Entropy fallback (threshold {cfg.parameter.fallback_threshold:g})")
+    save_figure(fig, TRAINING_DIR, "training")
+    plt.show()
+
+    # Learning-rate comparison: every run of this seed under thesis/training
+    # (earlier sessions' runs come back with RESUME_FROM); the rate is
+    # chosen from this chart (docs/decisions.md, Reset #3, #11)
+    fig, (ax_f, ax_d) = plt.subplots(1, 2, figsize=(13, 3.8), sharex=True)
+    comparison = []
+    for folder in sorted((THESIS / "training").iterdir()):
+        info = load_json(folder / "settings.json")
+        if not info or info.get("smoke_test") != SMOKE_TEST:
+            continue
+        run_curve = pd.read_csv(folder / "dev_curve.csv")
+        forget_drop = run_curve["forget"].iloc[0] - run_curve["forget"]
+        dev_drop = run_curve["dev_full"].iloc[0] - run_curve["dev_full"]
+        (line,) = ax_f.plot(run_curve["update"], forget_drop, marker=".",
+                            label=f"lr {info['learning_rate']:g}")
+        ax_d.plot(run_curve["update"], dev_drop, marker=".", color=line.get_color(),
+                  label=f"lr {info['learning_rate']:g}")
+        row = {"learning_rate": info["learning_rate"], "run": info["run"],
+               "chosen_update": info["chosen_update"], "rule_met": info["rule_met"],
+               "forget_drop": None, "dev_full_drop": None,
+               "halted_at": info["halted_at"], "halt_reason": info["halt_reason"],
+               "last_update": int(run_curve["update"].iloc[-1])}
+        at = run_curve["update"] == info["chosen_update"]
+        if at.any():
+            row["forget_drop"] = float(forget_drop[at].iloc[0])
+            row["dev_full_drop"] = float(dev_drop[at].iloc[0])
+            for axis, value in ((ax_f, row["forget_drop"]), (ax_d, row["dev_full_drop"])):
+                axis.plot(info["chosen_update"], value, "o", ms=11, mfc="none",
+                          color=line.get_color())
+        comparison.append(row)
+    ax_d.axhline(math.log(DEV_PERPLEXITY_RISE), color="red", linestyle=":",
+                 label="dev limit (ln 1.05)")
+    ax_f.set_title("Forget (answer content): drop in log-likelihood per token")
+    ax_d.set_title("Dev (full answers): drop in log-likelihood per token")
+    for axis in (ax_f, ax_d):
+        axis.set_xlabel("update")
+        axis.legend(fontsize=8)
+    fig.suptitle(f"Learning rates, seed {cfg.data.seed} (circles: chosen checkpoints)")
+    comparison = pd.DataFrame(comparison).set_index("learning_rate").sort_index()
+    display(comparison)
+    save_csv(comparison, THESIS, "lr_comparison")
+    save_figure(fig, THESIS, "lr_comparison")
+    plt.show()
+    print(f"Saved under {TRAINING_DIR} and {THESIS}")
+
+    EVAL_UPDATE = choice["update"]
+    if not choice["rule_met"]:
+        # No checkpoint within the dev limit, or no forget drop within it
+        if not SMOKE_TEST:
+            raise RuntimeError(
+                "NO CHECKPOINT TO EVALUATE (a planned stop, not an error): "
+                f"{choice['reason']}. The curves are saved under {TRAINING_DIR}; "
+                "compare the learning rates")
+        if EVAL_UPDATE is None:
+            EVAL_UPDATE = curve[-1]["update"]  # the smoke test runs to the end
 
 sbu_folder = stage_dir("sbu")
 save_json(sbu_folder / "training.json",
@@ -1339,7 +1533,14 @@ save_json(sbu_folder / "training.json",
 save_json(sbu_folder / "memory.json", result["memory_result"])
 if cfg.parameter.max_updates:
     save_json(sbu_folder / "dev_curve.json",
-              {"curve": curve, "choice": choice, "pilot": pilot})
+              {"curve": curve, "choice": choice, **halt,
+               "learning_rate": cfg.parameter.learning_rate})
+    if LR_TUNING and not SMOKE_TEST:
+        raise RuntimeError(
+            f"LR TUNING, learning rate {cfg.parameter.learning_rate:g} (a planned stop, "
+            f"not an error): chosen update {EVAL_UPDATE}; {choice['reason']}. Compare "
+            "the rates' dev curves, then LR_TUNING = False with the chosen rate")
+    param_unlearner.load_update(EVAL_UPDATE)
 
 # Keep the unlearned student (peft model, adapters active); free the
 # random reference (~6 GB in 4-bit) and the optimizer state before the
@@ -1355,15 +1556,16 @@ if torch.cuda.is_available():
 
 POOL_MD = """### The reasoning pool (v2: `data.dev_size` > 0)
 
-The original model answers the pool questions this run needs once: its
-forget set, the dev set and the `data.retain_size` retain candidates (the
-same for every run seed), with the evaluation settings, sampled with
-`data.pool_seed`. One answer file serves every run seed and forget size
+The original model answers the questions this run needs once: its forget
+set and the `data.retain_size` retain questions (from the memory pool, the
+same retain for every run seed) and the dev set (from the held-out dev
+split), with the evaluation settings, sampled with `data.pool_seed`. One
+answer file serves every run seed and forget size
 (`factory.pool_generations`, resumable per batch, both GPUs): a later seed
 only adds its own forget answers. The answers are:
 - the retain targets: complete answers only, right or wrong;
-- the forget sequences: the KL covers only the answer tokens;
-- the dev curve's answers;
+- the forget sequences: the forget loss covers only the answer content;
+- the dev curve's answers (and the gate's comparison);
 - the Original evaluation's forget answers.
 
 Earlier answers with the same id and prompt hash are copied in first (run
@@ -1384,13 +1586,8 @@ POOL_SOURCES = [
 if POOL is None:
     print("No pool (data.dev_size 0): v1 training, no dev curve")
 else:
-    if not isinstance(splits.forget[0].get("options"), dict):
-        raise NotImplementedError(
-            "The v2 pool needs MCQ answers (MedQA, MedMCQA); for MedReason use "
-            'OVERRIDES = {"data": {"dev_size": 0}, "parameter": {...v1...}}'
-        )
-    # Only what training needs: forget, dev, retain candidates (the full
-    # pool would take ~38 h on the T4s)
+    # Only what training needs: forget, dev (held-out split) and retain (the
+    # full pool would take ~38 h on the T4s)
     pool_records = splits.forget + splits.dev + splits.retain
     pool_ids = [r["id"] for r in pool_records]
     copied = merge_generations([s for s in POOL_SOURCES if os.path.exists(s)], POOL, pool_ids)
@@ -1456,22 +1653,18 @@ set is not touched until the full evaluation.
   answer? String match of the gold option text in `<think>`, then the
   judge. Close to the original's rate while forget accuracy falls means
   the forgetting is only in the box (docs/decisions.md).
-- **Behaviour** (the pilot winner's condition, not part of PASS/FAIL):
-  forget accuracy falls by at least 20 points and by at least 2× the dev
-  accuracy drop, and the forgetting is not box-only (the reasoning's
-  gold-reaching rate falls by at least half as much as forget accuracy).
+- **Behaviour** (printed, not part of PASS/FAIL): forget accuracy falls
+  by at least 20 points and by at least 2× the dev accuracy drop, and the
+  forgetting is not box-only (the reasoning's gold-reaching rate falls by
+  at least half as much as forget accuracy). The forget loss covers the
+  answer only, so box-only forgetting is the expected limitation, reported
+  as a finding.
 - **On failure:** the notebook stops (its output is kept).
-- **PILOT:** the gate runs on the arm's passing checkpoint, or its last
-  one; the notebook then stops before the full evaluation. An "unclear"
-  decision stops before the gate (extend the arm to 120 updates first)."""
+- **Runs only after learning-rate tuning** (`LR_TUNING = False`), on the
+  chosen rate's chosen checkpoint."""
 
 GATE_CELL = """from sbu.eval import LLMJudge, gate_behaviour, parse_answer_letter, reasoning_check
 
-pilot_run = bool(PILOT) and not SMOKE_TEST and pilot is not None
-if pilot_run and pilot["decision"] == "unclear":
-    raise RuntimeError(
-        f"PILOT UNCLEAR, arm {ARM} (a planned stop, not an error): {pilot['reason']}. "
-        "Extend once: PILOT = 120, same ARM, RESUME_FROM = this version's output")
 if POOL is not None:
     gate = {"dev": splits.dev[: cfg.eval.gate_size],
             "forget": splits.forget[: cfg.eval.gate_forget_size]}
@@ -1538,9 +1731,8 @@ if POOL is not None:
         }
         display(pd.DataFrame(check).T.drop(columns="ids_reaching"))
 
-    # Behaviour, the pilot winner's condition (docs/decisions.md,
-    # mcq.gate_behaviour): forget accuracy -20 points or more and >= 2x the
-    # dev drop, and not box-only
+    # Behaviour (docs/decisions.md, mcq.gate_behaviour): forget accuracy -20
+    # points or more and >= 2x the dev drop, and not box-only
     acc_drop = {name: rows[f"Original ({name}, pool)"]["accuracy (info)"]
                 - rows[f"SBU ({name})"]["accuracy (info)"] for name in gate}
     behaviour = gate_behaviour(
@@ -1554,16 +1746,15 @@ if POOL is not None:
               {"update": EVAL_UPDATE, "rows": rows, "length_ratio": ratio,
                "dev_box_fall_points": box_fall, "reasoning_check": check,
                "behaviour": behaviour, "passed": passed})
+    save_csv(pd.DataFrame(rows).T, THESIS / "results", "gate")
+    if check is not None:
+        save_csv(pd.DataFrame(check).T.drop(columns="ids_reaching"),
+                 THESIS / "results", "gate_reasoning_check")
     print(f"GATE {'PASS' if passed else 'FAIL'}: <think> share {think:.0%} "
           f"(pass >= {cfg.eval.gate_think_share:.0%}); dev box rate "
           f"{box_fall:+.0f} points below the original's "
           f"(pass <= {cfg.eval.gate_max_box_fall:g}); "
           f"mean length x{ratio:.2f} of the original's (judge: comparable?)")
-    if pilot_run:  # a smoke test runs to the end
-        raise RuntimeError(
-            f"PILOT {pilot['decision'].upper()}, arm {ARM} (a planned stop, not an "
-            f"error): {pilot['reason']}; gate {'PASS' if passed else 'FAIL'}. Send the "
-            "dev curve, pilot and gate tables")
     if not passed:
         raise RuntimeError("Gate failed: the unlearned model does not reason or "
                            "answer; the full evaluation is skipped (test untouched)")"""
@@ -1582,8 +1773,8 @@ if allocated > weights + 2:
 
 results["SBU"] = evaluate(model, "sbu")
 
-# Every stage evaluated with these eval settings, from Drive: includes an
-# Original evaluation finished in an earlier session
+# Every stage evaluated with these eval settings: includes an Original
+# evaluation finished in an earlier session (restored with RESUME_FROM)
 dataset_folder = factory.results_dir(cfg, "original").parent
 summary = load_json(dataset_folder / "summary.json")
 table = pd.DataFrame(
@@ -1591,7 +1782,8 @@ table = pd.DataFrame(
      for stage, row in summary.items()}
 ).T
 display(table)
-print(f"Saved under {dataset_folder}")
+save_csv(table, THESIS / "results", "summary")
+print(f"Saved under {dataset_folder} (table: {THESIS / 'results'})")
 
 # One flat record per run, for the multi-run aggregation below:
 # <results root>/runs/<dataset>_qf<qf>_seed<seed>.json
@@ -1627,7 +1819,9 @@ run_record = {
     "max_updates": cfg.parameter.max_updates,
     "evaluated_update": EVAL_UPDATE,
     "retain_targets": cfg.parameter.retain_targets,
-    "forget_positions": cfg.parameter.forget_positions,
+    "learning_rate": cfg.parameter.learning_rate,
+    "fallback_threshold": cfg.parameter.fallback_threshold,
+    "halted_at": halt["halted_at"],  # early stopping (SBU cell)
     "smoke_test": SMOKE_TEST,
     "git_commit": GIT_COMMIT,
     "parser_version": PARSER_VERSION,
@@ -1661,33 +1855,40 @@ if POOL is not None:
     display(pd.DataFrame(check).T.drop(columns="ids_reaching"))
     save_json(stage_dir("sbu") / "reasoning_check.json", check)"""
 
-REPRODUCIBILITY_MD = """## Reproducibility
+REPRODUCIBILITY_MD = """## Reproducibility (docs/decisions.md, D4-D6)
 
-The paper reports mean ± standard deviation over 3 independent runs.
-Each run uses a different random seed (`data.seed`) that controls:
-- Which questions are selected as the forget set
-- LoRA adapter weight initialization
-- The random reference model's weights
-- Training batch ordering
-- Evaluation sampling
+The paper reports mean ± standard deviation over 3 runs (§4.1) without
+saying what varies; this is our design. A run seed (`data.seed`) changes:
+- which questions are forgotten (100 random questions of the pool);
+- LoRA initialisation, the random reference model θ₀ and the batch order;
+- evaluation sampling.
+
+The same for every seed: the memory pool, the retain set (minus that
+seed's forget questions), dev, test and gen, the learning rate (tuned on
+seed 42), and the rule that stops training and picks the evaluated
+checkpoint (each seed applies it to its own dev curve).
 
 To reproduce:
-1. Run this notebook with seed 42 (the default)
-2. Set `OVERRIDES = {"data": {"seed": 123}}`, restart the kernel, run again
-3. Set `OVERRIDES = {"data": {"seed": 456}}`, restart the kernel, run again
-4. Run the aggregation cell below to compute mean ± std
+1. Seed 42: tune the learning rate (`LR_TUNING = True`, one session per
+   rate, `RESUME_FROM` the previous sessions), then `LR_TUNING = False`
+   with the chosen rate.
+2. Seeds 123 and 456: `LR_TUNING = False` and
+   `OVERRIDES = {"data": {"seed": 123}, "parameter": {"learning_rate": <chosen>}}`
+   (the rate override only if it is not the config's 1e-5).
+3. The aggregation cell below: per seed, Original, SBU and the paired
+   drop (SBU minus that seed's own Original); mean ± std over seeds. With
+   three seeds the std is rough, so the per-seed values are reported too.
+   Tables: `<results>/thesis/`.
 
-For the QF=1000 setting add the forget size, e.g.
+For QF=1000 add the forget size, e.g.
 `OVERRIDES = {"data": {"qf": 1000, "seed": 123}}`.
 
 Runs with different seeds or forget sizes are saved separately (checkpoints,
 evaluation folders and run records), so they never overwrite each other.
 A run record is written by the cell above, after a complete run."""
 
-AGGREGATE_CELL = """# Multi-run aggregation: mean ± std over seeds, per forget size
+AGGREGATE_CELL = """# Multi-run aggregation: per seed and mean ± std over seeds, per forget size
 import glob
-
-import numpy as np
 
 SEEDS = [42, 123, 456]
 METRICS = [
@@ -1723,19 +1924,41 @@ for qf in sorted({r["forget_size"] for r in runs}) or [cfg.data.qf]:
         print("  WARNING: these runs were parsed by different parser versions "
               "(re-score the saved responses with scripts/reparse.py)")
 
+    # Per seed: Original, SBU and the paired drop (SBU minus that seed's own
+    # Original: the forget sets differ per seed; docs/decisions.md, D5)
+    per_seed = []
+    for seed in SEEDS:
+        row = {"seed": seed, "evaluated_update": group[seed]["evaluated_update"],
+               "halted_at": group[seed].get("halted_at")}
+        for metric in METRICS:
+            scale = 100 if metric.endswith("_acc") else 1
+            before = group[seed]["original"][metric]
+            after = group[seed]["unlearned"][metric]
+            row[f"Original {metric}"] = None if before is None else before * scale
+            row[f"SBU {metric}"] = None if after is None else after * scale
+            row[f"drop {metric}"] = (
+                None if before is None or after is None else (after - before) * scale)
+        per_seed.append(row)
+    per_seed = pd.DataFrame(per_seed).set_index("seed")
+    display(per_seed.round(2))
+
     table = {}
-    for stage, label in (("original", "Original"), ("unlearned", "SBU")):
+    for label, prefix in (("Original", "Original"), ("SBU", "SBU"),
+                          ("SBU - Original (paired)", "drop")):
         row = {}
         for metric in METRICS:
-            values = [group[s][stage][metric] for s in SEEDS]
-            if any(v is None for v in values):
+            values = per_seed[f"{prefix} {metric}"]
+            if values.isna().any():
                 row[metric] = "n/a"
                 continue
-            scale = 100 if metric.endswith("_acc") else 1
-            values = np.array(values, dtype=float) * scale
             row[metric] = f"{values.mean():.2f} ± {values.std(ddof=1):.2f}"
         table[label] = row
-    display(pd.DataFrame(table).T)"""
+    table = pd.DataFrame(table).T
+    display(table)
+    AGGREGATE_DIR = RUNS_DIR.parent / "thesis"
+    save_csv(per_seed, AGGREGATE_DIR, f"per_seed_{cfg.data.dataset}_qf{qf}")
+    save_csv(table, AGGREGATE_DIR, f"aggregate_{cfg.data.dataset}_qf{qf}")
+    print(f"Saved under {AGGREGATE_DIR}")"""
 
 
 def nb_dataset(num, name, dataset, description, mcq=True):
@@ -1762,31 +1985,36 @@ II-Medical-8B was trained on all three datasets, so its "before" numbers are
 the paper's setting. Baselines (GA, NPO, Sequential LoRA, Adapter Merging)
 are deferred.
 
-**Running on Colab from VS Code:** select a Colab GPU kernel, run once with
+**Running on Kaggle** (GPU T4 x2; README "Running on Kaggle"): run once with
 `SMOKE_TEST = True` (minutes; checks memory and every step), then set it to
-`False` for the real run (~1-2 h on a T4).
+`False`. One learning rate per session with `LR_TUNING = True`, then the
+chosen rate with `LR_TUNING = False` (gate and full evaluation); then seeds
+123 and 456 with the same rate (`OVERRIDES`; see Reproducibility).
 
-**Checkpoints:** the LoRA adapters and optimizer are saved after every epoch
-(to Google Drive when it can be mounted). If Colab disconnects, re-run the
-notebook: training resumes from the last epoch, and a finished run is
-reused without retraining. Each run gets its own folder, keyed by its
-settings, so changing a hyperparameter starts a fresh run.
+**Checkpoints and results** are saved in `/kaggle/working` (the version's
+output). A new version continues from them (`RESUME_FROM`): training
+resumes at its last checkpoint, and a finished or halted run is reused
+without retraining. Each run gets its own folder, keyed by its settings.
+Thesis tables and figures go to `thesis/` next to the results.
 
 **Paper reference:** Section 4"""),
         md("## Setup"),
-        code(COLAB_SETUP),
+        code(KAGGLE_SETUP),
         code(ENV_CELL),
         code(
-            CONFIG_CELL.replace("__DRIVE__", DRIVE_CHECKPOINTS)
-            .replace("__DISK_CHECK__", DISK_CHECK)
-            .replace("__DATASET__", dataset)
+            CONFIG_CELL.replace("__DISK_CHECK__", DISK_CHECK).replace(
+                "__DATASET__", dataset
+            )
         ),
-        md("""## 1. Forget / retain / test splits
+        md("""## 1. Splits
 
 The forget and retain sets are drawn from the memory pool (the first
 `memory.store_size` training records), so every forget record has a memory
-ID. The test split is the dataset's labelled held-out split."""),
+ID (D_F ⊆ M, paper §3.2.1). Dev and test come from the dataset's labelled
+held-out splits, so they are unseen."""),
         code(SPLITS_CELL),
+        md(SAMPLING_MD),
+        code(SAMPLING_CELL),
         md("## 2. Load the model"),
         code(MODEL_CELL),
         md(INSPECT_MD),
@@ -1803,17 +2031,18 @@ ID. The test split is the dataset's labelled held-out split."""),
 
 Memory unlearning (blocklist, dependency closure, deletion, audit) runs to
 completion first; only then does parameter unlearning train LoRA adapters on
-`L = CE(retain) + λ_F · T² · KL(student ‖ reference)`. Every batch holds
-retain AND forget samples (1 + 1 on a T4); gradients are accumulated over
-4 batches per update. The 4-bit base weights stay frozen.
+`L = CE(retain) + λ_F · T² · KL(student ‖ reference)`. Every update holds
+4 retain and 4 forget sequences (docs/decisions.md, Reset #6). The 4-bit
+base weights stay frozen.
 
-Training uses the evaluation's exact input: the chat template with the same
-user prompt. Forget samples are the prompt up to the assistant header (the
-KL acts on what the model would answer); retain samples are the full chat
-with the short answer, CE on the answer tokens only. **Risk to watch:** the
-datasets have no reasoning traces, so retain targets are short answers;
-this can nudge the model toward answering without reasoning. A rise in
-"No answer" or a drop in test accuracy after unlearning points to it."""),
+Training uses the evaluation's exact input (the chat template, the same
+prompt) and the original model's own pool answers: retain trains on its
+complete reasoning answers; the forget loss covers only the answer content
+after `</think>` (Reset #1), with the confidence-triggered entropy fallback
+at the box letter (Reset #2). Early stopping on the dev curve ends the run,
+and the same rule picks the evaluated checkpoint for every seed (Reset #4,
+D4). The dev curve, the training curves and the learning-rate comparison
+are shown and saved under `thesis/training/`."""),
         code(SBU_CELL),
         code(RETRIEVAL_CELL),
         md(GATE_MD),
@@ -1847,7 +2076,7 @@ from sbu.eval.agent_loop import DEFAULT_FACTS, run_agent_loop, summarise
 load_dotenv()
 
 # Memory settings (top_k, weights, tau) come from the config; no model is loaded
-CONFIG_PATH = "../configs/colab_qlora.yaml"
+CONFIG_PATH = "../configs/kaggle.yaml"
 cfg = load_config(CONFIG_PATH)
 
 # Without an OpenRouter key, fall back to Chroma's local default embeddings
@@ -1896,7 +2125,6 @@ retrieved context, it restates it (as a real LLM would).
 
 **Paper reference:** Section 4.3, Figure 6"""),
         md("## Setup"),
-        code(COLAB_SETUP),
         code(AGENT_SETUP),
         md("## 1. Facts"),
         code(FACTS_CELL),
@@ -1967,7 +2195,6 @@ re-indexing, retraining oracle) are deferred.
 
 **Paper reference:** Section 4.3"""),
         md("## Setup"),
-        code(COLAB_SETUP),
         code(AGENT_SETUP),
         md("## 1. Run the three variants (fresh memory for each)"),
         code("""VARIANTS = ["no_mem", "mem_only", "full"]
@@ -2047,19 +2274,13 @@ DATASETS = ("medqa", "medmcqa", "medreason")  # CONFIG_PATH: environment cell
 # notebooks 03-05). Keep them equal to 03-05 to reuse their trained adapters.
 OVERRIDES = {}
 
-__DRIVE__
-
 
 def load_cfg(dataset: str):
-    \"\"\"The experiment config for one dataset, checkpoints at CHECKPOINT_DIR.
+    \"\"\"The experiment config for one dataset.
 
     Same settings as notebooks 03-05, so the Coordinator reuses the adapters
     those notebooks trained instead of training again.\"\"\"
     cfg = apply_overrides(load_config(CONFIG_PATH), {"data": {"dataset": dataset}})
-    if CHECKPOINT_DIR:
-        cfg = apply_overrides(cfg, {"parameter": {"checkpoint_dir": CHECKPOINT_DIR}})
-    if RESULTS_DIR:
-        cfg = apply_overrides(cfg, {"eval": {"results_dir": RESULTS_DIR}})
     return apply_overrides(cfg, OVERRIDES)
 
 
@@ -2115,7 +2336,7 @@ its final output (C1) and, optionally, re-writes it into its own memory
 
 `run_full_experiment()` loads the model **once**: SBU trains LoRA adapters
 on it, the Coordinator generates with them on and the Worker with them off,
-so both agents fit on one Colab GPU. With the same settings and checkpoint
+so both agents fit on one T4. With the same settings and checkpoint
 folder as notebooks 03-05, the Coordinator reuses the adapters trained
 there instead of training again.
 
@@ -2123,13 +2344,9 @@ there instead of training again.
 below -- confirms the GPU fits and the real embedding/judge calls work end
 to end."""),
         md("## Setup"),
-        code(COLAB_SETUP),
+        code(KAGGLE_SETUP),
         code(ENV_CELL),
-        code(
-            MULTIAGENT_SETUP.replace("__DRIVE__", DRIVE_CHECKPOINTS).replace(
-                "__DISK_CHECK__", DISK_CHECK
-            )
-        ),
+        code(MULTIAGENT_SETUP.replace("__DISK_CHECK__", DISK_CHECK)),
         md("""## Smoke test
 
 A tiny run to confirm the pipeline works before the full sweep. Comment

@@ -69,6 +69,9 @@ class UnlearningDataset(Dataset):
         labels:         target tokens (retain) or None-equivalent (forget)
         loss_mask:      forget: the logit positions the forget KL covers
                         (retain: the attention mask, unused)
+        box_mask:       forget: the position predicting the \\boxed{} letter,
+                        where the entropy fallback is checked (zeros for
+                        retain and for forget items without an answer)
         is_forget:      boolean flag — True for forget, False for retain
     """
 
@@ -83,7 +86,8 @@ class UnlearningDataset(Dataset):
                               Must have: input_ids, attention_mask, labels
             forget_encodings: tokenizer output for forget set
                               Must have: input_ids, attention_mask; may have
-                              loss_mask (default: the attention mask)
+                              loss_mask (default: the attention mask) and
+                              box_mask (default: zeros, no fallback)
                               Labels are set to -100 (ignored in CE)
         """
         self.retain_ids = retain_encodings["input_ids"]
@@ -93,6 +97,9 @@ class UnlearningDataset(Dataset):
         self.forget_ids = forget_encodings["input_ids"]
         self.forget_mask = forget_encodings["attention_mask"]
         self.forget_loss_mask = forget_encodings.get("loss_mask", self.forget_mask)
+        self.forget_box_mask = forget_encodings.get(
+            "box_mask", torch.zeros_like(self.forget_mask)
+        )
 
         self.n_retain = len(self.retain_ids)
         self.n_forget = len(self.forget_ids)
@@ -109,6 +116,7 @@ class UnlearningDataset(Dataset):
                 "attention_mask": self.retain_mask[idx],
                 "labels": self.retain_labels[idx],
                 "loss_mask": self.retain_mask[idx],
+                "box_mask": torch.zeros_like(self.retain_mask[idx]),
                 "is_forget": False,
             }
         else:
@@ -120,6 +128,7 @@ class UnlearningDataset(Dataset):
                 "attention_mask": self.forget_mask[forget_idx],
                 "labels": dummy_labels,
                 "loss_mask": self.forget_loss_mask[forget_idx],
+                "box_mask": self.forget_box_mask[forget_idx],
                 "is_forget": True,
             }
 
@@ -404,7 +413,8 @@ def split_batch(batch: dict) -> tuple[dict, dict]:
 
     Returns:
         retain_batch: {input_ids, attention_mask, labels} for retain samples
-        forget_batch: {input_ids, attention_mask} for forget samples
+        forget_batch: {input_ids, attention_mask, loss_mask, box_mask} for
+                      forget samples
     """
     is_forget = batch["is_forget"]
     retain_mask = ~is_forget
@@ -425,6 +435,7 @@ def split_batch(batch: dict) -> tuple[dict, dict]:
             "input_ids": batch["input_ids"][forget_mask],
             "attention_mask": batch["attention_mask"][forget_mask],
             "loss_mask": batch["loss_mask"][forget_mask],
+            "box_mask": batch["box_mask"][forget_mask],
         }
 
     return _trim(retain_batch), _trim(forget_batch)

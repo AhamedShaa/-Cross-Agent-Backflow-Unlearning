@@ -5,6 +5,28 @@ saved files (`meta.json`, `metrics.json`, `summary.json`, the run record,
 the Kaggle log). Design choices behind them are in
 [decisions.md](decisions.md).
 
+> **Reset, 2026-12-16 (the user's decision): every entry below is
+> debugging, not a result.** Run 1, Run 2, the arm C attempt, Run 3
+> (arm C) and arm A all trained with learning rate 1e-4, an outlier for
+> unlearning. This repo has no record of the arm A run (UNKNOWN, please
+> fill).
+> Their entropy fallback only replaced a NaN/inf KL and never fired. Their
+> numbers are kept here as history. They are not reported, and they are
+> not used to justify any parameter. The archives (`results_archive/`,
+> tags `run1-short-retain` and `run3-armC-pilot`) stay unchanged. The
+> original model's pool and test/gen answers do not depend on training
+> and are still reused. The current design is
+> [decisions.md, "Reset 2026-12-16: current design"](decisions.md#reset-2026-12-16-current-design).
+> The next entry will be the first learning-rate tuning run under it.
+>
+> **2026-12-18:** the sampling and run design changed before that run
+> ([decisions.md, "Decisions of 2026-12-18"](decisions.md#decisions-of-2026-12-18-sampling-design-dev-source-seeds-kaggle-only)).
+> Kaggle is the only platform. Dev is now 100 random questions of MedQA's
+> held-out dev split, and retain a fixed random 600 of the pool. Every seed
+> applies the same selection rule. Each run saves its thesis tables and
+> figures. The next run needs 100 new original-model answers (the dev
+> questions, ~2 h); retain needs none.
+
 ## Run 1
 
 **MedQA, QF=100, seed 42, Kaggle. Ablation: short-answer retain targets.**
@@ -125,6 +147,8 @@ Other points:
 
 **Status:** kept as the short-retain ablation. Seeds 123 and 456 are on hold
 until retain targets v2 ([decisions.md](decisions.md#retain-targets-v1--v2)).
+**Superseded 2026-12-16:** debugging, not a result (see the reset note at
+the top).
 
 ## Run 2 (partial)
 
@@ -232,6 +256,8 @@ Mean log-likelihood per answer token under the student (full answers):
     answer tokens (B, this run's setting) or answer content (C,
     [decisions.md](decisions.md#answer-token-unlearning-v3));
   - 60 updates each, one arm per session.
+- **Superseded 2026-12-16:** debugging, not a result; the three-arm pilot
+  was replaced by the reset (note at the top).
 
 ## Pilot arm C, attempt 1 (stopped, no results)
 
@@ -386,3 +412,7 @@ In plain words: arm C damaged the box, not the knowledge.
 **Status:** arm C failed. Next in the pre-registered order (C, A, B): arm
 A (`ARM = "A"`, the same `RESUME_FROM`). No method change (the time-limit
 rule in CLAUDE.md).
+**Superseded 2026-12-16:** debugging, not a result. The reset (note at
+the top) replaced the three-arm pilot and the time-limit rule. Arm A has
+no record in this repo (UNKNOWN, please fill); arm B was not run. The forget target is now answer-only, as in arm
+C, chosen from the paper (decisions.md, Reset #1), not from this run.

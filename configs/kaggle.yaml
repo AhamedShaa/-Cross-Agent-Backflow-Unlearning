@@ -1,18 +1,21 @@
-# II-Medical-8B with QLoRA on Kaggle (GPU T4 x2). Picked automatically by
-# notebooks 03-05 and 08 when KAGGLE_KERNEL_RUN_TYPE is set (or
-# SBU_CONFIG=kaggle). All final reported results come from this config.
-# Same model, LoRA, quantization and reference as colab_qlora.yaml;
-# differences: the paths, the second T4 (evaluation generates on both,
-# eval.data_parallel, batch 8 per GPU; training puts the random reference on
-# cuda:1), and the v2 parameter pathway (docs/decisions.md):
-# - a reasoning pool: the original model's answers to the memory pool
-#   (factory.pool_generations), with a dev set of 50;
-# - retain = complete pool answers, forget KL on the answer tokens only;
+# II-Medical-8B with QLoRA on Kaggle (GPU T4 x2): the experiment's only
+# config (docs/decisions.md, D1). Picked automatically by notebooks 03-05
+# and 08 when KAGGLE_KERNEL_RUN_TYPE is set. All reported results come from
+# it. Both T4s are used: evaluation generates on both (eval.data_parallel,
+# batch 8 per GPU); training puts the random reference on cuda:1. The v2
+# parameter pathway (docs/decisions.md, "Reset 2026-12-16: current design"
+# and "Decisions of 2026-12-18"):
+# - a reasoning pool: the original model's answers to the questions a run
+#   needs (factory.pool_generations): forget, retain and dev;
+# - retain = complete pool answers of a random sample of 600; dev = 100
+#   random questions of MedQA's held-out dev split;
+# - the forget loss on the answer content only, with the confidence-triggered
+#   entropy fallback at the box letter;
 # - one sequence at a time with chunked logits;
-# - a fixed number of updates with a dev curve, and the evaluated checkpoint
-#   chosen by factory/trainer.choose_update.
-# Run 1 (v1: short retain targets) is results_archive/run1_short_retain,
-# tag run1-short-retain.
+# - learning rate tuned on dev, early stopping on the dev curve, and the
+#   evaluated checkpoint chosen by trainer.choose_update.
+# The archived runs (results_archive/, tags run1-short-retain and
+# run3-armC-pilot) are debugging, not results (docs/decisions.md).
 #
 # Disks: results, checkpoints and the judge cache go to /kaggle/working (saved
 # as the notebook version's output, ~20 GB limit). The repo, the datasets
@@ -39,25 +42,34 @@ model:
 
 reference:
   mode: "random"           # the paper's frozen, randomly initialised model θ₀
-  quantize: true           # 4-bit (~6 GB), as on Colab, so all runs are comparable
+  quantize: true           # 4-bit (~6 GB): fits next to the student on two T4s
   device: "cuda:1"         # the second T4: the student's has room for training
 
 parameter:
   lambda_f: 1.5
   temperature: 2.0
-  learning_rate: 1.0e-4    # LoRA: ~10x the usual full fine-tuning rate
-  # Training length: 375 updates (run 1's number of updates), independent of
-  # the retain size; the evaluated update is chosen on the dev curve (seed 42)
-  # and reused by later seeds: OVERRIDES = {"parameter": {"max_updates": N,
-  # "eval_update": N}}
+  # Tuned on dev over {1e-5, 2e-5, 5e-5} (docs/decisions.md, Reset #3):
+  # OVERRIDES = {"parameter": {"learning_rate": 2.0e-5}}
+  learning_rate: 1.0e-5
+  # Training length: early stopping on the dev curve (Reset #4). A dev check
+  # every checkpoint_every updates; halt after overdamage_patience checks in
+  # a row with dev perplexity (full answers) > +5%, or on a plateau: the
+  # forget drop improved by < plateau_epsilon (ln 1.02) over plateau_patience
+  # checks, once it reached ln 1.05. max_updates is a far safety cap (800 =
+  # 32 forget-set epochs of 25 updates). The evaluated update: the largest
+  # forget drop within the dev limit (trainer.choose_update), the same rule
+  # for every seed (docs/decisions.md, D4)
   epochs: 1
-  max_updates: 375
-  eval_update: "rule"
+  max_updates: 800
+  overdamage_patience: 2
+  plateau_patience: 5
+  plateau_epsilon: 0.0198026273  # ln 1.02
   retain_targets: "reasoning"  # complete pool answers (v1: "short")
-  # Forget KL on the answer content only (v3, answer-token unlearning):
-  # the box letter and the chosen option's text after </think> ("answer":
-  # every answer token, v2, Run 2: not selective)
-  forget_positions: "answer_content"
+  # The forget loss covers the answer content only (Reset #1): the \boxed{}
+  # letter, the chosen option's text and "(X)" after </think>. At the box
+  # letter, the entropy over A-D replaces the KL when the top option's
+  # probability (softmax over A-D) is above fallback_threshold (Reset #2)
+  fallback_threshold: 0.5
   # One update = 4 retain + 4 forget sequences (paper: mixed mini-batches,
   # §3.2.2), each run alone (micro_batch_size 1) with chunked logits
   batch_size: 8
@@ -66,7 +78,7 @@ parameter:
   micro_batch_size: 1
   loss_chunk: 256          # forget peak 2.1 GB vs 3.6 GB at 1024 (measured at 8B widths)
   max_length: 4608         # prompt + answer: the longest pool answers are ~4.45k
-  entropy_fallback: true
+  nan_guard: true          # a NaN/inf forget loss becomes the entropy (crash guard)
   gradient_checkpointing: true
   # Adapters + optimizer saved every checkpoint_every updates; an interrupted
   # run resumes and a finished one is reused. Each checkpoint also records the
@@ -74,7 +86,7 @@ parameter:
   # version's output; a new version continues from it (README, "Running on
   # Kaggle").
   checkpoint_dir: "/kaggle/working/sbu_checkpoints"
-  checkpoint_every: 60
+  checkpoint_every: 10     # the dev check interval (Reset #4)
 
 lora:
   r: 16                    # raise to 32/64 if forget accuracy does not drop enough
@@ -112,11 +124,14 @@ data:
   dataset: "medqa"         # each notebook sets its own dataset
   data_dir: "data"         # in the repo, cloned to /kaggle/temp
   qf: 100                  # forget-set size (paper: 100 and 1000)
-  # Pool records answered as retain candidates (complete answers train):
-  # the same records for every run seed (pool_seed order minus the forget
-  # set). The full pool would take ~38 h to answer (docs/decisions.md)
+  # Retain: a simple random sample of 600 pool records (the first 600 of
+  # the pool_seed order minus the forget set), the same for every run seed;
+  # 600 matches the training budget (docs/decisions.md, D2, D6, D7).
+  # Complete pool answers train
   retain_size: 600
-  dev_size: 50             # pool records held out for the dev curve and the gate
+  # Dev: 100 random records of the held-out dev split, unseen like test;
+  # the dev curve, early stopping and the gate (docs/decisions.md, D3)
+  dev_size: 100
   pool_seed: 42            # picks the dev set and samples the pool answers
   test_size: 200           # reasoning evaluation is slow: ~300 questions per evaluation
   seed: 42                 # one seed drives the split, LoRA init, the random

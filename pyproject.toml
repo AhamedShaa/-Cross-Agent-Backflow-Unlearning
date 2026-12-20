@@ -26,6 +26,7 @@ dependencies = [
     "safetensors==0.4.5",
     "tqdm==4.66.5",
     "scikit-learn==1.5.2",  # MIA AUC (sbu/eval/mia.py)
+    "scipy>=1.11",  # sampling checks: χ², KS, Spearman (sbu/eval/sampling.py)
     "peft>=0.13.0",
     "bitsandbytes>=0.43.0",
 ]

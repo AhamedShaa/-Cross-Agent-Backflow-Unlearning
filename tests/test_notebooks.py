@@ -3,6 +3,8 @@
 import importlib.util
 from pathlib import Path
 
+import pytest
+
 from sbu import factory
 from sbu.config import config_from_dict
 from tests.test_data import TinyTokenizer
@@ -62,7 +64,7 @@ def test_inspect_cell_waits_for_the_pool_under_v2(monkeypatch, capsys):
     # The SBU cell shows the real v2 inputs with the same function
     answers = {
         "r0": {"response": " <think> so </think> \\boxed{y}", "cut_off": False},
-        "f0": {"response": " <think> long", "cut_off": True},
+        "f0": {"response": " <think> long", "cut_off": True, "forced": "A}</Answer>"},
     }
     monkeypatch.undo()
     v2 = config_from_dict(
@@ -73,7 +75,9 @@ def test_inspect_cell_waits_for_the_pool_under_v2(monkeypatch, capsys):
     )
     namespace["show_training_inputs"](loader.dataset)
     out = capsys.readouterr().out
-    assert "KL on the 2 answer tokens" in out and "RETAIN LABELS" in out
+    # The forget loss on the answer content only: the forced box letter
+    assert "forget loss on the 1 answer-content tokens" in out
+    assert "Box letter token" in out and "RETAIN LABELS" in out
 
 
 def test_inspect_cell_shows_the_v1_inputs(capsys):
@@ -95,3 +99,68 @@ def test_kaggle_requirements_assert_torch_instead_of_installing_it():
         encoding="utf-8"
     )
     assert "requirements-kaggle.txt" in setup and "check_asserted" in setup
+
+
+def test_sampling_cell_shows_and_saves_the_checks(tmp_path, capsys):
+    # Section 1b on a toy MedQA: every check runs and the thesis files exist
+    import json
+    import random
+
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import pandas as pd
+
+    from tests.test_config import _write_dataset
+
+    _write_dataset(tmp_path, "medqa", {"train": 300, "test": 40, "dev": 40})
+    rng = random.Random(0)
+    for split in ("train", "test", "dev"):
+        path = tmp_path / "medqa" / f"{split}.jsonl"
+        lines = path.read_text(encoding="utf-8").splitlines()
+        records = [json.loads(line) for line in lines]
+        for r in records:
+            r["answer_idx"] = rng.choice("ABCD")
+            r["question"] += " x" * rng.randint(0, 40)
+        path.write_text("\n".join(json.dumps(r) for r in records) + "\n", "utf-8")
+    cfg = config_from_dict(
+        {
+            "data": {
+                "data_dir": str(tmp_path),
+                "qf": 10,
+                "dev_size": 20,
+                "retain_size": 40,
+                "test_size": 20,
+            },
+            "memory": {"store_size": 100},
+            "eval": {"results_dir": str(tmp_path / "results")},
+        }
+    )
+    namespace = {
+        "cfg": cfg,
+        "factory": factory,
+        "splits": factory.make_splits(cfg),
+        "pd": pd,
+        "display": lambda *args: None,
+    }
+    exec(generate_notebooks.SAMPLING_CELL, namespace)
+    out = capsys.readouterr().out
+    assert "VERDICTS" in out and "pool vs rest of train" in out
+    assert (
+        "dev unseen (no overlap with train): shared ids / shared question texts: no overlap"
+        in out
+    )
+    folder = factory.thesis_dir(cfg) / "sampling"
+    names = {p.name for p in folder.iterdir()}
+    for stem in ("letter_shares", "question_lengths"):
+        assert {f"{stem}.png", f"{stem}.pdf"} <= names
+    assert {"letter_shares.csv", "tests.csv", "order_blocks.csv"} <= names
+
+
+def test_outside_kaggle_only_the_smoke_config_runs(monkeypatch):
+    import os
+
+    monkeypatch.delenv("SBU_CONFIG", raising=False)
+    namespace = {"os": os, "IN_KAGGLE": False}
+    with pytest.raises(RuntimeError, match="Run this notebook on Kaggle"):
+        exec(generate_notebooks.ENV_CELL, namespace)

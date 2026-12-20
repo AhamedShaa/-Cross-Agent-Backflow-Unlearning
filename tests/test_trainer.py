@@ -8,12 +8,12 @@ from transformers import Qwen2Config, Qwen2ForCausalLM
 
 from sbu.parameter.data import UnlearningDataset, create_dataloader, split_batch
 from sbu.parameter.lora_utils import default_lora_config
-from sbu.parameter.losses import forget_loss_kl, retain_loss
+from sbu.parameter.losses import combined_loss, forget_loss_kl, retain_loss
 from sbu.parameter.trainer import (
     ParameterUnlearner,
     choose_update,
     log_line,
-    pilot_verdict,
+    should_halt,
 )
 from sbu.session import SessionTimeUp
 
@@ -120,8 +120,9 @@ def test_reference_matches_student_dtype():
 
 
 def test_learning_rate_default_and_override():
-    assert _unlearner().optimizer.param_groups[0]["lr"] == 1e-4
-    assert _unlearner(learning_rate=1e-5).optimizer.param_groups[0]["lr"] == 1e-5
+    # 1e-5: the low end of the tuning grid (docs/decisions.md, Reset #3)
+    assert _unlearner().optimizer.param_groups[0]["lr"] == 1e-5
+    assert _unlearner(learning_rate=2e-5).optimizer.param_groups[0]["lr"] == 2e-5
 
 
 def test_invalid_reference_mode_rejected():
@@ -585,12 +586,66 @@ def test_chunked_sequence_losses_equal_the_full_logit_losses():
         ce = unlearner._retain_sequence_loss(
             *_row(retain, ("input_ids", "attention_mask", "labels"))
         )
-        kl, fell_back = unlearner._forget_sequence_loss(
+        kl, guard_used, fired, checked = unlearner._forget_sequence_loss(
             *_row(forget, ("input_ids", "attention_mask", "loss_mask"))
         )
     torch.testing.assert_close(ce, expected_ce)
     torch.testing.assert_close(kl, expected_kl)
-    assert not fell_back
+    assert not guard_used and (fired, checked) == (0, 0)
+
+
+LETTERS = [1, 2, 3, 4]  # toy token ids of the options A-D
+
+
+@pytest.mark.parametrize("threshold, fires", [(0.0, True), (1.0, False)])
+def test_chunked_forget_loss_with_the_fallback_equals_combined_loss(threshold, fires):
+    # Threshold 0: the top option (>= 0.25) always exceeds it, the fallback
+    # fires; threshold 1: never exceeded (strict >), the KL stays
+    unlearner = _v2_unlearner(
+        micro_batch_size=1,
+        loss_chunk=3,
+        letter_ids=LETTERS,
+        fallback_threshold=threshold,
+    )
+    forget = _answer_dataset()[5]
+    box = torch.zeros_like(forget["loss_mask"])
+    box[9] = 1  # a position inside the loss mask (4 ... 10)
+    with torch.no_grad():
+        args = {k: forget[k][None] for k in ("input_ids", "attention_mask")}
+        _, info = combined_loss(
+            None,
+            None,
+            unlearner.student(**args).logits,
+            unlearner.reference(**args).logits,
+            temperature=2.0,
+            forget_attention_mask=forget["loss_mask"][None],
+            forget_box_mask=box[None],
+            letter_ids=LETTERS,
+            fallback_threshold=threshold,
+        )
+        loss, guard_used, fired, checked = unlearner._forget_sequence_loss(
+            *_row(forget, ("input_ids", "attention_mask", "loss_mask")), box[None]
+        )
+    assert loss.item() == pytest.approx(info["forget"], rel=1e-5)
+    assert (fired, checked) == (int(fires), 1)
+    assert (info["fallback_fired"], info["fallback_checked"]) == (int(fires), 1)
+    assert not guard_used
+
+
+def test_train_step_logs_the_fallback_per_batch():
+    ds = _answer_dataset()
+    ds.forget_box_mask = torch.zeros_like(ds.forget_loss_mask)
+    ds.forget_box_mask[:, 9] = 1
+    loader = create_dataloader(ds, batch_size=8, forget_per_batch=4)
+    batch = next(iter(loader))
+    always = _v2_unlearner(micro_batch_size=1, letter_ids=LETTERS, fallback_threshold=0)
+    losses = always.train_step(batch)
+    assert (losses["fallback_fired"], losses["fallback_checked"]) == (4, 4)
+    assert losses["nan_guard_used"] is False
+    # The whole-batch path counts the same positions
+    whole = _v2_unlearner(letter_ids=LETTERS, fallback_threshold=0)
+    losses = whole.train_step(batch)
+    assert (losses["fallback_fired"], losses["fallback_checked"]) == (4, 4)
 
 
 def _v2_batch():
@@ -694,48 +749,216 @@ def test_fixed_updates_resume_mid_run(tmp_path):
         torch.testing.assert_close(param, expected[name])
 
 
+def _curve(forget, dev_full, updates=None, dev=None):
+    """Dev-curve points from log-likelihoods (update 0 first)."""
+    updates = updates or [10 * i for i in range(len(forget))]
+    dev = dev or dev_full
+    return [
+        {"update": u, "forget": f, "dev": d, "dev_full": df}
+        for u, f, d, df in zip(updates, forget, dev, dev_full, strict=True)
+    ]
+
+
 @pytest.mark.parametrize(
-    "forget, dev, chosen, met",
+    "forget, dev_full, chosen, met",
     [
-        # Forget drops 1.0 in total; 90% is first reached at update 120
-        ([-1.0, -1.5, -1.95, -2.0], [-0.5, -0.51, -0.52, -0.6], 120, True),
-        # At 120 dev perplexity is up ~8% (> 5%); at 180 only 2%
-        ([-1.0, -1.5, -1.95, -2.0], [-0.5, -0.51, -0.58, -0.52], 180, True),
-        # The dev condition is never met: largest forget drop - dev drop
-        # (0.4, 0.45, 0.0 at updates 60, 120, 180)
-        ([-1.0, -1.5, -1.95, -2.0], [-0.5, -0.6, -1.0, -1.5], 120, False),
+        # Dev within +5% everywhere: the largest forget drop (update 30)
+        ([-1.0, -1.5, -1.9, -2.0], [-0.5, -0.51, -0.52, -0.53], 30, True),
+        # Update 30 has dev perplexity x1.08 (> 5%): the best of the rest
+        ([-1.0, -1.5, -1.9, -2.0], [-0.5, -0.51, -0.52, -0.58], 20, True),
+        # Equal forget drops: the earliest
+        ([-1.0, -1.5, -1.5, -1.2], [-0.5, -0.5, -0.5, -0.5], 10, True),
+        # No checkpoint keeps dev within +5%: nothing to evaluate
+        ([-1.0, -1.5, -1.9, -2.0], [-0.5, -0.6, -0.7, -0.8], None, False),
     ],
 )
-def test_choose_update(forget, dev, chosen, met):
-    curve = [
-        {"update": u, "forget": f, "dev": d}
-        for u, f, d in zip((0, 60, 120, 180), forget, dev, strict=True)
-    ]
-    choice = choose_update(curve)
+def test_choose_update(forget, dev_full, chosen, met):
+    choice = choose_update(_curve(forget, dev_full))
     assert (choice["update"], choice["rule_met"]) == (chosen, met)
     assert len(choice["points"]) == 3
 
 
+def test_choose_update_selects_on_the_full_answers_not_the_content():
+    # The dev content drops 0.2 (x1.22) but the full answers only 0.01
+    curve = _curve([-1.0, -2.0], [-0.5, -0.51], dev=[-0.3, -0.5])
+    assert choose_update(curve)["update"] == 10
+
+
 def test_choose_update_flags_no_forgetting():
-    curve = [
-        {"update": 0, "forget": -1.0, "dev": -0.5},
-        {"update": 60, "forget": -0.9, "dev": -0.5},
-    ]
-    choice = choose_update(curve)
-    assert not choice["rule_met"] and "never dropped" in choice["reason"]
+    choice = choose_update(_curve([-1.0, -0.9], [-0.5, -0.5]))
+    assert choice["update"] == 10 and not choice["rule_met"]
+    assert "never dropped" in choice["reason"]
 
 
-def test_choose_update_names_both_conditions_when_the_rule_fails():
-    # Update 60 keeps dev within x1.05 but has only half the forget drop;
-    # update 120 has the whole drop but dev x1.11: neither has both
-    curve = [
-        {"update": 0, "forget": -0.30, "dev": -0.34},
-        {"update": 60, "forget": -0.34, "dev": -0.375},
-        {"update": 120, "forget": -0.39, "dev": -0.425},
-    ]
-    choice = choose_update(curve)
-    assert not choice["rule_met"]
-    assert "no update had both >= 90% of the forget drop" in choice["reason"]
+def test_choose_update_needs_update_0_and_dev_full():
+    with pytest.raises(ValueError, match="update 0"):
+        choose_update(_curve([-1.0, -2.0], [-0.5, -0.5], updates=[10, 20]))
+    with pytest.raises(ValueError, match="dev_full"):
+        choose_update([{"update": 0, "forget": -1.0}, {"update": 10, "forget": -2.0}])
+
+
+# ln 1.05 = 0.0488: the dev limit; ln 1.02 = 0.0198: the plateau's epsilon
+@pytest.mark.parametrize(
+    "dev_full, halt",
+    [
+        ([-1.0, -1.06, -1.06], "over-damage"),  # 2 checks in a row over the limit
+        ([-1.0, -1.01, -1.06], None),  # only the last one
+        ([-1.0, -1.06, -1.01, -1.06], None),  # not consecutive
+        ([-1.0, -1.04, -1.04], None),  # within the limit (x1.04)
+    ],
+)
+def test_overdamage_halt(dev_full, halt):
+    forget = [-1.0 - 0.1 * i for i in range(len(dev_full))]
+    curve = _curve(forget, dev_full)
+    assert should_halt(curve, overdamage_patience=2) == halt
+    assert should_halt(curve) is None  # patience 0: off
+
+
+def _plateau(forget_drops, dev_full_last=-1.0):
+    forget = [-1.0 - d for d in forget_drops]
+    dev_full = [-1.0] * (len(forget) - 1) + [dev_full_last]
+    return _curve(forget, dev_full)
+
+
+@pytest.mark.parametrize(
+    "drops, dev_full_last, halt",
+    [
+        # Best of the last 5 (0.31) beats the best before (0.30) by 0.01
+        ([0, 0.1, 0.2, 0.3, 0.305, 0.31, 0.31, 0.31, 0.31], -1.0, "plateau"),
+        # ... by 0.03 >= ln 1.02: still progressing
+        ([0, 0.1, 0.2, 0.3, 0.305, 0.31, 0.31, 0.31, 0.33], -1.0, None),
+        # Flat, but the forget drop never reached ln 1.05: not engaged
+        ([0, 0.01, 0.02, 0.03, 0.03, 0.03, 0.03, 0.03, 0.03], -1.0, None),
+        # A plateau, but dev is over its limit at the latest check
+        ([0, 0.1, 0.2, 0.3, 0.305, 0.31, 0.31, 0.31, 0.31], -1.06, None),
+        # Too few checks for a window of 5 plus one before it
+        ([0, 0.3, 0.3, 0.3, 0.3], -1.0, None),
+    ],
+)
+def test_plateau_halt(drops, dev_full_last, halt):
+    curve = _plateau(drops, dev_full_last)
+    assert should_halt(curve, plateau_patience=5) == halt
+
+
+def test_plateau_epsilon_is_a_strict_bound():
+    # Improvement exactly 0.25 (binary-exact): not below epsilon 0.25
+    curve = _plateau([0, 0.5, 0.75])
+    assert should_halt(curve, plateau_patience=1, plateau_epsilon=0.25) is None
+    assert should_halt(curve, plateau_patience=1, plateau_epsilon=0.2501) == "plateau"
+
+
+def _fake_answer_stats(dev_full_per_check, forget_per_check=None):
+    """answer_stats for the dev curve, two sets per check (forget, then dev):
+    dev_full as given per check; the forget log-likelihood as given (default
+    a constant -1.0)."""
+    calls = []
+
+    def stats(encoding):
+        check = min(len(calls) // 2, len(dev_full_per_check) - 1)
+        is_forget = len(calls) % 2 == 0
+        calls.append(1)
+        ll = forget_per_check[check] if forget_per_check and is_forget else -1.0
+        return {"ll": ll, "ll_full": dev_full_per_check[check]}
+
+    return stats
+
+
+def test_only_the_adapters_the_rule_could_pick_are_kept(tmp_path):
+    # docs/decisions.md, D10: after each dev check only the best admissible
+    # update so far and the latest one keep their adapters (Kaggle's output
+    # disk is 20 GB; ~175 MB per copy on II-Medical-8B)
+    def loader():
+        return create_dataloader(
+            _answer_dataset(), batch_size=8, forget_per_batch=4, num_batches=6
+        )
+
+    # forget drops 0, .2, .5, .4, .9, 1.0, .6; dev_full drops 0, .01, .02,
+    # .02, .10 (over ln 1.05 = .049: never admissible), .03, .03
+    forget = [-1.0, -1.2, -1.5, -1.4, -1.9, -2.0, -1.6]
+    dev_full = [-1.0, -1.01, -1.02, -1.02, -1.10, -1.03, -1.03]
+
+    def unlearner():
+        u = _v2_unlearner(
+            micro_batch_size=1, checkpoint_dir=tmp_path, checkpoint_every=1
+        )
+        u.dev_sets = _dev_sets(_answer_dataset())
+        u.answer_stats = _fake_answer_stats(dev_full, forget)
+        return u
+
+    first = unlearner()
+    kept = []
+    prune = first._prune_updates
+
+    def recording():
+        prune()
+        kept.append(
+            sorted(int(f.name.split("_")[1]) for f in tmp_path.glob("update_*"))
+        )
+
+    first._prune_updates = recording
+    first.unlearn(loader(), epochs=1)
+    # Best so far: 1, 2, 2, 2 (4 is over the dev limit), 5, 5; plus the latest
+    assert kept == [[0], [1], [2], [2, 3], [2, 4], [5], [5, 6]]
+    # A finished run's re-run picks the kept best and can load it; the
+    # latest (the smoke test's fallback) is there too
+    again = unlearner()
+    again.unlearn(loader(), epochs=1)
+    assert choose_update(again.dev_curve)["update"] == 5
+    again.load_update(5)
+    again.load_update(6)
+
+
+def test_a_halted_run_stops_and_is_never_trained_further(tmp_path, monkeypatch):
+    def loader():
+        return create_dataloader(
+            _answer_dataset(), batch_size=8, forget_per_batch=4, num_batches=6
+        )
+
+    def unlearner():
+        u = _v2_unlearner(
+            micro_batch_size=1,
+            checkpoint_dir=tmp_path,
+            checkpoint_every=1,
+            overdamage_patience=2,
+        )
+        u.dev_sets = _dev_sets(_answer_dataset())
+        u.answer_stats = _fake_answer_stats([-1.0, -1.1, -1.2, -1.3])
+        return u
+
+    first = unlearner()
+    history = first.unlearn(loader(), epochs=1)
+    # dev perplexity > +5% at updates 1 and 2: halted at 2 of 6
+    assert len(history) == 2
+    assert (first.halted_at, first.halt_reason) == (2, "over-damage")
+    again = unlearner()
+    calls = _count_steps(again)
+    assert len(again.unlearn(loader(), epochs=1)) == 2 and calls == []
+    assert (again.halted_at, again.halt_reason) == (2, "over-damage")
+    assert [p["update"] for p in again.dev_curve] == [0, 1, 2]
+
+
+def test_a_finished_runs_rerun_loads_its_dev_curve(tmp_path):
+    def loader():
+        return create_dataloader(
+            _answer_dataset(), batch_size=8, forget_per_batch=4, num_batches=3
+        )
+
+    ds = _answer_dataset()
+    first = _v2_unlearner(
+        micro_batch_size=1, checkpoint_dir=tmp_path, checkpoint_every=1
+    )
+    first.dev_sets = _dev_sets(ds)
+    first.unlearn(loader(), epochs=1)
+    again = _v2_unlearner(
+        micro_batch_size=1, checkpoint_dir=tmp_path, checkpoint_every=1
+    )
+    again.dev_sets = _dev_sets(ds)
+    calls = _count_steps(again)
+    again.unlearn(loader(), epochs=1)
+    # Nothing trained, but the curve is there for choose_update
+    assert calls == [] and again.dev_curve == first.dev_curve
+    assert [p["update"] for p in again.dev_curve] == [0, 1, 2, 3]
+    assert again.halted_at is None
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a CUDA GPU")
@@ -775,15 +998,17 @@ def test_log_line_averages_every_column_over_the_same_steps():
             "retain_ce": ce,
             "forget": kl,
             "lambda_f": 1.5,
-            "entropy_fallback_used": fb,
+            "fallback_fired": fired,
+            "fallback_checked": 2,
+            "nan_guard_used": guard,
         }
-        for ce, kl, fb in ((1.0, 10.0, False), (0.5, 2.0, True))
+        for ce, kl, fired, guard in ((1.0, 10.0, 1, False), (0.5, 2.0, 0, True))
     ]
     line = log_line(20, steps)
     assert "Step 20 (mean of last 2)" in line
     # mean CE 0.75, mean KL·T² 6.0, λ_F·Forget 9.0, Loss 9.75 = 0.75 + 9.0
     assert "Loss: 9.7500 | CE: 0.7500 | Forget (KL·T²): 6.0000" in line
-    assert "λ_F·Forget: 9.0000 | Fallback: 1/2" in line
+    assert "λ_F·Forget: 9.0000 | Fallback fired: 1/4 (25%) | NaN guard: 1/2" in line
 
 
 def test_answer_stats_measure_content_full_answers_and_the_box_letter():
@@ -805,6 +1030,8 @@ def test_answer_stats_measure_content_full_answers_and_the_box_letter():
     stats = unlearner.answer_stats(encoding)
     assert stats["ll"] < 0 and stats["ll_full"] < 0 and stats["ll"] != stats["ll_full"]
     assert 0 <= stats["letter_rate"] <= 1 and 0 < stats["letter_mass"] <= 1
+    # The top option probability over the letters, what the fallback checks
+    assert 1 / len(set(letters)) <= stats["letter_conf"] <= 1
     # Without the v3 masks: only "ll" (the v2 dev curve)
     plain = unlearner.answer_stats(
         {
@@ -816,56 +1043,9 @@ def test_answer_stats_measure_content_full_answers_and_the_box_letter():
     assert set(plain) == {"ll"} and plain["ll"] == pytest.approx(stats["ll_full"])
 
 
-def _pilot_point(update, forget, dev, dev_full, letter_rate):
-    return {
-        "update": update,
-        "forget": forget,
-        "dev": dev,
-        "dev_full": dev_full,
-        "dev_letter_rate": letter_rate,
-    }
-
-
-@pytest.mark.parametrize(
-    "point, decision, final_decision",
-    [
-        # forget drop 1.0 >= ln 2 and >= 2 x dev drop 0.3; dev full +3%;
-        # letter rate down 2 points
-        (_pilot_point(60, -1.1, -0.4, -0.33, 0.98), "pass", "pass"),
-        # dev within limits, forget drop 0.5 < ln 2: extend once, then fail
-        (_pilot_point(60, -0.6, -0.1, -0.30, 1.0), "unclear", "fail"),
-        # dev drop 0.6 >= 0.5 x forget drop 1.0: not selective
-        (_pilot_point(60, -1.1, -0.7, -0.30, 1.0), "fail", "fail"),
-        # dev perplexity x1.11 on the full answers
-        (_pilot_point(60, -1.1, -0.1, -0.40, 1.0), "fail", "fail"),
-        # dev letter rate down 6 points
-        (_pilot_point(60, -1.1, -0.1, -0.30, 0.94), "fail", "fail"),
-    ],
-)
-def test_pilot_decision(point, decision, final_decision):
-    start = _pilot_point(0, -0.1, -0.1, -0.30, 1.0)
-    verdict = pilot_verdict([start, point])
-    assert verdict["decision"] == decision
-    assert verdict["passed"] is (decision == "pass")
-    assert verdict["update"] == 60  # passing, else the last checkpoint
-    assert pilot_verdict([start, point], final=True)["decision"] == final_decision
-
-
-def test_pilot_passes_on_its_earliest_passing_checkpoint():
-    start = _pilot_point(0, -0.1, -0.1, -0.30, 1.0)
-    curve = [
-        start,
-        _pilot_point(10, -0.3, -0.1, -0.30, 1.0),
-        _pilot_point(20, -1.0, -0.2, -0.31, 1.0),  # passes
-        _pilot_point(30, -1.2, -1.0, -0.50, 0.8),  # fails later
-    ]
-    verdict = pilot_verdict(curve)
-    assert (verdict["decision"], verdict["update"]) == ("pass", 20)
-
-
-def test_a_finished_pilot_continues_to_the_full_length(tmp_path):
-    # Pilot: 3 updates, finished. Full run, same settings: 6 updates, which
-    # must continue at update 4 and end where a straight 6-update run ends
+def test_a_shorter_finished_run_continues_to_the_full_length(tmp_path):
+    # A run of 3 updates, finished. The same settings with 6 updates must
+    # continue at update 4 and end where a straight 6-update run ends
     def loader(n):
         return create_dataloader(
             _answer_dataset(), batch_size=8, forget_per_batch=4, num_batches=n
@@ -873,8 +1053,8 @@ def test_a_finished_pilot_continues_to_the_full_length(tmp_path):
 
     straight = _v2_unlearner(micro_batch_size=1)
     straight.unlearn(loader(6), epochs=1)
-    pilot = _v2_unlearner(micro_batch_size=1, checkpoint_dir=tmp_path)
-    assert len(pilot.unlearn(loader(3), epochs=1)) == 3
+    short = _v2_unlearner(micro_batch_size=1, checkpoint_dir=tmp_path)
+    assert len(short.unlearn(loader(3), epochs=1)) == 3
     full = _v2_unlearner(micro_batch_size=1, checkpoint_dir=tmp_path)
     calls = _count_steps(full)
     assert len(full.unlearn(loader(6), epochs=1)) == 6 and len(calls) == 3
@@ -901,23 +1081,3 @@ def test_answer_stats_letter_log_likelihood_is_the_box_letter_token():
     }
     stats = _v2_unlearner(micro_batch_size=1).answer_stats(encoding)
     assert stats["letter_ll"] == pytest.approx(stats["ll"], abs=1e-4)
-
-
-@pytest.mark.parametrize(
-    "point, decision, final_decision",
-    [
-        # forget drop 0.2 < 0.35 = ln 2 / 2: dev drop 0.15 >= 0.5 x 0.2 does
-        # not fail it (both too small to judge): unclear, then fail
-        (_pilot_point(60, -0.3, -0.25, -0.30, 1.0), "unclear", "fail"),
-        # ... but dev perplexity > +5% still fails it
-        (_pilot_point(60, -0.3, -0.25, -0.40, 1.0), "fail", "fail"),
-        # forget drop 0.4 >= 0.35: the ratio test applies (dev 0.25 >= 0.2)
-        (_pilot_point(60, -0.5, -0.35, -0.30, 1.0), "fail", "fail"),
-        # forget drop 0.4 >= 0.35, dev 0.1 < 0.2: within limits, below ln 2
-        (_pilot_point(60, -0.5, -0.2, -0.30, 1.0), "unclear", "fail"),
-    ],
-)
-def test_pilot_ratio_fail_test_starts_at_half_of_ln2(point, decision, final_decision):
-    start = _pilot_point(0, -0.1, -0.1, -0.30, 1.0)
-    assert pilot_verdict([start, point])["decision"] == decision
-    assert pilot_verdict([start, point], final=True)["decision"] == final_decision

@@ -326,10 +326,12 @@ def reasoning_check(records: list[dict], responses: list[str], judge) -> dict:
     }
 
 
-# The pilot winner's behaviour condition (docs/decisions.md, fixed before
-# any run): forget accuracy falls by >= 20 points and >= 2x the dev
-# accuracy drop, and the forgetting is not box-only (the reasoning's
-# gold-reaching rate falls by at least half as much as forget accuracy)
+# The behaviour condition printed at the gate (docs/decisions.md, fixed
+# before any run; not part of PASS/FAIL): forget accuracy falls by >= 20
+# points and >= 2x the dev accuracy drop, and the forgetting is not
+# box-only (the reasoning's gold-reaching rate falls by at least half as
+# much as forget accuracy). With the answer-only forget target box-only
+# forgetting is the expected limitation (Reset #1), reported as a finding
 BEHAVIOUR_MIN_FORGET_DROP = 0.20
 BEHAVIOUR_DEV_RATIO = 2.0
 BOX_ONLY_SHARE = 0.5
