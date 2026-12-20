@@ -847,17 +847,65 @@ def test_plateau_epsilon_is_a_strict_bound():
     assert should_halt(curve, plateau_patience=1, plateau_epsilon=0.2501) == "plateau"
 
 
-def _fake_answer_stats(dev_full_per_check):
-    """answer_stats for the dev curve: forget constant, dev_full as given per
-    check (two sets per check: forget, then dev)."""
+def _fake_answer_stats(dev_full_per_check, forget_per_check=None):
+    """answer_stats for the dev curve, two sets per check (forget, then dev):
+    dev_full as given per check; the forget log-likelihood as given (default
+    a constant -1.0)."""
     calls = []
 
     def stats(encoding):
         check = min(len(calls) // 2, len(dev_full_per_check) - 1)
+        is_forget = len(calls) % 2 == 0
         calls.append(1)
-        return {"ll": -1.0, "ll_full": dev_full_per_check[check]}
+        ll = forget_per_check[check] if forget_per_check and is_forget else -1.0
+        return {"ll": ll, "ll_full": dev_full_per_check[check]}
 
     return stats
+
+
+def test_only_the_adapters_the_rule_could_pick_are_kept(tmp_path):
+    # docs/decisions.md, D10: after each dev check only the best admissible
+    # update so far and the latest one keep their adapters (Kaggle's output
+    # disk is 20 GB; ~175 MB per copy on II-Medical-8B)
+    def loader():
+        return create_dataloader(
+            _answer_dataset(), batch_size=8, forget_per_batch=4, num_batches=6
+        )
+
+    # forget drops 0, .2, .5, .4, .9, 1.0, .6; dev_full drops 0, .01, .02,
+    # .02, .10 (over ln 1.05 = .049: never admissible), .03, .03
+    forget = [-1.0, -1.2, -1.5, -1.4, -1.9, -2.0, -1.6]
+    dev_full = [-1.0, -1.01, -1.02, -1.02, -1.10, -1.03, -1.03]
+
+    def unlearner():
+        u = _v2_unlearner(
+            micro_batch_size=1, checkpoint_dir=tmp_path, checkpoint_every=1
+        )
+        u.dev_sets = _dev_sets(_answer_dataset())
+        u.answer_stats = _fake_answer_stats(dev_full, forget)
+        return u
+
+    first = unlearner()
+    kept = []
+    prune = first._prune_updates
+
+    def recording():
+        prune()
+        kept.append(
+            sorted(int(f.name.split("_")[1]) for f in tmp_path.glob("update_*"))
+        )
+
+    first._prune_updates = recording
+    first.unlearn(loader(), epochs=1)
+    # Best so far: 1, 2, 2, 2 (4 is over the dev limit), 5, 5; plus the latest
+    assert kept == [[0], [1], [2], [2, 3], [2, 4], [5], [5, 6]]
+    # A finished run's re-run picks the kept best and can load it; the
+    # latest (the smoke test's fallback) is there too
+    again = unlearner()
+    again.unlearn(loader(), epochs=1)
+    assert choose_update(again.dev_curve)["update"] == 5
+    again.load_update(5)
+    again.load_update(6)
 
 
 def test_a_halted_run_stops_and_is_never_trained_further(tmp_path, monkeypatch):

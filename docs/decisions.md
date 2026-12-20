@@ -887,7 +887,9 @@ on the answer content, `dev_full` on the full dev answers.
 - **What:**
   - a dev check every 10 updates (`checkpoint_every` 10): the forget and
     dev log-likelihoods, forward passes only, no generation; each check
-    keeps its adapters (`update_NNNN/`);
+    keeps its adapters (`update_NNNN/`; since 2026-12-20 only the copies
+    the rule could still choose:
+    [D10](#d10-keep-only-the-adapter-copies-the-selection-rule-could-still-choose));
   - **over-damage halt** (`overdamage_patience` 2): the `dev_full` drop is
     above ln 1.05 (dev perplexity more than +5%) at 2 consecutive checks;
   - **plateau halt** (`plateau_patience` 5, `plateau_epsilon` ln 1.02):
@@ -1236,3 +1238,62 @@ so.
 - **Status:** decided by the user, 2026-12-18; implemented the same day
   (`sbu/eval/sampling.py`, notebook section 1b; numbers in
   [pool_check.md](pool_check.md)).
+
+## Decisions of 2026-12-20: adapter copies, the code workflow
+Taken with the user on 2026-12-20 and written here before any code change.
+
+### D10. Keep only the adapter copies the selection rule could still choose
+- **In simple words:** every 10 updates the dev check saves a snapshot of
+  the trained adapters (`update_NNNN/`). The selection rule
+  ([Reset #4](#4-budget-and-stopping-automatic)) later evaluates one of
+  them. Kaggle's output disk is small, so only two snapshots are kept: the
+  best one so far (the "current champion") and the newest one.
+- **What:** after each dev check, `trainer.ParameterUnlearner._prune_updates`
+  deletes every `update_NNNN/` folder except two:
+  - the best admissible update so far, i.e. `choose_update`'s current
+    pick: the largest forget drop with a `dev_full` drop of at most
+    ln 1.05, ties to the earliest;
+  - the latest check: a resumed run and the smoke test's fallback use it.
+
+  The resume checkpoint `last/` (adapters and optimizer) is unchanged. Only
+  curves with `dev_full` are pruned; every curve from `factory.dev_sets`
+  has it.
+- **Why (measured, Run 3 Kaggle log):**
+  - the adapters have 43,646,976 trainable parameters, ~175 MB per copy in
+    fp32;
+  - `/kaggle/working`, the saved output, is a 20 GB filesystem
+    (`/dev/loop2 20G`).
+
+  With a copy every 10 updates, one learning rate keeps ~26 copies
+  (~4.5 GB) at 250 updates, and ~81 copies (~14 GB) at the 800-update cap.
+  Three rates plus the restored earlier output (~1.4 GB at Run 3's start)
+  can fill the disk mid-run. With pruning, a run keeps at most two copies
+  (~350 MB) plus `last/` (~0.5 GB).
+- **Exact: it changes no result.** The rule picks the largest forget drop
+  among the admissible checks. Later checks only add candidates, and a past
+  check's admissibility never changes. A copy that is not the best so far
+  can therefore never become the final pick.
+- **Stated limitation:** checkpoints other than the chosen one cannot be
+  evaluated later; for example, an accuracy-at-every-check figure would
+  need them. The dev curve (CSV and JSON) keeps every measured number.
+- **Paper:** checkpoints are not specified; our choice.
+- **Status:** explained to and approved by the user, 2026-12-20.
+
+### D11. Code reaches Kaggle through a reviewed pull request
+- **What:** every change goes branch → pull request → CI green (lint and
+  tests on Linux) → merge with "Create a merge commit". Squash and rebase
+  merges rewrite commit hashes, so they are not used. Kaggle clones
+  `main`, and every result records the commit it ran on (`git_commit` in
+  `meta.json`).
+- **Why:** `main` must always work, because a broken `main` wastes Kaggle
+  GPU hours. The pull request runs CI before the code reaches `main` and
+  leaves a record of each change. For a one-person project, committing
+  straight to `main` would also be common; the user chose pull requests.
+- **Status:** decided by the user, 2026-12-20.
+
+### Timing correction (Run 3 Kaggle log)
+On the same hardware, 10 updates plus one dev check took ~1,374 s, i.e.
+~137 s per update with checks. Speed depends on the hardware, not on the
+learning rate, so this timing still holds. At the field-anchored length of
+125–250 updates, one learning rate therefore needs ~5–10 h of training.
+The earlier estimate of 3–6.5 h (93 s per update) was too low.

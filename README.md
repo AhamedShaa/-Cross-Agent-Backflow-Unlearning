@@ -161,8 +161,11 @@ numbers to estimate a full run.
 
 `factory.check_disk_space(cfg)` checks both before every run and stops
 with the numbers if space is short. `df` may report the whole disk for `/kaggle/working`,
-not the 20 GB output limit: keep `du -sh /kaggle/working` well below 20 GB
-(one finished run: ~0.5 GB checkpoint plus its generations).
+not the 20 GB output limit (a real 20 GB disk in Run 3's log): keep
+`du -sh /kaggle/working` well below 20 GB. One run keeps ~0.9 GB: `last/`
+(adapters + optimizer, ~0.5 GB) and at most two update snapshots of ~175 MB
+(the best so far and the latest; `docs/decisions.md`, D10), plus its
+generations.
 
 **One-time setup**
 1. Kaggle → Create → New Notebook. File → Import Notebook → upload
@@ -194,7 +197,10 @@ the datasets the notebook needs into the repo's `data/`.
 2. Seed 42, learning-rate tuning: `LR_TUNING = True`, one version per rate
    in {1e-5, 2e-5, 5e-5} (`OVERRIDES = {"parameter": {"learning_rate":
    2.0e-5}}`), each with `RESUME_FROM` the previous one. Each version
-   trains with early stopping, saves its dev curve and stops. The third
+   trains with early stopping, saves its dev curve and stops. Training
+   takes ~137 s per update with the dev checks (measured in Run 3's
+   log), so ~5-10 h per rate at 125-250 updates: a rate may need two
+   versions. The third
    shows all three rates in `thesis/lr_comparison.png`: choose the rate
    from it (`docs/decisions.md`, Reset #11).
 3. Seed 42, `LR_TUNING = False` with the chosen rate: the trained run is

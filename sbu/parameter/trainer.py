@@ -51,9 +51,10 @@ over the sequences of the batch: Alg. 1 lines 11-12, 1/|B| Σ_x.
 
 Dev curve: with dev_sets ({name: encoding with loss_mask}, e.g. the forget
 and dev answers), every checkpoint (and update 0) records the mean
-per-token log-likelihood of each set under the student and keeps that
+per-token log-likelihood of each set under the student and saves that
 update's adapters (update_NNNN/), so choose_update can pick one without
-retraining. Early stopping (docs/decisions.md, Reset #4): after every dev
+retraining. Only the copies the rule could still pick are kept
+(_prune_updates; docs/decisions.md, D10): the best so far and the latest. Early stopping (docs/decisions.md, Reset #4): after every dev
 check, should_halt may end the run (over-damage or plateau); a halted run
 is never trained further, and max_updates is only a safety cap.
 
@@ -806,6 +807,26 @@ class ParameterUnlearner:
             path = self.checkpoint_dir / DEV_CURVE
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(json.dumps(self.dev_curve, indent=2), encoding="utf-8")
+            self._prune_updates()
+
+    def _prune_updates(self) -> None:
+        """
+        Delete the saved update adapters choose_update can no longer pick
+        (docs/decisions.md, D10): keep the best admissible update so far and
+        the latest one (a resumed run and the smoke test's fallback use it).
+        A copy that is not the best so far can never become the pick: later
+        checks only add candidates. Curves without dev_full (no selection
+        rule) keep every copy.
+        """
+        if len(self.dev_curve) < 2 or any("dev_full" not in p for p in self.dev_curve):
+            return
+        keep = {max(p["update"] for p in self.dev_curve)}
+        best = choose_update(self.dev_curve)["update"]
+        if best is not None:
+            keep.add(best)
+        for folder in self.checkpoint_dir.glob("update_*"):
+            if int(folder.name.split("_")[1]) not in keep:
+                shutil.rmtree(folder)
 
     def load_update(self, update: int) -> None:
         """Load the adapters saved at `update` (dev curve checkpoints)."""
