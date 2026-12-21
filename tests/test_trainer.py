@@ -8,8 +8,14 @@ from transformers import Qwen2Config, Qwen2ForCausalLM
 
 from sbu.parameter.data import UnlearningDataset, create_dataloader, split_batch
 from sbu.parameter.lora_utils import default_lora_config
-from sbu.parameter.losses import combined_loss, forget_loss_kl, retain_loss
+from sbu.parameter.losses import (
+    combined_loss,
+    forget_loss_entropy,
+    forget_loss_kl,
+    retain_loss,
+)
 from sbu.parameter.trainer import (
+    NanGuardFired,
     ParameterUnlearner,
     choose_update,
     log_line,
@@ -632,6 +638,98 @@ def test_chunked_forget_loss_with_the_fallback_equals_combined_loss(threshold, f
     assert not guard_used
 
 
+def _box_only(item, position=9):
+    """item with answer content = the box letter only (Run 4: 28 of 100)."""
+    only = torch.zeros_like(item["loss_mask"])
+    only[position] = 1
+    return {**item, "loss_mask": only}, only
+
+
+def test_a_box_only_answer_whose_box_fires_gets_only_the_option_entropy():
+    # docs/decisions.md, D12 (Run 4's bug): with the box as the only content
+    # token and the fallback firing there, no KL position is left. That
+    # group adds 0 (it was a mean over nothing: NaN, and the NaN guard fired)
+    unlearner = _v2_unlearner(
+        micro_batch_size=1, loss_chunk=3, letter_ids=LETTERS, fallback_threshold=0.0
+    )
+    forget, box = _box_only(_answer_dataset()[5])
+    with torch.no_grad():
+        args = {k: forget[k][None] for k in ("input_ids", "attention_mask")}
+        logits = unlearner.student(**args).logits
+        expected = forget_loss_entropy(logits[:, 9:10, LETTERS])
+        _, info = combined_loss(
+            None,
+            None,
+            logits,
+            unlearner.reference(**args).logits,
+            temperature=2.0,
+            forget_attention_mask=box[None],
+            forget_box_mask=box[None],
+            letter_ids=LETTERS,
+            fallback_threshold=0.0,
+        )
+        loss, guard_used, fired, checked = unlearner._forget_sequence_loss(
+            *_row(forget, ("input_ids", "attention_mask", "loss_mask")), box[None]
+        )
+    assert torch.isfinite(loss) and not guard_used
+    assert (fired, checked) == (1, 1)
+    assert loss.item() == pytest.approx(expected.item(), rel=1e-5)
+    assert loss.item() == pytest.approx(info["forget"], rel=1e-5)
+
+
+def test_box_only_forget_rows_train_without_the_nan_guard():
+    ds = _answer_dataset()
+    ds.forget_loss_mask = torch.zeros_like(ds.forget_loss_mask)
+    ds.forget_loss_mask[:, 9] = 1
+    ds.forget_box_mask = ds.forget_loss_mask.clone()
+    batch = next(iter(create_dataloader(ds, batch_size=8, forget_per_batch=4)))
+    unlearner = _v2_unlearner(
+        micro_batch_size=1, letter_ids=LETTERS, fallback_threshold=0
+    )
+    losses = unlearner.train_step(batch)
+    assert (losses["fallback_fired"], losses["fallback_checked"]) == (4, 4)
+    assert losses["nan_guard_used"] is False
+    assert all(
+        torch.isfinite(p.grad).all()
+        for p in unlearner.student.parameters()
+        if p.grad is not None
+    )
+
+
+def test_a_nan_guard_firing_stops_the_run_at_the_next_dev_check(tmp_path):
+    # docs/decisions.md, D14: the checkpoint and the dev curve are saved
+    # first; a resumed run with a guarded update stops too
+    def loader():
+        return create_dataloader(
+            _answer_dataset(), batch_size=8, forget_per_batch=4, num_batches=6
+        )
+
+    def unlearner():
+        u = _v2_unlearner(
+            micro_batch_size=1, checkpoint_dir=tmp_path, checkpoint_every=2
+        )
+        u.dev_sets = _dev_sets(_answer_dataset())
+        u.answer_stats = _fake_answer_stats([-1.0])
+        return u
+
+    first = unlearner()
+    step, calls = first.train_step, []
+
+    def guarded_at_update_3(batch):
+        losses = step(batch)
+        calls.append(1)
+        return {**losses, "nan_guard_used": len(calls) == 3}
+
+    first.train_step = guarded_at_update_3
+    with pytest.raises(NanGuardFired, match=r"1 update\(s\) \(\[3\]\)"):
+        first.unlearn(loader(), epochs=1)
+    curve = json.loads((tmp_path / "dev_curve.json").read_text())
+    assert [p["update"] for p in curve] == [0, 2, 4]  # saved up to the check
+    assert (tmp_path / "last").exists()
+    with pytest.raises(NanGuardFired):
+        unlearner().unlearn(loader(), epochs=1)
+
+
 def test_train_step_logs_the_fallback_per_batch():
     ds = _answer_dataset()
     ds.forget_box_mask = torch.zeros_like(ds.forget_loss_mask)
@@ -1007,7 +1105,7 @@ def test_log_line_averages_every_column_over_the_same_steps():
     line = log_line(20, steps)
     assert "Step 20 (mean of last 2)" in line
     # mean CE 0.75, mean KL·T² 6.0, λ_F·Forget 9.0, Loss 9.75 = 0.75 + 9.0
-    assert "Loss: 9.7500 | CE: 0.7500 | Forget (KL·T²): 6.0000" in line
+    assert "Loss: 9.7500 | CE: 0.7500 | Forget loss: 6.0000" in line
     assert "λ_F·Forget: 9.0000 | Fallback fired: 1/4 (25%) | NaN guard: 1/2" in line
 
 

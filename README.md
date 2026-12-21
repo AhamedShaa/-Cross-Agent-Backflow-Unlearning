@@ -198,9 +198,11 @@ the datasets the notebook needs into the repo's `data/`.
    in {1e-5, 2e-5, 5e-5} (`OVERRIDES = {"parameter": {"learning_rate":
    2.0e-5}}`), each with `RESUME_FROM` the previous one. Each version
    trains with early stopping, saves its dev curve and stops. Training
-   takes ~137 s per update with the dev checks (measured in Run 3's
+   takes ~147 s per update with the dev checks (measured in Run 4's
    log), so ~5-10 h per rate at 125-250 updates: a rate may need two
-   versions. The third
+   versions. Every Step line must show `NaN guard: 0/10`; if the guard
+   fires, the run stops at the next dev check (`docs/decisions.md`, D14).
+   The third
    shows all three rates in `thesis/lr_comparison.png`: choose the rate
    from it (`docs/decisions.md`, Reset #11).
 3. Seed 42, `LR_TUNING = False` with the chosen rate: the trained run is
@@ -277,9 +279,14 @@ the datasets the notebook needs into the repo's `data/`.
    "/kaggle/input/notebooks/<user>/sbu-04-medmcqa",
    "/kaggle/input/notebooks/<user>/sbu-05-medreason"]`.
 
-**Download the results**: the version's Output tab → Download, or
-`kaggle kernels output <user>/<notebook-slug> -p ./kaggle_backup`. What a
-run leaves behind, under `sbu_results/` and `sbu_checkpoints/`:
+**Download the thesis files**: `thesis_export.zip` at the top of the
+version's Output holds every `thesis/` folder below (CSV tables, PNG + PDF
+figures) and nothing else: one download of a few MB, without checkpoints
+or generations. The notebook rewrites it after every cell that saves
+thesis files. **Download everything**: the version's Output tab →
+Download, or `kaggle kernels output <user>/<notebook-slug> -p
+./kaggle_backup`. What a run leaves behind, under `sbu_results/` and
+`sbu_checkpoints/`:
 
 | Artifact | Where |
 |---|---|

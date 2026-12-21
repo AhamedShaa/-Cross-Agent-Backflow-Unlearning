@@ -111,6 +111,12 @@ DEV_PERPLEXITY_RISE = 1.05
 PLATEAU_FROM_FORGET_DROP = math.log(1.05)
 
 
+class NanGuardFired(RuntimeError):
+    """The NaN guard replaced a forget loss: the loss is no longer the
+    documented design, so training stops at the dev check after it
+    (docs/decisions.md, D14). Everything up to that check is saved."""
+
+
 def update_dir(checkpoint_dir: str | Path, update: int) -> Path:
     """The adapters saved at one update (dev curve checkpoints)."""
     return Path(checkpoint_dir) / f"update_{update:04d}"
@@ -121,9 +127,9 @@ def log_line(step: int, steps: list[dict]) -> str:
     The training-log line at `step`, every column the mean over the same
     steps (the last log_every, one optimizer update each here): Loss = CE + λ_F·Forget, CE = retain cross-entropy
     (mean per answer token, then over the step's retain sequences), Forget
-    = KL(student ‖ reference) at temperature T, already x T² (mean per
-    KL position, then over the step's forget sequences), λ_F·Forget = its
-    weighted share of the loss. Fallback fired: f/c = answer-letter
+    loss = (T²·KL at the content positions + -H over A-D at the fired box
+    positions) / the content positions, then the mean over the step's
+    forget sequences, λ_F·Forget = its weighted share of the loss. Fallback fired: f/c = answer-letter
     positions where the entropy fallback replaced the KL, of those checked
     (summed over the steps). NaN guard: steps whose forget loss was not
     finite and was replaced by the entropy.
@@ -141,7 +147,7 @@ def log_line(step: int, steps: list[dict]) -> str:
     return (
         f"  Step {step} (mean of last {n}) | "
         f"Loss: {mean('total'):.4f} | CE: {mean('retain_ce'):.4f} | "
-        f"Forget (KL·T²): {mean('forget'):.4f} | "
+        f"Forget loss: {mean('forget'):.4f} | "
         f"λ_F·Forget: {lambda_f * mean('forget'):.4f} | "
         f"Fallback fired: {fired}/{checked}{share} | NaN guard: {guards}/{n}"
     )
@@ -541,6 +547,11 @@ class ParameterUnlearner:
         return body(input_ids=ids, attention_mask=mask).last_hidden_state[0]
 
     def _chunks(self, positions: torch.Tensor) -> list[torch.Tensor]:
+        """Memory-sized chunks of `positions`; none for no positions, so a
+        sum over the chunks is 0 there (torch.split would give one empty
+        chunk, whose mean is NaN: docs/decisions.md, D12)."""
+        if not len(positions):
+            return []
         return list(torch.split(positions, self.loss_chunk))
 
     def _retain_sequence_loss(self, ids, mask, labels) -> torch.Tensor:
@@ -809,6 +820,22 @@ class ParameterUnlearner:
             path.write_text(json.dumps(self.dev_curve, indent=2), encoding="utf-8")
             self._prune_updates()
 
+    @staticmethod
+    def _stop_if_nan_guard(history: list[dict]) -> None:
+        """Raise NanGuardFired if any trained update used the NaN guard
+        (docs/decisions.md, D14). Called right after each dev check, so
+        the checkpoint and the dev curve are saved first; on a resumed run
+        the restored updates count too."""
+        fired = [i + 1 for i, s in enumerate(history) if s.get("nan_guard_used")]
+        if fired:
+            raise NanGuardFired(
+                f"NaN GUARD FIRED at {len(fired)} update(s) ({fired[:10]}"
+                f"{' ...' if len(fired) > 10 else ''}): a forget loss was not "
+                "finite, so the loss is not the documented design. Training "
+                "stopped (docs/decisions.md, D14); everything up to this dev "
+                "check is saved. Send the Step lines before re-running."
+            )
+
     def _prune_updates(self) -> None:
         """
         Delete the saved update adapters choose_update can no longer pick
@@ -960,6 +987,7 @@ class ParameterUnlearner:
         global_step = len(history)
         save_every = self.checkpoint_every * self.gradient_accumulation_steps
         self._dev_check(len(history) // self.gradient_accumulation_steps)
+        self._stop_if_nan_guard(history)
         if self._halted():
             return history
 
@@ -983,6 +1011,7 @@ class ParameterUnlearner:
                         self._dev_check(
                             len(history) // self.gradient_accumulation_steps
                         )
+                        self._stop_if_nan_guard(history)
                         if self._halted():
                             return history
                         if time_up():
@@ -1005,6 +1034,7 @@ class ParameterUnlearner:
                 self._dev_check(
                     math.ceil(len(history) / self.gradient_accumulation_steps)
                 )
+                self._stop_if_nan_guard(history)
                 if epoch + 1 < epochs and self._halted():
                     return history
                 if time_up() and epoch + 1 < epochs:

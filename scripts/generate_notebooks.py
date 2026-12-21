@@ -4,6 +4,8 @@ from pathlib import Path
 
 import nbformat as nbf
 
+from sbu.factory import DEV_SPLITS, GEN_DATASETS, TEST_SPLITS
+
 NB_DIR = Path(__file__).parent.parent / "notebooks"
 NB_DIR.mkdir(exist_ok=True)
 
@@ -757,17 +759,41 @@ print(f"Test set:         {len(splits.test)} (random from the held-out "
 print(f"Gen set:          {len(gen_records)} ({GEN_DATASET} "
       f"{factory.TEST_SPLITS[GEN_DATASET]}, seeded sample)")"""
 
-SAMPLING_MD = """### 1b. Sampling design and checks
+DATASET_NAMES = {"medqa": "MedQA", "medmcqa": "MedMCQA", "medreason": "MedReason"}
+
+
+def sampling_md(dataset):
+    """Section 1b's text with this dataset's own sources, from the same
+    split constants the code uses (sbu.factory), so the two cannot differ."""
+    name = DATASET_NAMES[dataset]
+    test_split, dev_split = TEST_SPLITS[dataset], DEV_SPLITS[dataset]
+    test = f"{name} `{test_split}` split" if test_split else "none"
+    if dev_split is None:
+        dev = "none: no held-out dev split, so v2 stops in the splits cell"
+    elif dev_split == test_split:
+        dev = (
+            f"{name} `{dev_split}` split minus the test sample (its only "
+            "labelled held-out split)"
+        )
+    else:
+        dev = f"{name} `{dev_split}` split"
+    gen_dataset = GEN_DATASETS[dataset]
+    gen = (
+        f"{DATASET_NAMES[gen_dataset]} `{TEST_SPLITS[gen_dataset]}` split "
+        "(another dataset)"
+    )
+    return f"""### 1b. Sampling design and checks
 
 Every set is a **seeded simple random sample** (docs/decisions.md, D2-D7):
 
 | Set | Source | How | Varies with the seed |
 |---|---|---|---|
-| Memory pool | train | the first `memory.store_size` (2,000) records of a randomly ordered file | no |
+| Memory pool | {name} `train` split | the first `memory.store_size` (2,000) records of a randomly ordered file | no |
 | Forget | pool | random, `data.seed` | **yes** |
 | Retain | pool minus forget | random, `data.pool_seed` (`data.retain_size` 600) | no (minus that seed's forget) |
-| Dev | the held-out dev split (MedMCQA: validation minus test) | random, `data.pool_seed` | no |
-| Test | the held-out test split | random, `data.test_seed` | no |
+| Dev | {dev} | random, `data.pool_seed` | no |
+| Test | {test} | random, `data.test_seed` | no |
+| Gen | {gen} | random, `data.test_seed` | no |
 
 **Why not stratified:** stratifying needs groups that cover the population
 and say something about the content (e.g. topic, exam step). Our copy of the
@@ -783,9 +809,11 @@ without multiple-testing correction, so one p < 0.05 can occur by chance):
   "the first 2,000" is a random sample;
 - forget and retain vs the rest of the pool they were drawn from;
 - dev and test: unseen (no shared ids or question texts with train), and
-  from the same distribution.
+  from the same distribution. Gen comes from another dataset, so it is
+  unseen by construction.
 
 Tables (CSV) and figures (PNG + PDF) are saved under `thesis/sampling/`."""
+
 
 SAMPLING_CELL = """import matplotlib.pyplot as plt
 import numpy as np
@@ -859,7 +887,8 @@ print("VERDICTS")
 for row in rows:
     p = "" if row["p"] is None else f" (p = {row['p']:.3f})"
     print(f"  {row['check']}: {row['test']}: {row['verdict']}{p}")
-print(f"Saved under {SAMPLING_DIR}")"""
+print(f"Saved under {SAMPLING_DIR}")
+print(f"Thesis files (one download): {factory.export_thesis(cfg)}")"""
 
 MODEL_CELL = """# Re-run safe: free a model loaded earlier in this kernel first (two 8B
 # copies do not fit on a T4). After a kernel restart, run this cell again:
@@ -1344,6 +1373,7 @@ import matplotlib.pyplot as plt
 
 from sbu.eval import save_csv, save_figure
 from sbu.orchestrator import SBUOrchestrator
+from sbu.parameter.losses import FORGET_LOSS_VERSION
 from sbu.parameter.trainer import DEV_PERPLEXITY_RISE, choose_update
 
 answers = load_generations(POOL) if POOL is not None else None
@@ -1430,6 +1460,7 @@ if cfg.parameter.max_updates:
         "lambda_f": cfg.parameter.lambda_f, "temperature": cfg.parameter.temperature,
         "chosen_update": choice["update"], "rule_met": choice["rule_met"],
         "reason": choice["reason"], **halt, "smoke_test": SMOKE_TEST,
+        "forget_loss_version": FORGET_LOSS_VERSION,
     })
 
     # Dev curve: drops from update 0 (forget should rise clearly above dev)
@@ -1476,10 +1507,13 @@ if cfg.parameter.max_updates:
     # (earlier sessions' runs come back with RESUME_FROM); the rate is
     # chosen from this chart (docs/decisions.md, Reset #3, #11)
     fig, (ax_f, ax_d) = plt.subplots(1, 2, figsize=(13, 3.8), sharex=True)
-    comparison = []
+    comparison, left_out = [], []
     for folder in sorted((THESIS / "training").iterdir()):
         info = load_json(folder / "settings.json")
         if not info or info.get("smoke_test") != SMOKE_TEST:
+            continue
+        if info.get("forget_loss_version") != FORGET_LOSS_VERSION:
+            left_out.append(folder.name)  # an older forget loss: invalid (D13)
             continue
         run_curve = pd.read_csv(folder / "dev_curve.csv")
         forget_drop = run_curve["forget"].iloc[0] - run_curve["forget"]
@@ -1509,12 +1543,16 @@ if cfg.parameter.max_updates:
         axis.set_xlabel("update")
         axis.legend(fontsize=8)
     fig.suptitle(f"Learning rates, seed {cfg.data.seed} (circles: chosen checkpoints)")
+    if left_out:
+        print(f"Left out of the comparison (forget-loss version not "
+              f"{FORGET_LOSS_VERSION}; docs/decisions.md, D13): {', '.join(left_out)}")
     comparison = pd.DataFrame(comparison).set_index("learning_rate").sort_index()
     display(comparison)
     save_csv(comparison, THESIS, "lr_comparison")
     save_figure(fig, THESIS, "lr_comparison")
     plt.show()
     print(f"Saved under {TRAINING_DIR} and {THESIS}")
+    print(f"Thesis files (one download): {factory.export_thesis(cfg)}")
 
     EVAL_UPDATE = choice["update"]
     if not choice["rule_met"]:
@@ -1755,6 +1793,7 @@ if POOL is not None:
           f"{box_fall:+.0f} points below the original's "
           f"(pass <= {cfg.eval.gate_max_box_fall:g}); "
           f"mean length x{ratio:.2f} of the original's (judge: comparable?)")
+    print(f"Thesis files (one download): {factory.export_thesis(cfg)}")
     if not passed:
         raise RuntimeError("Gate failed: the unlearned model does not reason or "
                            "answer; the full evaluation is skipped (test untouched)")"""
@@ -1784,6 +1823,7 @@ table = pd.DataFrame(
 display(table)
 save_csv(table, THESIS / "results", "summary")
 print(f"Saved under {dataset_folder} (table: {THESIS / 'results'})")
+print(f"Thesis files (one download): {factory.export_thesis(cfg)}")
 
 # One flat record per run, for the multi-run aggregation below:
 # <results root>/runs/<dataset>_qf<qf>_seed<seed>.json
@@ -1958,7 +1998,8 @@ for qf in sorted({r["forget_size"] for r in runs}) or [cfg.data.qf]:
     AGGREGATE_DIR = RUNS_DIR.parent / "thesis"
     save_csv(per_seed, AGGREGATE_DIR, f"per_seed_{cfg.data.dataset}_qf{qf}")
     save_csv(table, AGGREGATE_DIR, f"aggregate_{cfg.data.dataset}_qf{qf}")
-    print(f"Saved under {AGGREGATE_DIR}")"""
+    print(f"Saved under {AGGREGATE_DIR}")
+print(f"Thesis files (one download): {factory.export_thesis(cfg)}")"""
 
 
 def nb_dataset(num, name, dataset, description, mcq=True):
@@ -2013,7 +2054,7 @@ The forget and retain sets are drawn from the memory pool (the first
 ID (D_F ⊆ M, paper §3.2.1). Dev and test come from the dataset's labelled
 held-out splits, so they are unseen."""),
         code(SPLITS_CELL),
-        md(SAMPLING_MD),
+        md(sampling_md(dataset)),
         code(SAMPLING_CELL),
         md("## 2. Load the model"),
         code(MODEL_CELL),

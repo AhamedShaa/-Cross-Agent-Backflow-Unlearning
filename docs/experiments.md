@@ -416,3 +416,85 @@ rule in CLAUDE.md).
 the top) replaced the three-arm pilot and the time-limit rule. Arm A has
 no record in this repo (UNKNOWN, please fill); arm B was not run. The forget target is now answer-only, as in arm
 C, chosen from the paper (decisions.md, Reset #1), not from this run.
+
+## Run 4
+
+**Learning-rate tuning, lr 1e-5, seed 42 (Kaggle version 1 of notebook 03):
+INVALID, NaN-guard bug.** The first run of the reset design. The NaN guard
+fired in 24 of 30 logged updates, so the forget loss was not the documented
+design for the box-only forget answers
+([decisions.md, "Decisions of 2026-12-21"](decisions.md#decisions-of-2026-12-21-the-nan-guard-bug-found-in-run-4)).
+Its training numbers are kept as a record. They are not used to judge the
+learning rate, and Run 4's training run is never reused (D13).
+
+- Archive: [results_archive/run4_lr1e-5_nanguard/](../results_archive/run4_lr1e-5_nanguard/)
+- Notebook with outputs: `notebooks/kaggle_runs/03_medqa_run4_lr1e-5_v1.ipynb`
+- Commit: the notebook cloned `main`, then `e8e4e75` (merge of PR #1, the
+  last commit on `main` before this run). The `git_commit` in
+  `original/meta.json` is not downloaded yet: UNKNOWN, please confirm.
+
+### Setup
+| | |
+|---|---|
+| Config | `configs/kaggle.yaml`, `OVERRIDES = {}` (learning rate 1e-5); `SMOKE_TEST = False`, `LR_TUNING = True`, `STOP_AFTER_HOURS = 4` |
+| Kaggle | GPU T4 x2; version "v1 real lr 1e-5 part 1"; notebook slug UNKNOWN, please fill |
+| Resumed from | `RESUME_FROM = ["/kaggle/input/notebooks/ahmedshaa/arm-a"]`: 750 pool answers and 200 + 200 shared test/gen answers restored |
+| Dates | Finished before 2026-12-21 06:32 (+05:30), when the notebook was downloaded; the start time is UNKNOWN, please fill |
+| Eval folder | `medqa_fa473efff7` (new: the dev set definition changed, D3) |
+| Training run | `medqa_2d5807ba59` (forget-loss version 1) |
+| Time | 4.2 h: setup, the sampling checks and the model ~5 min; memory writing 8.8 min; 100 dev answers 2.07 h (74.4 s per question); Original stage (stored answers rescored, MIA); random reference and update 0 ~10.5 min; 40 updates ~1.6 h (~147 s per update with checks) |
+
+### What was correct
+- **Sampling checks (section 1b):** all ten p-values equal
+  [pool_check.md](pool_check.md): pool vs rest 0.478 / 0.831, forget vs
+  rest of pool 0.926 / 0.411, retain vs rest of pool 0.106 / 0.208, dev vs
+  test 0.326 / 0.387, file order 0.702 / 0.922; no overlap of dev or test
+  with train, or with each other.
+- **Pool:** 700/800 needed answers already there; the 100 dev answers were
+  generated (21 cut off). Complete answers 674/800, so 510 of the 600
+  retain answers are training targets.
+- **Original evaluation (the "before" numbers, seed 42):**
+
+  | Forget acc | Forget strict | Test acc | Test strict | Gen acc | Gen strict | MIA AUC |
+  |---|---|---|---|---|---|---|
+  | 93.0 | 86.0 | 89.5 | 75.5 | 66.5 | 62.5 | 0.4928 |
+
+  Parser checkpoint: cut off (answered by the forced box) forget 15%, test
+  22%, gen 14%; no answer 0, fallback 0 on every set.
+- **Memory pathway:** 2,000 entries; the 100 forget IDs blocked; "Forget IDs
+  missing from memory: 0".
+- **Early stopping** did what Reset #4 specifies: `dev_full` drops 0.014,
+  0.037, 0.064, 0.090 at updates 10–40, against the limit ln 1.05 = 0.049.
+  Over the limit at 30 and 40, so a halt at 40. The chosen checkpoint is
+  update 20 (forget drop 0.0115: forget perplexity ×1.012; dev ×1.038).
+
+### What was wrong: the NaN guard fired
+| Update | Forget loss | CE | Fallback fired | NaN guard |
+|---|---|---|---|---|
+| 1–10 | 30.74 | 0.248 | 40/40 | 6/10 |
+| 11–20 | 30.91 | 0.260 | 40/40 | 9/10 |
+| 21–30 | 25.85 | 0.279 | 40/40 | 9/10 |
+
+The cause (decisions.md, D12):
+- 28 of the 100 forget answers have the box letter as their only content
+  token: 15 cut off with a forced box, 13 that do not name the option.
+- The fallback fired at every box, which left no KL token for those 28.
+  The code's mean over 0 tokens gave NaN, and the guard swapped in the
+  full-vocabulary entropy.
+- Expected: at least one such answer in 1 − 0.72⁴ = 73% of updates; the log
+  shows 80%.
+
+### Observations to check in the fixed re-run (not conclusions)
+- **Forget and dev fell together:** at update 20 the full-answer
+  log-likelihood dropped 0.039 on forget and 0.037 on dev; the answer
+  content dropped 0.0115 on forget and 0.0070 on dev.
+- **The box letter's confidence hardly moved:** forget letter confidence
+  went from 0.995 to 0.991, although the fallback fired at every box.
+- Which part of the damage came from the bug, and which from the KL on the
+  option-name tokens, can only be told after the fix.
+
+### Lessons
+- A test now covers a box-only answer whose box fires (it fails without
+  the fix).
+- A NaN-guard firing now stops the run at the next dev check (D14).
+- The smoke-test checklist must include `NaN guard: 0`.

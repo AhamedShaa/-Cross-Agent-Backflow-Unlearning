@@ -155,6 +155,47 @@ def test_sampling_cell_shows_and_saves_the_checks(tmp_path, capsys):
     for stem in ("letter_shares", "question_lengths"):
         assert {f"{stem}.png", f"{stem}.pdf"} <= names
     assert {"letter_shares.csv", "tests.csv", "order_blocks.csv"} <= names
+    # One download for the thesis files (next to the results root)
+    import zipfile
+
+    with zipfile.ZipFile(tmp_path / "thesis_export.zip") as archive:
+        zipped = {Path(n).name for n in archive.namelist()}
+    assert {"tests.csv", "letter_shares.png"} <= zipped
+
+
+@pytest.mark.parametrize(
+    "dataset, dev, test, gen",
+    [
+        (
+            "medqa",
+            "MedQA `dev` split |",
+            "MedQA `test` split |",
+            "MedMCQA `validation`",
+        ),
+        (
+            "medmcqa",
+            "MedMCQA `validation` split minus the test sample",
+            "MedMCQA `validation` split |",
+            "MedQA `test`",
+        ),
+    ],
+)
+def test_section_1b_names_this_notebooks_own_sources(dataset, dev, test, gen):
+    # Run 4: notebook 03 showed MedMCQA's dev note and had no gen row
+    text = generate_notebooks.sampling_md(dataset)
+    assert f"| Dev | {dev}" in text
+    assert f"| Test | {test}" in text
+    assert f"| Gen | {gen}" in text
+    if dataset == "medqa":
+        assert "MedMCQA `validation` split minus" not in text
+
+
+def test_lr_comparison_leaves_out_older_forget_loss_versions():
+    # docs/decisions.md, D13: Run 4 (version 1, the NaN-guard bug) is never
+    # compared with fixed runs
+    cell = generate_notebooks.SBU_CELL
+    assert '"forget_loss_version": FORGET_LOSS_VERSION' in cell
+    assert 'info.get("forget_loss_version") != FORGET_LOSS_VERSION' in cell
 
 
 def test_outside_kaggle_only_the_smoke_config_runs(monkeypatch):
