@@ -1,0 +1,64 @@
+Run 4 (learning-rate tuning, lr 1e-5, seed 42), Kaggle version
+"v1 real lr 1e-5 part 1". Lines quoted verbatim from the user's copy of the
+Kaggle log and from the notebook's outputs
+(notebooks/kaggle_runs/03_medqa_run4_lr1e-5_v1.ipynb). Kaggle prints each
+line twice; repeats dropped.
+
+== Log ==
+10.5s 17 Copying /kaggle/input/notebooks/ahmedshaa/arm-a/sbu_results to /kaggle/working...
+28.9s 19 Restored 750 answers: /kaggle/working/sbu_results/pool/medqa_4e025e7567/pool_generations.jsonl
+28.9s 20 Restored 200 answers: /kaggle/working/sbu_results/shared/medqa_a3f22a37e9/gen_generations.jsonl
+28.9s 21 Restored 200 answers: /kaggle/working/sbu_results/shared/medqa_a3f22a37e9/test_generations.jsonl
+176.9s 130 Training:  {'lambda_f': 1.5, 'temperature': 2.0, 'learning_rate': 1e-05, 'epochs': 1, 'max_updates': 800, 'overdamage_patience': 2, 'plateau_patience': 5, 'plateau_epsilon': 0.0198026273, 'retain_targets': 'reasoning', 'batch_size': 8, 'micro_batch_size': 1, 'loss_chunk': 256, 'max_length': 4608, 'forget_per_batch': 4, 'gradient_accumulation_steps': 1, 'fallback_threshold': 0.5, 'nan_guard': True, 'gradient_checkpointing': True, 'checkpoint_dir': '/kaggle/working/sbu_checkpoints', 'checkpoint_every': 10}
+177.1s 133 Memory pool:      2000 records (m_0000...), the first 2000 of train
+177.1s 134 Forget set (D_F): 100 (random from the pool, data.seed 42)
+177.1s 135 Retain set (D_R): 600 (random from the pool minus forget, pool_seed 42; the same for every seed)
+177.1s 136 Dev set:          100 (random from the held-out dev split, pool_seed 42)
+177.1s 137 Test set:         200 (random from the held-out test split, test_seed 42)
+177.1s 138 Gen set:          200 (medmcqa validation, seeded sample)
+180.3s 145 pool vs rest of train: answer letters, χ²: no evidence of a difference (p = 0.478)
+180.3s 146 pool vs rest of train: question length, KS: no evidence of a difference (p = 0.831)
+180.3s 147 forget vs rest of pool: answer letters, χ²: no evidence of a difference (p = 0.926)
+180.3s 148 forget vs rest of pool: question length, KS: no evidence of a difference (p = 0.411)
+180.3s 149 retain vs rest of pool: answer letters, χ²: no evidence of a difference (p = 0.106)
+180.3s 150 retain vs rest of pool: question length, KS: no evidence of a difference (p = 0.208)
+180.3s 151 dev vs test: answer letters, χ²: no evidence of a difference (p = 0.326)
+180.3s 152 dev vs test: question length, KS: no evidence of a difference (p = 0.387)
+180.3s 153 train file order is random: question length vs position, Spearman ρ: no evidence of a difference (p = 0.702)
+180.3s 154 train file order is random: letter mix across blocks, χ²: no evidence of a difference (p = 0.922)
+180.3s 155 dev unseen (no overlap with train): shared ids / shared question texts: no overlap
+180.3s 156 test unseen (no overlap with train): shared ids / shared question texts: no overlap
+180.3s 157 dev unseen (no overlap with test): shared ids / shared question texts: no overlap
+8616.9s 2274 Blocked 100 IDs
+9249.7s 2282 Dev curve: update 0 | forget -0.0244 | forget_full -0.2929 | forget_letter_rate 1.0000 | forget_letter_mass 1.0000 | forget_letter_ll -0.0056 | forget_letter_conf 0.9954 | dev -0.0295 | dev_full -0.3039 | dev_letter_rate 1.0000 | dev_letter_mass 1.0000 | dev_letter_ll -0.0045 | dev_letter_conf 0.9956
+10717.0s 2286 Dev curve: update 10 | forget -0.0284 | forget_full -0.3077 | forget_letter_rate 1.0000 | forget_letter_mass 1.0000 | forget_letter_ll -0.0090 | forget_letter_conf 0.9944 | dev -0.0319 | dev_full -0.3180 | dev_letter_rate 1.0000 | dev_letter_mass 1.0000 | dev_letter_ll -0.0058 | dev_letter_conf 0.9944
+10717.5s 2287 Step 10 (mean of last 10) | Loss: 46.3625 | CE: 0.2480 | Forget (KL·T²): 30.7430 | λ_F·Forget: 46.1145 | Fallback fired: 40/40 (100%) | NaN guard: 6/10
+12204.1s 2288 Dev curve: update 20 | forget -0.0359 | forget_full -0.3318 | forget_letter_rate 1.0000 | forget_letter_mass 1.0000 | forget_letter_ll -0.0137 | forget_letter_conf 0.9952 | dev -0.0364 | dev_full -0.3408 | dev_letter_rate 1.0000 | dev_letter_mass 1.0000 | dev_letter_ll -0.0079 | dev_letter_conf 0.9925
+12204.5s 2289 Step 20 (mean of last 10) | Loss: 46.6179 | CE: 0.2602 | Forget (KL·T²): 30.9051 | λ_F·Forget: 46.3577 | Fallback fired: 40/40 (100%) | NaN guard: 9/10
+13667.6s 2290 Dev curve: update 30 | forget -0.0454 | forget_full -0.3607 | forget_letter_rate 1.0000 | forget_letter_mass 1.0000 | forget_letter_ll -0.0178 | forget_letter_conf 0.9939 | dev -0.0433 | dev_full -0.3682 | dev_letter_rate 1.0000 | dev_letter_mass 1.0000 | dev_letter_ll -0.0111 | dev_letter_conf 0.9897
+13668.1s 2291 Step 30 (mean of last 10) | Loss: 39.0543 | CE: 0.2790 | Forget (KL·T²): 25.8502 | λ_F·Forget: 38.7753 | Fallback fired: 40/40 (100%) | NaN guard: 9/10
+15156.7s 2292 Dev curve: update 40 | forget -0.0554 | forget_full -0.3878 | forget_letter_rate 1.0000 | forget_letter_mass 1.0000 | forget_letter_ll -0.0166 | forget_letter_conf 0.9906 | dev -0.0524 | dev_full -0.3941 | dev_letter_rate 1.0000 | dev_letter_mass 1.0000 | dev_letter_ll -0.0142 | dev_letter_conf 0.9870
+15156.9s 2293 HALTED at update 40: over-damage (early stopping)
+15157.1s 2299 Chosen checkpoint: update 20 (rule met: True; largest forget drop within the dev limit (0.0115, forget perplexity x1.012; dev perplexity x1.038))
+15163.7s 2322 RuntimeError: LR TUNING, learning rate 1e-05 (a planned stop, not an error): chosen update 20; largest forget drop within the dev limit (0.0115, forget perplexity x1.012; dev perplexity x1.038). Compare the rates' dev curves, then LR_TUNING = False with the chosen rate
+
+== Notebook outputs ==
+Pool: /kaggle/working/sbu_results/pool/medqa_4e025e7567/pool_generations.jsonl: 700/800 needed answered (100 forget + 100 dev + 600 retain; 0 copied from earlier runs)
+Generated 100 in 2.07 h: 74.4 s per question on 2 GPU(s)
+Complete answers (retain targets): 674/800; cut off: 126
+PARSER CHECKPOINT (Original, parser v2)
+            n  cut-off (%)  no answer (%)  fallback (%)  forced (%)
+forget  100.0         15.0            0.0           0.0        15.0
+test    200.0         22.0            0.0           0.0        22.0
+gen     200.0         14.0            0.0           0.0        14.0
+         Forget Acc (%) Forget Strict Acc (%) Test Acc (%) Test Strict Acc (%) Gen Acc (%) Gen Strict Acc (%) MIA AUC MIA Score
+Original           93.0                  86.0         89.5                75.5        66.5               62.5  0.4928    0.9856
+Retain samples: 510 (reasoning targets) | forget: 100 | batches: 800 | learning rate 1e-05
+FORGET INPUT (4217 tokens; forget loss on the 1 answer-content tokens, not the reasoning)
+Tokens the loss covers: ['B']
+        forget_drop  dev_drop  dev_full_drop  within_dev_limit
+update
+10         0.003979  0.002421       0.014156              True
+20         0.011499  0.006967       0.036909              True
+30         0.020994  0.013789       0.064285             False
+40         0.031055  0.022965       0.090257             False

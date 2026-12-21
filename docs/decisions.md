@@ -868,7 +868,10 @@ on the answer content, `dev_full` on the full dev answers.
   towards non-letter tokens; over A–D the box keeps a letter and only the
   choice becomes uncertain.
 - **Future work:** a real "I don't know" would need refusal training.
-- **Status:** implemented 2026-12-16.
+- **Status:** implemented 2026-12-16. Amended 2026-12-21: the empty KL group
+  of a box-only answer adds 0 ([D12](#d12-an-empty-kl-group-contributes-0);
+  Run 4's bug), and a NaN-guard firing stops the run
+  ([D14](#d14-a-nan-guard-firing-stops-the-run)).
 
 ### 3. Learning rate (tuned on dev)
 - **What:** `parameter.learning_rate`, tuned on the dev set over
@@ -1297,3 +1300,90 @@ On the same hardware, 10 updates plus one dev check took ~1,374 s, i.e.
 learning rate, so this timing still holds. At the field-anchored length of
 125–250 updates, one learning rate therefore needs ~5–10 h of training.
 The earlier estimate of 3–6.5 h (93 s per update) was too low.
+
+## Decisions of 2026-12-21: the NaN-guard bug found in Run 4
+
+Run 4 (Kaggle version 1 of notebook 03: seed 42, learning rate 1e-5;
+[experiments.md](experiments.md#run-4)) printed `NaN guard: 6/10`, `9/10`,
+`9/10` on its three Step lines. The NaN guard is a crash guard and should
+never fire. The cause is a bug, so the run is invalid and its numbers are
+not used to judge the learning rate.
+
+**What NaN means.** NaN ("not a number") is a computer's result for an
+impossible calculation such as 0 ÷ 0. In training it spreads: every number
+it touches becomes NaN. The NaN guard catches a NaN loss and swaps in a safe
+one, the full-vocabulary entropy, so the weights stay finite.
+
+**The cause, step by step:**
+1. The forget loss of one answer is (T²·KL summed over the answer-content
+   tokens that did not fire + −H over A–D at the fired box) ÷ the number
+   of answer-content tokens ([Reset #2](#2-entropy-fallback-confidence-triggered-fires-on-any-option)).
+2. 28 of seed 42's 100 forget answers have only one answer-content token,
+   the box letter. 15 were cut off and end with the forced box; 13 write
+   `\boxed{B}` without naming the option after `</think>`. (Counted on the
+   stored original-model answers, `factory.answer_content`.)
+3. At the start the model is ~99.5% sure of its letter, so the fallback
+   fires at every box (`Fallback fired: 40/40`). For those 28 answers, no
+   token is left for the KL.
+4. The code splits the KL tokens into memory-sized chunks with
+   `torch.split`. Splitting nothing gives one empty chunk, not zero chunks.
+   The KL of that chunk is a mean over 0 tokens, which is 0 ÷ 0 = NaN.
+   The formula intends a sum, and an empty sum is 0.
+5. The guard replaced the loss of each such answer with the
+   full-vocabulary entropy: "be unsure about every word" instead of "be
+   unsure among A–D". The run did not crash, but it was not our design.
+- **The numbers match.** With 4 forget answers per update, the chance of at
+  least one box-only answer is 1 − 0.72⁴ = 73%; the log shows 24 of 30
+  updates (80%).
+- **Why it was missed.** Run 3 had no box fallback, so the KL group was never
+  empty. The unit tests used answers of several content tokens. The local
+  smoke test's tiny model is never confident enough to fire the fallback.
+  The Kaggle smoke checklist did not include the guard count.
+
+### D12. An empty KL group contributes 0
+- **What:** a chunk list over no tokens is empty (`_chunks` returns `[]`),
+  so the KL sum over no tokens is 0, as Reset #2 states. A box-only answer
+  whose box fires gets only −H over A–D at that position (÷ 1).
+- **Why:** this is the documented formula; the bug was in the code, not the
+  design. Fixed at the cause, in one place: the same helper also makes the
+  retain and the guard sums safe.
+- **Evidence:** the count and the log above; `torch.zeros(1, 0).mean()` is
+  NaN; a new unit test with a box-only answer.
+- **Status:** decided 2026-12-21 (the user approved the plan).
+
+### D13. The forget-loss version is part of the run id
+- **What:** `losses.FORGET_LOSS_VERSION` (2 since D12) is in
+  `factory._run_settings`, so the fixed code trains a new run instead of
+  reusing Run 4's `medqa_2d5807ba59`. A halted run under the same id would
+  otherwise never be trained again. Each run's `settings.json` records the
+  version. The learning-rate comparison includes only runs of the current
+  version and prints the folders it leaves out.
+- **Why:** an invalid run must never be reused or compared with valid ones.
+  It stays in the Kaggle output and in the archive, marked invalid.
+- **Status:** decided 2026-12-21.
+
+### D14. A NaN-guard firing stops the run
+- **What:** if any update since the previous dev check used the NaN guard,
+  training stops right after that dev check (`NanGuardFired`), with the
+  updates named. The checkpoint and the dev curve are saved first. The guard
+  still keeps the weights finite until then.
+- **Why:** with D12 the guard should never fire. If it does, the loss is no
+  longer the documented design, so we investigate before spending more GPU
+  quota. Run 4 trained ~4 hours on a loss we did not design.
+- **Status:** decided by the user, 2026-12-21.
+
+### D15. A forget answer without answer content stops before training
+- **What:** `factory.build_dataloader` raises, listing the question ids, if a
+  forget answer has no box letter after `</think>` (no answer content: the
+  forget loss would have nothing to train on). Seed 42 has none. Dev answers
+  are not affected: the dev curve sums tokens over all answers, so an empty
+  one adds nothing.
+- **Why:** we decide with the facts in front of us, and the training loop
+  needs no special case.
+- **Status:** decided by the user, 2026-12-21.
+
+### Timing (Run 4 Kaggle log)
+Measured: 10 updates plus one dev check took ~1,470 s, i.e. ~147 s per
+update with checks (100 dev questions instead of Run 3's 50). At 125–250
+updates, one learning rate needs ~5–10 h of training. The 100 dev answers
+took 2.07 h (74.4 s per question).

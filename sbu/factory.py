@@ -10,9 +10,11 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 import shutil
 import tempfile
+import zipfile
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
@@ -34,6 +36,7 @@ from sbu.memory import (
 )
 from sbu.parameter.data import create_dataloader, encode_answers, prepare_data
 from sbu.parameter.lora_utils import default_lora_config
+from sbu.parameter.losses import FORGET_LOSS_VERSION
 from sbu.parameter.trainer import ParameterUnlearner
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -182,6 +185,8 @@ def _run_settings(cfg: SBUConfig) -> dict:
         "lora": asdict(cfg.lora),
         "parameter": parameter,
         "reference": cfg.reference.mode,
+        # How the forget loss is computed (D13): a fix starts new runs
+        "forget_loss": FORGET_LOSS_VERSION,
         "dataset": cfg.data.dataset,
         "qf": cfg.data.qf,
         "retain_size": cfg.data.retain_size,
@@ -243,6 +248,32 @@ def _eval_root(cfg: SBUConfig) -> Path:
     return _project_path(cfg.eval.results_dir) / (
         f"{cfg.data.dataset}_{_digest(_eval_settings(cfg))}"
     )
+
+
+def export_thesis(cfg: SBUConfig) -> Path:
+    """
+    Every thesis/ folder under the results root (each run seed's and the
+    aggregation's) in one zip next to the results root: on Kaggle
+    /kaggle/working/thesis_export.zip, one download without checkpoints or
+    generations. Written atomically; paths inside start at the results root.
+    """
+    root = _project_path(cfg.eval.results_dir)
+    files = sorted(
+        {
+            f
+            for pattern in ("thesis/**/*", "*/thesis/**/*")
+            for f in root.glob(pattern)
+            if f.is_file() and ".tmp" not in f.name
+        }
+    )
+    path = root.parent / "thesis_export.zip"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    with zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED) as archive:
+        for f in files:
+            archive.write(f, f.relative_to(root).as_posix())
+    os.replace(tmp, path)
+    return path
 
 
 def thesis_dir(cfg: SBUConfig) -> Path:
@@ -650,6 +681,19 @@ def build_dataloader(
         forget_items = [{"prompt": user_prompt(r)} for r in forget]
     else:
         forget_items = content_items(forget, answers)
+        # D15: a forget answer without answer content (no box letter after
+        # </think>) would give the forget loss nothing to train on
+        empty = [
+            r["id"]
+            for r, item in zip(forget, forget_items, strict=True)
+            if item["box"] is None
+        ]
+        if empty:
+            raise ValueError(
+                f"{len(empty)} forget answers have no answer content (no box "
+                f"letter after </think>): {empty}. Look at them before training "
+                "(docs/decisions.md, D15)"
+            )
     dataset = prepare_data(
         tokenizer, retain_items, forget_items, max_length=training_max_length(cfg)
     )

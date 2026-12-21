@@ -1,5 +1,6 @@
 import json
 import math
+import zipfile
 from pathlib import Path
 
 import numpy as np
@@ -979,6 +980,53 @@ def test_parameter_defaults_of_the_reset():
 def test_parameter_settings_are_validated(parameter, message):
     with pytest.raises(ValueError, match=message):
         config_from_dict({"parameter": parameter})
+
+
+def test_the_forget_loss_version_is_part_of_the_run_id(monkeypatch):
+    # docs/decisions.md, D13: a fixed forget loss never reuses an old run
+    cfg = config_from_dict({})
+    before = factory.run_id(cfg)
+    monkeypatch.setattr(factory, "FORGET_LOSS_VERSION", factory.FORGET_LOSS_VERSION + 1)
+    assert factory.run_id(cfg) != before
+
+
+def test_a_forget_answer_without_answer_content_stops_before_training():
+    # docs/decisions.md, D15: no box letter after </think>
+    answers = {
+        **V2_ANSWERS,
+        "f0": {"response": " <think> so </think> no letter here", "cut_off": False},
+    }
+    with pytest.raises(
+        ValueError, match=r"1 forget answers have no answer content.*f0"
+    ):
+        factory.build_dataloader(
+            _v2_cfg(), TinyTokenizer(), V2_RETAIN, V2_FORGET, answers
+        )
+
+
+def test_export_thesis_zips_only_the_thesis_folders(tmp_path):
+    root = tmp_path / "sbu_results"
+    cfg = config_from_dict({"eval": {"results_dir": str(root)}})
+    files = {
+        "medqa_abc/thesis/sampling/tests.csv": "a",
+        "medqa_abc/thesis/training/lr1e-05_medqa_x/dev_curve.png": "b",
+        "thesis/aggregate_medqa_qf100.csv": "c",
+        "medqa_abc/original/test_generations.jsonl": "never in the zip",
+        "medqa_abc/thesis/sampling/tests.csv.tmp": "a partial write",
+    }
+    for name, text in files.items():
+        (root / name).parent.mkdir(parents=True, exist_ok=True)
+        (root / name).write_text(text)
+    (tmp_path / "sbu_checkpoints" / "medqa_x" / "last").mkdir(parents=True)
+    path = factory.export_thesis(cfg)
+    assert path == tmp_path / "thesis_export.zip"
+    with zipfile.ZipFile(path) as archive:
+        assert sorted(archive.namelist()) == [
+            "medqa_abc/thesis/sampling/tests.csv",
+            "medqa_abc/thesis/training/lr1e-05_medqa_x/dev_curve.png",
+            "thesis/aggregate_medqa_qf100.csv",
+        ]
+        assert archive.read("thesis/aggregate_medqa_qf100.csv") == b"c"
 
 
 def test_stopping_settings_are_not_part_of_the_run_id(tmp_path):
