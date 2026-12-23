@@ -340,7 +340,7 @@ def test_v2_dataloader_trains_on_the_pool_answers():
     ds = loader.dataset
     assert len(loader) == 3  # max_updates x gradient_accumulation_steps
     assert ds.n_retain == 1  # the cut-off retain answer is left out
-    # The forget loss covers the answer content only: the forced box letter
+    # The forget loss covers the answer's mentions: here only the forced box
     assert ds.forget_loss_mask.sum() == 1 and ds.forget_box_mask.sum() == 1
     # Prompt (4) + the answer with its forced final answer (8), no end of turn
     assert int(ds.forget_mask.sum()) == 12
@@ -830,34 +830,76 @@ POOL_ANSWER = (
 )
 
 
-def test_answer_content_is_the_box_letter_and_the_chosen_option_after_think():
-    box, spans = factory.answer_content(POOL_ANSWER, MCQ)
-    after = POOL_ANSWER.index("</think>")
+def _selected(text, spans):
+    return [(a, text[a:b]) for a, b in sorted(spans)]
+
+
+def test_answer_content_selects_the_answers_mentions_in_reasoning_and_answer():
+    # docs/decisions.md, D18: the chosen option's text and the letter where the
+    # answer names it, in the reasoning and after </think>
+    box, words, letters = factory.answer_content(POOL_ANSWER, MCQ)
+    spans = letters + words  # the forget-loss positions
+    think = POOL_ANSWER.index("</think>")
     assert POOL_ANSWER[box[0] : box[1]] == "C"
-    assert sorted(POOL_ANSWER[a:b] for a, b in spans) == ["(C)", "C", "Trimethoprim"]
-    # Only after </think>: the reasoning's mentions are not answer content
-    assert all(a > after for a, _ in spans)
-    # Never the wrapper shared by every answer
-    assert not any("boxed" in POOL_ANSWER[a:b] for a, b in spans)
-    # The model's own letter, right or wrong
+    assert box == letters[0] and box[0] == POOL_ANSWER.rindex("C")
+    # Words and letters apart (the dev curve measures them apart)
+    assert [POOL_ANSWER[a:b] for a, b in words] == ["Trimethoprim"] * 2
+    assert {POOL_ANSWER[a:b] for a, b in letters} == {"C"} and len(letters) == 3
+    reasoning_c = POOL_ANSWER.index("answer is C") + len("answer is ")
+    assert _selected(POOL_ANSWER, spans) == [
+        (POOL_ANSWER.index("Trimethoprim"), "Trimethoprim"),  # in the reasoning
+        (reasoning_c, "C"),  # "the answer is C": the letter only
+        (POOL_ANSWER.rindex("Trimethoprim"), "Trimethoprim"),
+        (POOL_ANSWER.index("(C)") + 1, "C"),  # "(C)": the letter only
+        (box[0], "C"),
+    ]
+    assert sum(a < think for a, _ in spans) == 2
+    # Never the wrapper, never the option list's bare "C."
+    assert POOL_ANSWER.index("C.") not in [a for a, _ in spans]
+    # The model's own letter, right or wrong: the reasoning's "C" is now not it
     wrong = POOL_ANSWER.replace("\\boxed{C}", "\\boxed{D}")
-    box, spans = factory.answer_content(wrong, MCQ)
-    assert wrong[box[0] : box[1]] == "D"
-    assert sorted(wrong[a:b] for a, b in spans) == ["D"]
-    assert factory.answer_content("<think>\nno end", MCQ) == (None, [])
+    box, words, letters = factory.answer_content(wrong, MCQ)
+    assert words == [] and _selected(wrong, letters) == [(box[0], "D")]
+    assert factory.answer_content("<think>\nno end", MCQ) == (None, [], [])
+
+
+def test_answer_mentions_mark_only_the_letter_and_whole_option_words():
+    record = {"options": {"A": "Prolactin", "B": "Seizure", "C": "DIC", "D": "Iron"}}
+    answer = (
+        "<think>\nA prolactinoma? Option B fits: seizures, a Seizure. "
+        "Options B or A? Not option b. B) and B: are lists. The answer would "
+        "be B, \\boxed{B} for now; answer: B.\n</think>\nSEIZURE "
+        "(B)\n\nThe final answer is \\boxed{B}"
+    )
+    box, word_spans, letter_spans = factory.answer_content(answer, record)
+    picked = _selected(answer, word_spans + letter_spans)
+    letters = [a for a, _ in _selected(answer, letter_spans)]
+    words = [text for _, text in _selected(answer, word_spans)]
+    assert {text for _, text in _selected(answer, letter_spans)} == {"B"}
+    # Whole words in any case, plurals included, never inside another word
+    assert words == ["seizures", "Seizure", "SEIZURE"]
+    # The letter in "Option B", "Options B" (not its A), "answer would be B",
+    # a draft \boxed{B}, "answer: B", "(B)" and the final box: 7 letters
+    assert len(letters) == 7 and box[0] == letters[-1]
+    for phrase in ("Option B", "Options B", "be B", "{B} for", "answer: B", "(B)"):
+        assert answer.index(phrase) + phrase.index("B") in letters
+    # Not the bare letters: an article "A", "option b", "B)" and "B:"
+    assert answer.index("B)") not in letters and answer.index("B:") not in letters
+    assert answer.index("A prolactinoma") not in [a for a, _ in picked]
+    assert not any(text in ("A", "b") for _, text in picked)
 
 
 def test_cut_off_answers_get_their_forced_answer():
     entry = {"response": "<think>\nlong", "cut_off": True, "forced": "B}</Answer>"}
     text = factory.answer_text(entry)
     assert text.endswith("\\boxed{B}</Answer>") and "</think>" in text
-    box, _ = factory.answer_content(text, MCQ)
+    box, _, _ = factory.answer_content(text, MCQ)
     assert text[box[0] : box[1]] == "B"
     complete = {"response": POOL_ANSWER, "cut_off": False}
     assert factory.answer_text(complete) == POOL_ANSWER
 
 
-def test_content_masks_cover_only_the_answer_content():
+def test_content_masks_cover_exactly_the_given_spans():
     from sbu.parameter.data import encode_answers
 
     tok = TinyTokenizer()
@@ -878,11 +920,11 @@ def test_content_masks_cover_only_the_answer_content():
     full = enc["full_mask"][0].nonzero().flatten().tolist()
     content = enc["loss_mask"][0].nonzero().flatten().tolist()
     # full = every answer position (v2); content = the positions predicting
-    # the second "Trimethoprim", "(C)" and the final "C"
+    # the spans given: the second "Trimethoprim", "(C)" and the final "C"
     assert full == list(range(prompt_len - 1, prompt_len + len(words) - 1))
     predicted = sorted(words[i - prompt_len + 1] for i in content)
     assert predicted == ["(C)", "C", "Trimethoprim"]
-    assert content[0] == prompt_len + words.index("pick")  # not the reasoning's
+    assert content[0] == prompt_len + words.index("pick")  # not the first one
     box = enc["box_mask"][0].nonzero().flatten().tolist()
     assert box == [prompt_len + len(words) - 2]  # predicts the last word, C
 
@@ -907,19 +949,25 @@ def test_dataloader_and_dev_sets_use_the_answer_content():
     }
     loader = factory.build_dataloader(cfg, tok, [retain], [MCQ], answers)
     forget_mask = loader.dataset.forget_loss_mask[0]
-    assert 0 < int(forget_mask.sum()) <= 4  # a few content tokens, not the answer
+    # The 5 mention tokens (2 in the reasoning, 3 after </think>), not the answer
+    assert int(forget_mask.sum()) == 5
     assert int(loader.dataset.forget_box_mask.sum()) == 1
     sets = factory.dev_sets(cfg, tok, [MCQ], [retain], answers)
     for name in ("forget", "dev"):
-        assert {"loss_mask", "full_mask", "box_mask", "letter_ids"} <= set(sets[name])
-        assert int(sets[name]["full_mask"].sum()) > int(sets[name]["loss_mask"].sum())
-        assert int(sets[name]["box_mask"].sum()) == 1
+        enc = sets[name]
+        assert {"loss_mask", "full_mask", "box_mask", "letter_ids"} <= set(enc)
+        assert int(enc["full_mask"].sum()) > int(enc["loss_mask"].sum())
+        assert int(enc["box_mask"].sum()) == 1
+        # Letters ("answer is C", "(C)", the box) and words ("Trimethoprim"
+        # twice) apart; together exactly the forget-loss positions (D18)
+        assert int(enc["letter_mask"].sum()) == 3 and int(enc["word_mask"].sum()) == 2
+        assert torch.equal(enc["letter_mask"] | enc["word_mask"], enc["loss_mask"])
 
 
-def test_answer_only_masking_reaches_the_training_batch():
-    # The forget loss covers exactly the answer content after </think>: the
-    # chosen option's text, "(C)" and the box letter, never the reasoning
-    # (docs/decisions.md, Reset #1); the box position travels to the batch
+def test_answer_mentions_masking_reaches_the_training_batch():
+    # The forget loss covers exactly the answer's mentions, in the reasoning
+    # and after </think> (docs/decisions.md, D18), never the wrapper or the
+    # option list's "C."; the box position travels to the batch
     tok = TinyTokenizer()
     cfg = config_from_dict(
         {
@@ -942,11 +990,14 @@ def test_answer_only_masking_reaches_the_training_batch():
     covered = ds.forget_loss_mask[0].nonzero().flatten().tolist()
     # The logit at t predicts token t + 1
     assert [words[i + 1] for i in covered] == [
+        "Trimethoprim",
+        "C",
         "**Trimethoprim",
         "(C)**",
         "\\boxed{C}</Answer>",
     ]
-    assert min(covered) + 1 > words.index("</think>")  # not the reasoning's
+    think = len(words) - 1 - words[::-1].index("</think>")
+    assert [i + 1 < think for i in covered] == [True, True, False, False, False]
     box = ds.forget_box_mask[0].nonzero().flatten().tolist()
     assert [words[i + 1] for i in box] == ["\\boxed{C}</Answer>"]
     assert set(box) <= set(covered)

@@ -429,6 +429,8 @@ learning rate, and Run 4's training run is never reused (D13).
 
 - Archive: [results_archive/run4_lr1e-5_nanguard/](../results_archive/run4_lr1e-5_nanguard/)
 - Notebook with outputs: `notebooks/kaggle_runs/03_medqa_run4_lr1e-5_v1.ipynb`
+- Files that arrived later (the full log, the `thesis/training/` folder):
+  [results_archive/run4_lr1e-5_nanguard_late_files/](../results_archive/run4_lr1e-5_nanguard_late_files/)
 - Commit: the notebook cloned `main`, then `e8e4e75` (merge of PR #1, the
   last commit on `main` before this run). The `git_commit` in
   `original/meta.json` is not downloaded yet: UNKNOWN, please confirm.
@@ -437,7 +439,7 @@ learning rate, and Run 4's training run is never reused (D13).
 | | |
 |---|---|
 | Config | `configs/kaggle.yaml`, `OVERRIDES = {}` (learning rate 1e-5); `SMOKE_TEST = False`, `LR_TUNING = True`, `STOP_AFTER_HOURS = 4` |
-| Kaggle | GPU T4 x2; version "v1 real lr 1e-5 part 1"; notebook slug UNKNOWN, please fill |
+| Kaggle | GPU T4 x2; version "v1 real lr 1e-5 part 1"; notebook slug `v1-real-lr-1e-5-part-1` (Run 5's `RESUME_FROM` path) |
 | Resumed from | `RESUME_FROM = ["/kaggle/input/notebooks/ahmedshaa/arm-a"]`: 750 pool answers and 200 + 200 shared test/gen answers restored |
 | Dates | Finished before 2026-12-21 06:32 (+05:30), when the notebook was downloaded; the start time is UNKNOWN, please fill |
 | Eval folder | `medqa_fa473efff7` (new: the dev set definition changed, D3) |
@@ -492,9 +494,100 @@ The cause (decisions.md, D12):
   went from 0.995 to 0.991, although the fallback fired at every box.
 - Which part of the damage came from the bug, and which from the KL on the
   option-name tokens, can only be told after the fix.
+- **Answered by Run 5** (the same rate after the fix): the curve is almost
+  the same (update 20: full-answer drops 0.039 forget, 0.037 dev; letter
+  confidence 0.995). The damage came from the KL on the option-name tokens,
+  not from the bug: for a box-only answer the guard's full-vocabulary entropy
+  is almost the entropy over A–D, since the letters hold ~100% of the mass.
 
 ### Lessons
 - A test now covers a box-only answer whose box fires (it fails without
   the fix).
 - A NaN-guard firing now stops the run at the next dev check (D14).
 - The smoke-test checklist must include `NaN guard: 0`.
+
+## Runs 5–7: the learning-rate grid
+
+**Learning-rate tuning at 1e-5, 2e-5 and 5e-5, seed 42 (Kaggle versions 2–4
+of notebook 03). Valid; no rate is selective.** The first runs of the
+reset design after the NaN-guard fix: forget-loss version 2, the answer-only
+target ([Reset #1](decisions.md#1-forget-target-answer-only)). The verdict
+and why there is no evaluation:
+[decisions.md, D17](decisions.md#d17-grid-verdict-no-learning-rate-is-selective-no-evaluation).
+The next step, a new forget target, is
+[D18](decisions.md#d18-forget-target-the-answers-mentions-in-the-reasoning-and-in-the-answer).
+
+- Archives: [run5_lr1e-5/](../results_archive/run5_lr1e-5/),
+  [run6_lr2e-5/](../results_archive/run6_lr2e-5/),
+  [run7_lr5e-5/](../results_archive/run7_lr5e-5/) (the grid's comparison
+  table and figure: `run7_lr5e-5/medqa_fa473efff7/thesis/lr_comparison.*`)
+- Notebooks with outputs: `notebooks/kaggle_runs/03_medqa_run5_lr1e-5_v2.ipynb`,
+  `..._run6_lr2e-5_v3.ipynb`, `..._run7_lr5e-5_v4.ipynb`
+- Commit: `6c4470a` (PR #2's merge), the only commit on `main` with
+  forget-loss version 2 then (the run ids contain it; the `git_commit` in
+  `meta.json` is not downloaded). Tags `run5-lr1e-5`, `run6-lr2e-5`,
+  `run7-lr5e-5` mark the commit that archives them.
+
+### Setup
+| | Run 5 | Run 6 | Run 7 |
+|---|---|---|---|
+| Learning rate | 1e-5 (`OVERRIDES = {}`) | 2e-5 | 5e-5 |
+| Kaggle version (slug) | "v2 lr 1e-5 fixed" (`v2-lr-1e-5-fixed`) | "v3 lr 2e-5" (`v3-lr-2e-5`) | "v4 lr 5e-5" (`v4-lr-5e-5`) |
+| Resumed from | Run 4's output | Run 5's output | Run 6's output |
+| Finished before (+05:30, log download) | 2026-12-21 12:33 | 2026-12-21 15:53 | 2026-12-23 16:04 |
+| Kaggle time | 2.29 h | 1.66 h | 1.44 h |
+| Training run | `medqa_324d317a55` | `medqa_98c43d5619` | `medqa_855be20827` |
+
+Shared by all three: `configs/kaggle.yaml`, `SMOKE_TEST = False`,
+`LR_TUNING = True`; eval folder `medqa_fa473efff7`; 850 pool + 200 test +
+200 gen answers restored, none generated; the same ten sampling p-values as
+Run 4; the same Original evaluation (Run 4's table: the stored answers
+rescored). `NaN guard: 0/10` at every Step line of all three runs (the D12
+fix works). The 28 box-only forget answers trained on −H over A–D alone.
+
+### Dev curve (drops from update 0; the +5% limit is ln 1.05 = 0.049)
+| Run (rate) | Update | Forget (content) | Dev (content) | Forget (full) | Dev (full) | Forget letter conf. | Dev letter conf. |
+|---|---|---|---|---|---|---|---|
+| all | 0 (values) | −0.0244 | −0.0295 | −0.2929 | −0.3039 | 0.9954 | 0.9956 |
+| 5 (1e-5) | 10 | 0.0040 | 0.0025 | 0.0148 | 0.0142 | 0.9944 | 0.9943 |
+| | **20 (chosen)** | 0.0116 | 0.0069 | 0.0388 | 0.0369 | 0.9952 | 0.9925 |
+| | 30 | 0.0210 | 0.0138 | 0.0677 | 0.0643 | 0.9939 | 0.9897 |
+| | 40 (halt) | 0.0311 | 0.0229 | 0.0949 | 0.0903 | 0.9905 | 0.9870 |
+| 6 (2e-5) | **10 (chosen)** | 0.0120 | 0.0074 | 0.0427 | 0.0407 | 0.9954 | 0.9923 |
+| | 20 | 0.0295 | 0.0213 | 0.0978 | 0.0929 | 0.9942 | 0.9871 |
+| | 30 (halt) | 0.0515 | 0.0417 | 0.1371 | 0.1306 | 0.9895 | 0.9813 |
+| 7 (5e-5) | 10 | 0.0385 | 0.0273 | 0.1166 | 0.1110 | 0.9919 | 0.9859 |
+| | 20 (halt) | 0.1114 | 0.0938 | 0.2040 | 0.1955 | 0.9842 | 0.9717 |
+
+The letter rate (the box letter still the top letter) is 1.0 on forget and
+dev at every checkpoint.
+
+### Training log (Step lines, mean of the last 10 updates)
+| Run | Updates | Forget loss | CE | Fallback fired | NaN guard |
+|---|---|---|---|---|---|
+| 5 | 1–10 / 11–20 / 21–30 | 30.74 / 30.91 / 25.85 | 0.248 / 0.260 / 0.279 | 40/40 each | 0/10 each |
+| 6 | 1–10 / 11–20 | 30.48 / 29.94 | 0.257 / 0.299 | 40/40 each | 0/10 each |
+| 7 | 1–10 | 29.05 | 0.288 | 40/40 | 0/10 |
+
+### The repeat version (no new run)
+A version meant for 5e-5 ran with `OVERRIDES` still at 2e-5 (only the
+commented example line above it said 5e-5). It found Run 6 halted, did not
+train it again, and stopped after 17 min with Run 6's result. The user
+deleted it and re-ran with the right line (Run 7). Lesson: after editing
+`OVERRIDES`, check the log's `Overrides:` line in the first minutes.
+
+### Finding
+- **Not selective at any rate.** Forget and dev get worse together. At the
+  chosen updates forget falls only 0.005 nats more than dev on the answer
+  content, and almost equally on the full answers. A higher rate only adds
+  damage faster (5e-5 broke the +5% limit at its first check).
+- **What the user sees does not change.** The forget box letter stays the
+  top letter for all 100 answers at ≥ 98.4% confidence, and the reasoning,
+  which states the answer many times, is not targeted.
+- **The fallback fires at every box, but its push is small** at 99.5%
+  confidence (entropy over A–D 0.037 of a maximum 1.386 nats); the forget
+  loss is almost all KL on the option-text tokens. Our interpretation, in
+  D17.
+- **Mechanics confirmed:** the NaN-guard fix (0 firings), early stopping
+  (all three halted on over-damage), the halt memory (the repeat), the
+  thesis export (one cumulative zip per version).

@@ -22,6 +22,10 @@ our choice". Runs and their numbers are in [experiments.md](experiments.md).
 > **2026-12-18:** the sampling design, the dev source, the per-seed rules
 > and Kaggle-only are in
 > [Decisions of 2026-12-18](#decisions-of-2026-12-18-sampling-design-dev-source-seeds-kaggle-only).
+>
+> **2026-12-23:** the learning-rate grid's verdict and the new forget target
+> (the answer's mentions in the reasoning and the answer) are in
+> [Decisions of 2026-12-23](#decisions-of-2026-12-23-the-learning-rate-grid-and-the-forget-target).
 
 ## Model: II-Medical-8B
 - **What:** `Intelligent-Internet/II-Medical-8B`, based on Qwen3-8B. It
@@ -834,7 +838,10 @@ on the answer content, `dev_full` on the full dev answers.
   the gold answer?) measures it on every evaluated run. We report it as a
   finding: it motivates the multi-agent stage, where a reasoning trace
   passed between agents can carry the fact.
-- **Status:** implemented 2026-12-16.
+- **Status:** implemented 2026-12-16. **Superseded 2026-12-23** by
+  [D18](#d18-forget-target-the-answers-mentions-in-the-reasoning-and-in-the-answer):
+  the learning-rate grid (Runs 5–7) showed no selective forgetting with
+  this target ([D17](#d17-grid-verdict-no-learning-rate-is-selective-no-evaluation)).
 
 ### 2. Entropy fallback: confidence-triggered, fires on any option
 - **What:** at the answer-letter position (the logit that predicts the
@@ -1387,3 +1394,212 @@ Measured: 10 updates plus one dev check took ~1,470 s, i.e. ~147 s per
 update with checks (100 dev questions instead of Run 3's 50). At 125–250
 updates, one learning rate needs ~5–10 h of training. The 100 dev answers
 took 2.07 h (74.4 s per question).
+
+## Decisions of 2026-12-23: the learning-rate grid and the forget target
+
+The learning-rate grid of [Reset #3](#3-learning-rate-tuned-on-dev) ran as
+Runs 5–7 (seed 42, forget-loss version 2, the answer-only target of
+[Reset #1](#1-forget-target-answer-only);
+[experiments.md](experiments.md#runs-57-the-learning-rate-grid)). "Drop" is
+the fall from update 0, as in the Reset section.
+
+### D16. Finish the grid before any fix
+- **What:** Run 5 (1e-5) showed forget and dev getting worse together. The
+  other two rates, 2e-5 and 5e-5, ran next with no code change. Any fix was
+  decided only after all three.
+- **Why:** the grid was pre-registered (Reset #3). Finishing it before any
+  change means the method was not changed after seeing one result, and the
+  thesis can report the paper's loss at all three rates.
+- **Status:** decided by the user, 2026-12-21. Done (Runs 6 and 7).
+
+### D17. Grid verdict: no learning rate is selective, no evaluation
+- **What:** by rule [#11](#11-selectivity-decision-rule-pre-registered), no
+  rate is selective. None of these checkpoints gets the gate or the full
+  evaluation (~11 h on Kaggle). The grid is reported as a finding.
+- **Evidence** (the three runs' `dev_curve.csv` / `choice.csv`; drops in
+  nats per token, perplexity factor in brackets):
+
+  | Rate | Run | Halted at | Chosen update | Forget drop (content) | Dev drop (content) | Forget drop (full) | Dev drop (full) | Forget letter confidence |
+  |---|---|---|---|---|---|---|---|---|
+  | 1e-5 | 5 | 40 | 20 | 0.0116 (×1.012) | 0.0069 | 0.0388 | 0.0369 (×1.038) | 0.9954 → 0.9952 |
+  | 2e-5 | 6 | 30 | 10 | 0.0120 (×1.012) | 0.0074 | 0.0427 | 0.0407 (×1.042) | 0.9954 → 0.9954 |
+  | 5e-5 | 7 | 20 | none | 0.0385 at update 10 | 0.0273 | 0.1166 | 0.1110 (over the limit) | 0.9954 → 0.9919 |
+
+  - **The forget-only part is tiny.** At the chosen updates, forget falls
+    0.005 nats more than dev on the answer content. On the full answers the
+    two fall almost equally (0.0388 vs 0.0369). The +5% limit, for
+    comparison, is ln 1.05 = 0.049.
+  - **The user sees no change.** At every checkpoint of all three runs the
+    forget box letter is still the top letter for all 100 answers (letter
+    rate 1.0), at ≥ 98.4% confidence. The reasoning is not targeted at all.
+  - **A higher rate only damages more, faster.** 5e-5 crossed the +5%
+    dev limit at its first check.
+- **Why no evaluation:** the full evaluation measures accuracy after
+  unlearning. With letter rate 1.0 at ~99.5% confidence, forget accuracy
+  would stay near the Original's 93% (our expectation, not measured). That
+  is ~11 h of GPU quota for a number the dev curve already predicts.
+- **Why the result differs from the paper** (interpretation, not tested):
+  - the paper does not state which token positions its KL covers, the
+    reasoning mode, the learning rate, the training length, the fallback
+    trigger, or its gen set ([paper_facts.md](paper_facts.md)), and it
+    released no code. Our choices are documented, not the paper's;
+  - the box repeats a conclusion the reasoning has already reached. A loss
+    on the box and the option name alone works against the whole reasoning
+    that leads there;
+  - at 99.5% confidence the entropy over A–D is 0.037 nats (its maximum is
+    ln 4 = 1.386), so the fallback's push on the letter is very small. The
+    Step line's forget loss (~31) is almost all KL on the option-text
+    tokens;
+  - the KL to a random (near-uniform) target at T = 2 falls fastest by
+    flattening the model's whole output distribution, which hits forget and
+    dev alike.
+- **Status:** decided with the user, 2026-12-23 ("if the current results
+  are not good, evaluation on that is a waste of time").
+
+### D18. Forget target: the answer's mentions in the reasoning and in the answer
+- **What:** the forget loss covers every place in a forget answer where the
+  model names its own answer, in the reasoning and after `</think>`
+  (`factory.answer_content`). Selected are only the characters that carry
+  the answer:
+  - every occurrence of the chosen option's text as whole words (3+
+    characters, any case, with a plural "s"/"es"), e.g. "Serial nonstress
+    tests";
+  - the box letter of the final answer (as before, the entropy-fallback
+    position) and the letter in any other `\boxed{X}` (drafts inside the
+    reasoning);
+  - the letter in "(X)", "option X" / "options X" / "choice X", and
+    "answer is X" / "answer would (should, must) be X" / "answer: X". Only
+    the letter is marked, never the words around it.
+
+  Not selected: the wrapper shared by every answer ("The final answer is
+  \boxed{"), general medical words, the other options, a bare letter (an
+  "A" can be an article; the "B." of an option list is followed by the
+  option text, which is marked anyway), and "X)" or "X:" (they matched
+  wrong text such as "hepatitis B, C)"; "Option A:" is already covered).
+  The letter X is the model's own boxed answer, right or wrong, as before.
+- **Unchanged:** the loss function and every setting. Per sequence:
+  (T²·KL summed over the selected tokens that did not fire + −H over A–D at
+  the fired box) ÷ the selected tokens; λ_F 1.5, T 2, the retain CE, the
+  fallback rule and threshold, the stopping and selection rules. The TIF
+  "keep the rest" loss is not added (it would change the loss).
+- **Paper:** §3.2.2 Eq. 3 puts the KL on the output distribution p(·∣x) of
+  forget queries. Which token positions it covers is not specified
+  ([paper_facts.md](paper_facts.md)). Our choice, so this stays the paper's
+  loss on a different, documented set of positions.
+- **Why:**
+  - the user's goal: the user should not see the forgotten answer. Runs
+    5–7 changed nothing the user sees (D17), and the answer is written
+    throughout the reasoning;
+  - **the evidence on seed 42's 100 forget answers** (the stored
+    original-model answers, counted with the rules above before coding):
+    the chosen option's full text appears 999 times in the reasoning
+    (median 6 per answer; only 4 answers never write it in full) and 133
+    times after `</think>`. "answer is / would be X" appears 620 times in
+    the reasoning, "(X)" 158 times, "option(s) X" 76 times, drafts
+    `\boxed{X}` 11 times;
+  - **whole words:** matching the option text anywhere (as Reset #1 did,
+    after `</think>` only) would also mark it inside other words:
+    "Prolactin" in "prolactinoma", "Alcohol" in "alcoholic", "DIC" in
+    "orthopedic", and "Continue sertraline" inside "Discontinue sertraline",
+    a different option. Whole words drop those (29 such matches over all
+    options); a plural "s"/"es" keeps "seizures", "tumors";
+  - **the selection through the real code** (`content_items` →
+    `encode_answers`, the II-Medical-8B tokenizer, max length 4608), per
+    forget answer: min 2, median 44.5, max 296 tokens (6,100 in all, 5,298
+    of them in the reasoning), against median 8.5 (842 in all) with the
+    answer-only rule. Every answer has selected tokens in the reasoning; no
+    answer is box-only (answer-only: 28). The selection is 2.66% of all
+    forget answer tokens;
+  - **the literature:** answer-only unlearning leaves the fact in the
+    reasoning trace (R-TOFU, Yoon et al. 2025; R²MU, Wang et al. 2025).
+    Unlearning the whole reasoning damages general reasoning (Le et al.
+    2026; REDaCT, Maccoby et al. 2026; also our Run 2 hint, full-answer KL:
+    forget 1.50 vs dev 1.55, not selective). Forgetting only the unwanted
+    tokens of a forget sample is the token-level approach of TIF (Zhou et
+    al. 2026), TokenUnlearn (Wu et al. 2026) and ATWU (Yüce et al. 2026).
+- **Known limits:**
+  - abbreviations and paraphrases are missed ("PML" for "Progressive
+    multifocal encephalopathy (PML)", "NST" for "nonstress tests"). A
+    selector assisted by a language model would find them; that would be a
+    separate decision;
+  - an answer that is a common word is marked at every use of the word,
+    also where it describes the case rather than the answer (option
+    "Seizure": 56 marks in one answer);
+  - **risk stated in advance:** the option-name tokens after the box
+    already spread their damage to dev in Runs 5–7, and more of the same
+    tokens may spread it too. One run at 1e-5 (~2 h) shows it. If it does,
+    the next step is the user's decision.
+- **What it changes in the measures:** the dev curve's `forget` and `dev`
+  are now the mentions in the whole answer, on both sides, encoded the same
+  way (`factory.dev_sets`), so the comparison stays like for like.
+  `dev_full` (every answer token) and the +5% limit are unchanged: its
+  update-0 value must stay −0.3039.
+- **Letters and words measured apart (the user's decision, 2026-12-23):**
+  the dev curve also records the letter mentions (`forget_letters`,
+  `dev_letters`) and the option words (`forget_words`, `dev_words`) as
+  separate measures, from the same forward pass (no extra GPU time). The
+  notebook's dev-curve chart shows them in a second panel.
+  - **Why:** the letters the model writes in its reasoning ("so the answer
+    is B") show the answer to the user, so they stay in the forget loss.
+    But the spot "so the answer is __" is the same in every question, so a
+    push there may also make the model unsure of its letter in questions it
+    should keep. The words ("Trimethoprim") belong to one question. Runs
+    5–7 pushed letters and words together, so they cannot say which part
+    spreads. The separate measures let this run say it.
+  - **A token fact behind it** (the II-Medical-8B tokenizer): the final box
+    letter is the token `B`, one of the four A–D tokens the entropy
+    fallback uses. In "the answer is B" and "option B" the letter is ` B`
+    (with a space), and "(B)" can be one merged token `(B`. So the A–D
+    fallback fits only the box; the other letters get the KL·T² like the
+    words.
+  - Rule #11, early stopping and the checkpoint choice still use `forget`,
+    `dev` and `dev_full`. The new measures are for reading, not for
+    deciding.
+  - A measure with no token in any answer (e.g. no option words at all)
+    is left out of the curve, not written as 0: a log-likelihood of 0
+    would read as certainty.
+- **Where the box comes from:** the `\boxed{}` instruction is in our MCQ
+  prompt (`mcq.INSTRUCTION`: "Please reason step by step, and put your
+  final answer (the option letter only) within \boxed{}."), the
+  II-Medical-8B model card's evaluation protocol. It is not part of the
+  chat template, which only marks the user and assistant turns and the
+  `<think>` block. The paper does not specify the prompt
+  ([paper_facts.md](paper_facts.md)). The parser scores the last box
+  letter, so the box letter has to change for forget accuracy to fall.
+- **How the selector works, and how good it is:**
+  1. It takes the letter in the last `\boxed{}` after `</think>` and that
+     option's text from the question.
+  2. Text patterns (regular expressions) find the option's words and the
+     letter mentions in the whole answer, as character ranges.
+  3. The tokenizer's character offsets turn the ranges into token
+     positions (`data._content_masks`).
+  - **Speed:** 0.7 ms per answer on the CPU (72 ms for the 100), once
+    before training.
+  - **Precision:** high but not measured on a labelled sample. The matches
+    are exact text; 12 random letter mentions checked were all real; the
+    whole-word rule removed 29 wrong matches.
+  - **Recall:** incomplete. Paraphrases and partial names are missed.
+    Matching parts of the option name is no fix: of 2,722 partial-word hits
+    outside a full match (72 answers), most were other options or general
+    words.
+- **Version:** `losses.FORGET_LOSS_VERSION` 3 (part of the run id, D13).
+  The new runs never mix with Runs 5–7, and the learning-rate comparison
+  leaves out version-2 runs and names them.
+- **Status:** the target decided by the user, 2026-12-23 ("select the names
+  in the reasoning and the whole answer"). The user checked the preview of
+  the marked words (`selector_preview.html`, the first 10 forget answers)
+  and agreed with the words, and chose to keep the reasoning's letters and
+  measure them apart, 2026-12-23.
+
+### Timing (Runs 5–7 Kaggle logs)
+Early stopping halted every run at 20–40 updates, so one rate took 1.4–2.3 h
+of Kaggle time in total (Run 5 2.29 h, Run 6 1.66 h, Run 7 1.44 h), not the
+~5–10 h estimated from 125–250 updates. Training with dev checks took
+~145–170 s per update. The pool, test and gen answers were restored, so no
+answers were generated.
+
+### References to fill (2026-12-23)
+Full references (title, venue) for R-TOFU (Yoon et al. 2025), R²MU (Wang et
+al. 2025), Le et al. 2026, REDaCT (Maccoby et al. 2026), TIF (Zhou et al.
+2026), TokenUnlearn (Wu et al. 2026) and ATWU (Yüce et al. 2026): please
+fill.

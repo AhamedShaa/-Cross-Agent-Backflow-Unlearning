@@ -35,7 +35,9 @@ import torch.nn.functional as F
 # Part of every training run's id (factory._run_settings): a change to how
 # the forget loss is computed starts new runs and never reuses old ones
 # (docs/decisions.md, D13). 2: an empty KL group adds 0, not NaN (D12).
-FORGET_LOSS_VERSION = 2
+# 3: the forget target is the answer's mentions in the reasoning and the
+# answer, not only the answer after </think> (D18; the loss is unchanged).
+FORGET_LOSS_VERSION = 3
 
 
 def _masked_token_mean(

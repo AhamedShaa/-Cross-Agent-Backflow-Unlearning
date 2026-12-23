@@ -1,0 +1,14 @@
+{
+  "run": "medqa_2d5807ba59",
+  "seed": 42,
+  "learning_rate": 1e-05,
+  "fallback_threshold": 0.5,
+  "lambda_f": 1.5,
+  "temperature": 2.0,
+  "chosen_update": 20,
+  "rule_met": true,
+  "reason": "largest forget drop within the dev limit (0.0115, forget perplexity x1.012; dev perplexity x1.038)",
+  "halted_at": 40,
+  "halt_reason": "over-damage",
+  "smoke_test": false
+}
