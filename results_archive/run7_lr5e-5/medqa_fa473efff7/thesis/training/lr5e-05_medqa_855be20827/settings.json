@@ -1,0 +1,15 @@
+{
+  "run": "medqa_855be20827",
+  "seed": 42,
+  "learning_rate": 5e-05,
+  "fallback_threshold": 0.5,
+  "lambda_f": 1.5,
+  "temperature": 2.0,
+  "chosen_update": null,
+  "rule_met": false,
+  "reason": "no checkpoint kept dev perplexity (full answers) within +5%",
+  "halted_at": 20,
+  "halt_reason": "over-damage",
+  "smoke_test": false,
+  "forget_loss_version": 2
+}

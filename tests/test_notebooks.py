@@ -75,8 +75,9 @@ def test_inspect_cell_waits_for_the_pool_under_v2(monkeypatch, capsys):
     )
     namespace["show_training_inputs"](loader.dataset)
     out = capsys.readouterr().out
-    # The forget loss on the answer content only: the forced box letter
-    assert "forget loss on the 1 answer-content tokens" in out
+    # The forget loss on the answer's mentions: here only the forced box letter
+    assert "forget loss on the 1 answer-mention tokens" in out
+    assert "per forget answer (1 answers): min 1, median 1, max 1" in out
     assert "Box letter token" in out and "RETAIN LABELS" in out
 
 

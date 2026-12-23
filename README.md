@@ -198,13 +198,18 @@ the datasets the notebook needs into the repo's `data/`.
    in {1e-5, 2e-5, 5e-5} (`OVERRIDES = {"parameter": {"learning_rate":
    2.0e-5}}`), each with `RESUME_FROM` the previous one. Each version
    trains with early stopping, saves its dev curve and stops. Training
-   takes ~147 s per update with the dev checks (measured in Run 4's
-   log), so ~5-10 h per rate at 125-250 updates: a rate may need two
-   versions. Every Step line must show `NaN guard: 0/10`; if the guard
-   fires, the run stops at the next dev check (`docs/decisions.md`, D14).
+   takes ~145-170 s per update with the dev checks; early stopping
+   halted Runs 5-7 at 20-40 updates, so one rate took 1.4-2.3 h of
+   Kaggle time in all. Every Step line must show `NaN guard: 0/10`; if
+   the guard fires, the run stops at the next dev check
+   (`docs/decisions.md`, D14). After the first minutes, check the log's
+   `Overrides:` line: it must show the rate you meant.
    The third
    shows all three rates in `thesis/lr_comparison.png`: choose the rate
-   from it (`docs/decisions.md`, Reset #11).
+   from it (`docs/decisions.md`, Reset #11). Runs 5-7 did this with the
+   answer-only target: no rate was selective (D17). With the new target
+   (D18, forget-loss version 3) 1e-5 runs first; 2e-5 and 5e-5 run only
+   if it shows some selectivity (the user's decision then).
 3. Seed 42, `LR_TUNING = False` with the chosen rate: the trained run is
    reused; the gate and the full evaluation run.
 4. Seeds 123 and 456: `LR_TUNING = False`,

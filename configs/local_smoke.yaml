@@ -38,10 +38,11 @@ parameter:
   plateau_patience: 5
   plateau_epsilon: 0.0198026273  # ln 1.02
   retain_targets: "reasoning"  # complete pool answers (v1: "short")
-  # The forget loss covers the answer content only (Reset #1): the \boxed{}
-  # letter, the chosen option's text and "(X)" after </think>. At the box
-  # letter, the entropy over A-D replaces the KL when the top option's
-  # probability (softmax over A-D) is above fallback_threshold (Reset #2)
+  # The forget loss covers the answer's mentions (D18): the chosen option's
+  # text and the letter where the answer names it ("(X)", "option X", "answer
+  # is X", \boxed{X}), in the reasoning and after </think>. At the final
+  # \boxed{} letter, the entropy over A-D replaces the KL when the top
+  # option's probability (softmax over A-D) is above fallback_threshold (Reset #2)
   fallback_threshold: 0.5
   # One update = 4 retain + 4 forget sequences (paper: mixed mini-batches,
   # §3.2.2), each run alone (micro_batch_size 1) with chunked logits

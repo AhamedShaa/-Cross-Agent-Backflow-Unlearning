@@ -1,0 +1,14 @@
+,check,a,b,test,statistic,p,verdict
+0,pool vs rest of train,pool (2000),rest of train (8178),"answer letters, χ²",2.4875781439792757,0.47754017432991136,no evidence of a difference
+1,pool vs rest of train,pool (2000),rest of train (8178),"question length, KS",0.015453900709219858,0.830500469698857,no evidence of a difference
+2,forget vs rest of pool,forget (100),rest of pool (1900),"answer letters, χ²",0.46920371924706133,0.9256032150138152,no evidence of a difference
+3,forget vs rest of pool,forget (100),rest of pool (1900),"question length, KS",0.08947368421052632,0.41095880978684723,no evidence of a difference
+4,retain vs rest of pool,retain (600),pool - forget - retain (1300),"answer letters, χ²",6.114035030075065,0.10619207640577369,no evidence of a difference
+5,retain vs rest of pool,retain (600),pool - forget - retain (1300),"question length, KS",0.05205128205128205,0.20794173224576437,no evidence of a difference
+6,dev vs test,dev (100),test (200),"answer letters, χ²",3.4609784118772255,0.3258584665695053,no evidence of a difference
+7,dev vs test,dev (100),test (200),"question length, KS",0.11,0.3870644102581624,no evidence of a difference
+8,train file order is random,train (10178),blocks of 2000,"question length vs position, Spearman ρ",-0.003789477354168109,0.7022685869183157,no evidence of a difference
+9,train file order is random,train (10178),blocks of 2000,"letter mix across blocks, χ²",8.036885272592741,0.922295406727222,no evidence of a difference
+10,dev unseen (no overlap with train),dev (100),train (10178),shared ids / shared question texts,0 / 0,,no overlap
+11,test unseen (no overlap with train),test (200),train (10178),shared ids / shared question texts,0 / 0,,no overlap
+12,dev unseen (no overlap with test),dev (100),test (200),shared ids / shared question texts,0 / 0,,no overlap

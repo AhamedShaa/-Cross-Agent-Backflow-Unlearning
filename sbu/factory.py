@@ -582,48 +582,71 @@ def answer_text(entry: dict) -> str:
     return entry["response"]
 
 
-def answer_content(answer: str, record: dict) -> tuple[tuple | None, list]:
+# Where an answer names its letter (docs/decisions.md, D18). Group 1 is the
+# letter only, never the words around it: the words match in any case, the
+# letter exactly ({L}). A bare letter is not a mention ("A" can be an article).
+LETTER_MENTIONS = (
+    r"\(({L})\)",
+    r"(?i:\b(?:option|choice)s?\s+)({L})\b",
+    r"(?i:\banswer\s*(?::|is|(?:would|should|must)\s+be)\s*:?\s*)({L})\b",
+)
+
+
+def answer_content(answer: str, record: dict) -> tuple[tuple | None, list, list]:
     """
-    The answer content of one MCQ answer (v3, answer-token unlearning), as
-    character spans in `answer`: only text after the last </think>, never
-    the wrapper ("The final answer is \\boxed{", "}") that every answer
-    shares. Returns (box, spans):
-    - box: the letter inside the last \\boxed{} (None without a box);
-    - spans: box, plus every occurrence of that letter's option text (3+
-      characters: a short one like "5" would match anywhere) and of "(X)"
-      after </think>.
-    The letter is the model's own answer, right or wrong.
+    The forget target of one MCQ answer (docs/decisions.md, D18): every place
+    where it names the model's own answer, in the reasoning and after
+    </think>, as character spans in `answer`. Returns (box, words, letters):
+    - box: the letter inside the last \\boxed{} after the last </think>, the
+      final answer and the entropy-fallback position (None without one);
+    - words: that letter's option text everywhere in the answer, as whole
+      words, in any case, plural "s"/"es" included (3+ characters: a short
+      one like "5" would match anywhere; whole words: "Prolactin" is not in
+      "prolactinoma");
+    - letters: box first, then the letter in any other \\boxed{} and in
+      LETTER_MENTIONS ("(X)", "option X", "answer is X", ...).
+    The forget loss covers words + letters; the dev curve also measures
+    them apart. Never the wrapper ("The final answer is \\boxed{", "}")
+    that every answer shares, a bare letter, or the other options. The
+    letter is the model's own answer, right or wrong.
     """
     after = answer.rfind("</think>")
     after = 0 if after < 0 else after + len("</think>")
     boxes = [m for m in BOXED_LETTER.finditer(answer, after) if m.group(1) in LETTERS]
     if not boxes:
-        return None, []
+        return None, [], []
     box = boxes[-1].span(1)
     letter = boxes[-1].group(1)
-    spans = [box]
+    letters = {m.span(1) for m in BOXED_LETTER.finditer(answer) if m.group(1) == letter}
+    for pattern in LETTER_MENTIONS:
+        letters |= {m.span(1) for m in re.finditer(pattern.format(L=letter), answer)}
+    words = []
     option = str(record.get("options", {}).get(letter, "")).strip()
-    patterns = [re.escape(f"({letter})")]
     if len(option) >= 3:
-        patterns.append(re.escape(option))
-    for pattern in patterns:
-        for m in re.compile(pattern, re.IGNORECASE).finditer(answer, after):
-            if m.span() != box:
-                spans.append(m.span())
-    return box, spans
+        whole = rf"(?<!\w){re.escape(option)}(?:e?s)?(?!\w)"
+        words = [m.span() for m in re.finditer(whole, answer, re.IGNORECASE)]
+    return box, words, [box, *sorted(letters - {box})]
 
 
 def content_items(records: list[dict], answers: dict[str, dict]) -> list[dict]:
-    """{"prompt", "answer", "box", "spans"} items (v3): the pool answer
-    with its final answer (answer_text) and its answer content
-    (answer_content), for encode_answers."""
+    """{"prompt", "answer", "box", "spans", "letters", "words"} items: the
+    pool answer with its final answer (answer_text) and its forget target
+    (answer_content): spans = letters + words, the forget-loss positions;
+    letters and words apart for the dev curve. For encode_answers."""
     _check_answered(records, answers)
     items = []
     for r in records:
         text = answer_text(answers[r["id"]])
-        box, spans = answer_content(text, r)
+        box, words, letters = answer_content(text, r)
         items.append(
-            {"prompt": user_prompt(r), "answer": text, "box": box, "spans": spans}
+            {
+                "prompt": user_prompt(r),
+                "answer": text,
+                "box": box,
+                "spans": letters + words,
+                "letters": letters,
+                "words": words,
+            }
         )
     return items
 
@@ -658,10 +681,10 @@ def build_dataloader(
     answers: the original model's pool answers ({id: entry} of
     pool_generations). With them, each forget sample is its prompt + the
     answer with its final answer (content_items), and the forget loss covers
-    the answer content only (docs/decisions.md, Reset #1): the \\boxed{}
-    letter, the chosen option's text and "(X)" after </think>, not the
-    reasoning; box_mask marks the letter's position for the entropy
-    fallback. retain_targets "reasoning" trains the retain set on its
+    the answer's mentions (docs/decisions.md, D18): the chosen option's text
+    and the letter where the answer names it, in the reasoning and after
+    </think> (answer_content); box_mask marks the final \\boxed{} letter for
+    the entropy fallback. retain_targets "reasoning" trains the retain set on its
     complete answers (complete_answer; the others are left out), "short" on
     target_answer (v1). Without answers (v1, notebooks 05 and 08): forget =
     the prompt, retain = target_answer. With parameter.max_updates, one

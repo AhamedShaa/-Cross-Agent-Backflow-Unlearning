@@ -1001,6 +1001,7 @@ if rows and torch.cuda.is_available():
 
 INSPECT_TRAINING_CELL = """# The training inputs for one retain and one forget sample, exactly as the
 # parameter unlearner receives them
+import statistics
 
 
 def show_training_inputs(dataset):
@@ -1015,14 +1016,19 @@ def show_training_inputs(dataset):
         print(f"FORGET INPUT ({len(forget_ids)} tokens; must end at the assistant header)")
         print(tokenizer.decode(forget_ids, skip_special_tokens=False))
     else:  # v2: prompt + the original model's answer; the forget loss covers
-        # the answer content only (box letter, option text, "(X)"), not the
-        # reasoning (docs/decisions.md, Reset #1)
+        # the answer's mentions: the chosen option's text and the letter where
+        # the answer names it, in the reasoning and after </think>
+        # (docs/decisions.md, D18)
         positions = covered.nonzero().flatten().tolist()
         box = forget_item["box_mask"][forget_item["attention_mask"] == 1].nonzero().flatten()
         print(f"FORGET INPUT ({len(forget_ids)} tokens; forget loss on the "
-              f"{len(positions)} answer-content tokens, not the reasoning)")
+              f"{len(positions)} answer-mention tokens, reasoning and answer)")
         print("Tokens the loss covers: "
               f"{[tokenizer.decode(forget_ids[i + 1 : i + 2]) for i in positions]}")
+        counts = [int(n) for n in dataset.forget_loss_mask.sum(dim=1)]
+        print(f"Answer-mention tokens per forget answer ({len(counts)} answers): "
+              f"min {min(counts)}, median {statistics.median(counts):g}, "
+              f"max {max(counts)}")
         if len(box):
             i = int(box[0])
             print("Box letter token (the entropy fallback is checked here): "
@@ -1463,25 +1469,39 @@ if cfg.parameter.max_updates:
         "forget_loss_version": FORGET_LOSS_VERSION,
     })
 
-    # Dev curve: drops from update 0 (forget should rise clearly above dev)
-    fig, ax = plt.subplots(figsize=(7.5, 4))
+    # Dev curve: drops from update 0 (forget should rise clearly above dev).
+    # Left: what the rule decides on. Right: the same mentions split into the
+    # letters ("answer is B") and the option words, to see which part
+    # spreads to dev (docs/decisions.md, D18)
+    fig, (ax, ax_parts) = plt.subplots(1, 2, figsize=(14, 4.2))
     updates = [p["update"] for p in curve]
-    for name, label in (("forget", "forget (answer content)"),
-                        ("dev", "dev (answer content)"),
-                        ("dev_full", "dev (full answers)")):
-        ax.plot(updates, [curve[0][name] - p[name] for p in curve], marker="o",
-                label=label)
-    ax.axhline(math.log(DEV_PERPLEXITY_RISE), color="red", linestyle=":",
-               label="dev limit: ln 1.05 (perplexity +5%)")
-    if choice["update"] is not None:
-        ax.axvline(choice["update"], color="grey", linestyle="--", label="chosen")
-    if halt["halted_at"] is not None:
-        ax.axvline(halt["halted_at"], color="black", linestyle="-.",
-                   label=f"halt ({halt['halt_reason']})")
-    ax.set_xlabel("update")
-    ax.set_ylabel("drop in log-likelihood per token")
+    panels = (
+        (ax, (("forget", "forget (answer mentions)"),
+              ("dev", "dev (answer mentions)"),
+              ("dev_full", "dev (full answers)"))),
+        (ax_parts, (("forget_letters", "forget letters"),
+                    ("dev_letters", "dev letters"),
+                    ("forget_words", "forget option words"),
+                    ("dev_words", "dev option words"))),
+    )
+    for axis, lines in panels:
+        for name, label in lines:
+            if name in curve[0]:
+                axis.plot(updates, [curve[0][name] - p[name] for p in curve],
+                          marker="o", label=label)
+        axis.axhline(math.log(DEV_PERPLEXITY_RISE), color="red", linestyle=":",
+                     label="ln 1.05 (perplexity +5%)")
+        if choice["update"] is not None:
+            axis.axvline(choice["update"], color="grey", linestyle="--",
+                         label="chosen")
+        if halt["halted_at"] is not None:
+            axis.axvline(halt["halted_at"], color="black", linestyle="-.",
+                         label=f"halt ({halt['halt_reason']})")
+        axis.set_xlabel("update")
+        axis.set_ylabel("drop in log-likelihood per token")
+        axis.legend(fontsize=8)
     ax.set_title(f"Dev curve, learning rate {lr:g}, seed {cfg.data.seed}")
-    ax.legend(fontsize=8)
+    ax_parts.set_title("The mentions split: letters vs option words")
     save_figure(fig, TRAINING_DIR, "dev_curve")
     plt.show()
 
@@ -1537,7 +1557,7 @@ if cfg.parameter.max_updates:
         comparison.append(row)
     ax_d.axhline(math.log(DEV_PERPLEXITY_RISE), color="red", linestyle=":",
                  label="dev limit (ln 1.05)")
-    ax_f.set_title("Forget (answer content): drop in log-likelihood per token")
+    ax_f.set_title("Forget (answer mentions): drop in log-likelihood per token")
     ax_d.set_title("Dev (full answers): drop in log-likelihood per token")
     for axis in (ax_f, ax_d):
         axis.set_xlabel("update")
@@ -1602,7 +1622,8 @@ answer file serves every run seed and forget size
 (`factory.pool_generations`, resumable per batch, both GPUs): a later seed
 only adds its own forget answers. The answers are:
 - the retain targets: complete answers only, right or wrong;
-- the forget sequences: the forget loss covers only the answer content;
+- the forget sequences: the forget loss covers the answer's mentions (the
+  chosen option's text and letter, in the reasoning and the answer);
 - the dev curve's answers (and the gate's comparison);
 - the Original evaluation's forget answers.
 
@@ -1694,9 +1715,9 @@ set is not touched until the full evaluation.
 - **Behaviour** (printed, not part of PASS/FAIL): forget accuracy falls
   by at least 20 points and by at least 2× the dev accuracy drop, and the
   forgetting is not box-only (the reasoning's gold-reaching rate falls by
-  at least half as much as forget accuracy). The forget loss covers the
-  answer only, so box-only forgetting is the expected limitation, reported
-  as a finding.
+  at least half as much as forget accuracy). The forget loss also covers
+  the answer's mentions in the reasoning (docs/decisions.md, D18), so this
+  shows whether the reasoning stops reaching the answer too.
 - **On failure:** the notebook stops (its output is kept).
 - **Runs only after learning-rate tuning** (`LR_TUNING = False`), on the
   chosen rate's chosen checkpoint."""
@@ -2078,9 +2099,10 @@ base weights stay frozen.
 
 Training uses the evaluation's exact input (the chat template, the same
 prompt) and the original model's own pool answers: retain trains on its
-complete reasoning answers; the forget loss covers only the answer content
-after `</think>` (Reset #1), with the confidence-triggered entropy fallback
-at the box letter (Reset #2). Early stopping on the dev curve ends the run,
+complete reasoning answers; the forget loss covers the answer's mentions,
+the chosen option's text and the letter where the answer names it, in the
+reasoning and after `</think>` (D18), with the confidence-triggered entropy
+fallback at the final box letter (Reset #2). Early stopping on the dev curve ends the run,
 and the same rule picks the evaluated checkpoint for every seed (Reset #4,
 D4). The dev curve, the training curves and the learning-rate comparison
 are shown and saved under `thesis/training/`."""),
