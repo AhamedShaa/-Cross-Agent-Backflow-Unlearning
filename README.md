@@ -219,6 +219,13 @@ the datasets the notebook needs into the repo's `data/`.
    the seed's new forget questions (~1-2 h), then training with early
    stopping, the gate and the evaluation (~14-15 h in all). Each seed
    applies the same stopping and selection rule to its own dev curve.
+5. The last session's aggregation cell (the notebook's last cell) gives
+   the per-seed results, mean ± std and McNemar's paired test per seed
+   and split (`docs/decisions.md`, D20).
+
+Scope of the thesis (`docs/decisions.md`, D21): MedQA, QF = 100, SBU only,
+three seeds. Notebooks 04, 05 and 08 (the multi-agent extension) are not
+run: future work.
 
 **Run**
 1. Smoke test, interactively: leave `SMOKE_TEST = True` and Run All
@@ -307,7 +314,7 @@ Download, or `kaggle kernels output <user>/<notebook-slug> -p
 | **Thesis: dev curve, training curves, settings per learning rate** | `.../thesis/training/lr<rate>_<run id>/` |
 | **Thesis: learning-rate comparison** | `.../thesis/lr_comparison.{csv,png,pdf}` |
 | **Thesis: gate and Original vs SBU table** | `.../thesis/results/` |
-| **Thesis: per-seed and mean ± std tables (paired drops)** | `sbu_results/thesis/` |
+| **Thesis: per-seed and mean ± std tables (paired drops), McNemar's paired tests** | `sbu_results/thesis/` (`paired_tests_<dataset>_qf<qf>.csv`) |
 
 ### 3b. Checking the answer parser
 
@@ -414,6 +421,7 @@ Our choices, not from the paper (reasons in `docs/decisions.md`):
 | Open-ended scoring | gpt-4o-mini via OpenRouter, temperature 0, cached | LLM-as-judge for answers without options |
 | Sampling | Seeded simple random samples; dev from the held-out dev split; checks in the notebook | The data has no content groups to stratify on; samples of 600-2,000 keep the letter mix within ~1-1.5 points (`docs/decisions.md`, D2, D3) |
 | Seeds | Mean ± std over seeds 42, 123, 456, with per-seed paired drops | The seed changes the forget set, LoRA init, the random reference, batch order and evaluation sampling; pool, retain, dev, test, the learning rate and the selection rule are fixed (D4-D6) |
+| Significance | McNemar's exact paired test per seed and split (Original vs SBU on the same questions), Holm's correction over a seed's three splits | Not in the paper (mean ± std only, §4.1); McNemar's test compares two classifiers on one test set (Dietterich 1998; `docs/decisions.md`, D20) |
 | Generalisation (Gen) | 200 random questions of another dataset (MedQA → MedMCQA validation, else MedQA test) | The paper's "held-out QA benchmarks" are not named (§4.1) |
 
 ## Baselines (planned, not implemented yet)
