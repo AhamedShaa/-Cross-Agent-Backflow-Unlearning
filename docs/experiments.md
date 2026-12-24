@@ -591,3 +591,88 @@ deleted it and re-ran with the right line (Run 7). Lesson: after editing
 - **Mechanics confirmed:** the NaN-guard fix (0 firings), early stopping
   (all three halted on over-damage), the halt memory (the repeat), the
   thesis export (one cumulative zip per version).
+
+## Run 8: lr 1e-5, forget target: the answer's mentions
+
+**Learning-rate tuning at 1e-5, seed 42, with forget-loss version 3
+(Kaggle version 5 of notebook 03). Valid; not selective.** The first run of
+the new forget target
+([D18](decisions.md#d18-forget-target-the-answers-mentions-in-the-reasoning-and-in-the-answer)):
+the forget loss covers every mention of the answer in the forget answer,
+in the reasoning and after `</think>` (the option's words and the letter
+mentions). The loss, the settings and the stopping rule are those of
+Runs 5–7. The order was 1e-5 first, 2e-5 and 5e-5 only if it shows some
+selectivity (README, "Experiment order").
+
+- Archive: [run8_lr1e-5_mentions/](../results_archive/run8_lr1e-5_mentions/)
+- Notebook with outputs: `notebooks/kaggle_runs/03_medqa_run8_lr1e-5_mentions_v5.ipynb`
+- Commit: `8001145` (PR #3's merge), deduced (see the archive README). Tag
+  `run8-lr1e-5-mentions` marks the commit that archives it.
+
+### Setup
+| | |
+|---|---|
+| Learning rate | 1e-5 (`OVERRIDES = {}`; the log: `Overrides: none`) |
+| Kaggle version (slug) | "v5 lr 1e-5 mentions" (`v5-lr-1e-5-mentions`) |
+| Resumed from | Run 7's output |
+| Finished before (+05:30, log download) | 2026-12-23 22:17 |
+| Kaggle time | 1.65 h (training: 30 updates, ~138 s each with the dev checks) |
+| Training run | `medqa_8fab7b1957` (forget-loss version 3) |
+
+As in Runs 5–7: `configs/kaggle.yaml`, `SMOKE_TEST = False`,
+`LR_TUNING = True`; eval folder `medqa_fa473efff7`; 850 pool + 200 test +
+200 gen answers restored, none generated; the same sampling p-values.
+The forget input: 2 to 296 answer-mention tokens per forget answer (median
+44.5), as measured locally for D18. `NaN guard` 0 at all 30 updates
+(`per_update.csv`). The fallback fired at every forget box (4 of 4 per
+update).
+
+### Dev curve (drops from update 0; the +5% limit is ln 1.05 = 0.049)
+"Mentions" = the forget-loss positions; "letters" and "words" split them
+(measured only, used by no rule).
+
+| Update | Forget (mentions) | Dev (mentions) | Forget (full) | Dev (full) | Forget letters | Dev letters | Forget words | Dev words | Forget letter conf. | Dev letter conf. |
+|---|---|---|---|---|---|---|---|---|---|---|
+| 0 (values) | −0.0708 | −0.0685 | −0.2929 | −0.3039 | −0.1089 | −0.1220 | −0.0632 | −0.0589 | 0.9954 | 0.9956 |
+| **10 (chosen)** | 0.0114 | 0.0110 | 0.0364 | 0.0349 (×1.036) | 0.0266 | 0.0264 | 0.0084 | 0.0083 | 0.9947 | 0.9939 |
+| 20 | 0.0279 | 0.0265 | 0.0862 | 0.0826 (×1.086) | 0.0637 | 0.0632 | 0.0207 | 0.0199 | 0.9937 | 0.9911 |
+| 30 (halt) | 0.0422 | 0.0401 | 0.1231 | 0.1181 (×1.125) | 0.0948 | 0.0940 | 0.0318 | 0.0304 | 0.9927 | 0.9885 |
+
+The letter rate (the box letter still the top letter) is 1.0 on forget and
+dev at every checkpoint.
+
+### Training log (Step lines and `per_update.csv`, mean of 10 updates)
+| Updates | Forget loss | CE | Fallback fired | NaN guard |
+|---|---|---|---|---|
+| 1–10 / 11–20 / 21–30 | 42.55 / 39.87 / 34.65 | 0.254 / 0.289 / 0.316 | 40/40 each | 0/10 each |
+
+### Finding
+- **Not selective.** Forget and dev fall together: at the chosen update
+  0.0114 vs 0.0110 on the mentions, 0.0364 vs 0.0349 on the full answers.
+  On the chart the two lines lie on top of each other.
+- **The letters and the words spread alike.** Forget and dev letters fall
+  by the same amount (0.0266 vs 0.0264 at update 10), and so do the option
+  words (0.0084 vs 0.0083). So the loss lowers the model's confidence in
+  naming *any* answer, not in this forget set's answers. The letters fall
+  about 3× faster than the words.
+- **The whole answer degrades faster than the mentions.** Dev's full
+  answers fall about 3× more than dev's mentions (0.0349 vs 0.0110 at
+  update 10). The +5% limit was crossed between updates 10 and 20.
+- **What the user sees does not change.** The forget box letter stays the
+  top letter for all 100 answers; its mean top-letter probability goes
+  only from 0.9954 to 0.9927.
+- **Compared with the answer-only target at 1e-5 (Run 5):** the same
+  pattern, faster. Forget and dev full-answer drops are nearly equal in
+  both. At update 10, Run 8's dev full-answer drop is 0.0349 vs Run 5's
+  0.0142, and it halted at 30 vs 40. The forget loss is larger too (42.6 vs
+  30.7 over updates 1–10): the mentions are ~5× more tokens per answer
+  (median 44.5 vs 8.5).
+- **Mechanics confirmed:** the new selector and masks run on the real
+  model (FORGET INPUT and the per-answer counts as measured locally); the
+  letters/words measures and the chart's second panel work; the comparison
+  leaves out the version-2 runs (D13).
+- **Verdict:** not selective by rule #11 (decided with the user,
+  2026-12-23). 2e-5 and 5e-5 do not run with this target. The next step is
+  [D19](decisions.md#d19-run-8-is-not-selective-evaluate-run-6-on-three-seeds):
+  `main` goes back to the answer-only target, and Run 6 (2e-5, update 10),
+  the pre-registered rule's pick, gets the full evaluation on three seeds.

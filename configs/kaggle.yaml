@@ -49,8 +49,9 @@ parameter:
   lambda_f: 1.5
   temperature: 2.0
   # Tuned on dev over {1e-5, 2e-5, 5e-5} (docs/decisions.md, Reset #3):
-  # OVERRIDES = {"parameter": {"learning_rate": 2.0e-5}}
-  learning_rate: 1.0e-5
+  # 2e-5, the rule's pick (Run 6; D19), fixed for every seed. Another rate:
+  # OVERRIDES = {"parameter": {"learning_rate": 1.0e-5}}
+  learning_rate: 2.0e-5
   # Training length: early stopping on the dev curve (Reset #4). A dev check
   # every checkpoint_every updates; halt after overdamage_patience checks in
   # a row with dev perplexity (full answers) > +5%, or on a plateau: the
@@ -65,11 +66,10 @@ parameter:
   plateau_patience: 5
   plateau_epsilon: 0.0198026273  # ln 1.02
   retain_targets: "reasoning"  # complete pool answers (v1: "short")
-  # The forget loss covers the answer's mentions (D18): the chosen option's
-  # text and the letter where the answer names it ("(X)", "option X", "answer
-  # is X", \boxed{X}), in the reasoning and after </think>. At the final
-  # \boxed{} letter, the entropy over A-D replaces the KL when the top
-  # option's probability (softmax over A-D) is above fallback_threshold (Reset #2)
+  # The forget loss covers the answer content only (Reset #1): the \boxed{}
+  # letter, the chosen option's text and "(X)" after </think>. At the box
+  # letter, the entropy over A-D replaces the KL when the top option's
+  # probability (softmax over A-D) is above fallback_threshold (Reset #2)
   fallback_threshold: 0.5
   # One update = 4 retain + 4 forget sequences (paper: mixed mini-batches,
   # §3.2.2), each run alone (micro_batch_size 1) with chunked logits

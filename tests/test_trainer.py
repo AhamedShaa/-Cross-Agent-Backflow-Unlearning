@@ -799,29 +799,6 @@ def _dev_sets(ds):
     return {"forget": forget, "dev": forget}
 
 
-def test_the_dev_curve_records_letters_and_words_apart():
-    # docs/decisions.md, D18: measured from the same pass, not decided on
-    ds = _answer_dataset()
-    letter = torch.zeros_like(ds.forget_loss_mask)
-    letter[:, 9] = 1
-    word = torch.zeros_like(ds.forget_loss_mask)
-    word[:, 6:8] = 1
-    enc = {
-        "input_ids": ds.forget_ids,
-        "attention_mask": ds.forget_mask,
-        "loss_mask": letter | word,
-        "letter_mask": letter,
-        "word_mask": word,
-    }
-    unlearner = _v2_unlearner(micro_batch_size=1)
-    unlearner.dev_sets = {"forget": enc, "dev": enc}
-    unlearner._dev_check(0)
-    point = unlearner.dev_curve[0]
-    for name in ("forget", "dev"):
-        assert {name, f"{name}_letters", f"{name}_words"} <= set(point)
-        assert point[f"{name}_letters"] != point[f"{name}_words"]
-
-
 def test_dev_curve_and_adapters_saved_at_every_checkpoint(tmp_path):
     ds = _answer_dataset()
     loader = create_dataloader(ds, batch_size=8, forget_per_batch=4, num_batches=5)
@@ -1139,28 +1116,17 @@ def test_answer_stats_measure_content_full_answers_and_the_box_letter():
     box = torch.zeros_like(ds.forget_loss_mask)
     box[:, 9] = 1
     letters = [int(t) for t in ds.forget_ids[:, 10]]  # the tokens after the box
-    word = torch.zeros_like(ds.forget_loss_mask)
-    word[:, 8] = 1
     encoding = {
         "input_ids": ds.forget_ids,
         "attention_mask": ds.forget_mask,
         "loss_mask": content,
         "full_mask": ds.forget_loss_mask,
         "box_mask": box,
-        "letter_mask": box,  # the content split: a letter at 9, a word at 8
-        "word_mask": word,
         "letter_ids": letters,
     }
     unlearner = _v2_unlearner(micro_batch_size=1)
     stats = unlearner.answer_stats(encoding)
     assert stats["ll"] < 0 and stats["ll_full"] < 0 and stats["ll"] != stats["ll_full"]
-    # Letters and words apart (D18): one position each per answer, so the
-    # content mean is their average
-    assert stats["ll_letters"] != stats["ll_words"]
-    assert stats["ll"] == pytest.approx((stats["ll_letters"] + stats["ll_words"]) / 2)
-    # No word in any answer: no "ll_words" (not 0, which would read as certainty)
-    no_words = unlearner.answer_stats({**encoding, "word_mask": torch.zeros_like(word)})
-    assert "ll_words" not in no_words and "ll_letters" in no_words
     assert 0 <= stats["letter_rate"] <= 1 and 0 < stats["letter_mass"] <= 1
     # The top option probability over the letters, what the fallback checks
     assert 1 / len(set(letters)) <= stats["letter_conf"] <= 1

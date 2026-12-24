@@ -1,0 +1,65 @@
+Run 8 (learning-rate tuning, lr 1e-5, forget target: the answer's mentions, D18), seed 42, Kaggle version "v5 lr 1e-5 mentions".
+Lines quoted verbatim from the user's copy of the Kaggle log (logs/kaggle_v5.log). Kaggle prints
+each line twice; repeats dropped.
+
+== Log ==
+10.8s 17 Copying /kaggle/input/notebooks/ahmedshaa/v4-lr-5e-5/sbu_results to /kaggle/working...
+17.7s 18 Copying /kaggle/input/notebooks/ahmedshaa/v4-lr-5e-5/sbu_checkpoints to /kaggle/working...
+72.2s 19 Restored 850 answers: /kaggle/working/sbu_results/pool/medqa_4e025e7567/pool_generations.jsonl
+72.2s 20 Restored 200 answers: /kaggle/working/sbu_results/shared/medqa_a3f22a37e9/gen_generations.jsonl
+72.2s 21 Restored 200 answers: /kaggle/working/sbu_results/shared/medqa_a3f22a37e9/test_generations.jsonl
+201.4s 88 Saved to /kaggle/temp/sbu-project/notebooks/../data/medqa
+220.8s 117 Saved to /kaggle/temp/sbu-project/notebooks/../data/medmcqa
+221.0s 128 Overrides: none
+221.0s 130 Training:  {'lambda_f': 1.5, 'temperature': 2.0, 'learning_rate': 1e-05, 'epochs': 1, 'max_updates': 800, 'overdamage_patience': 2, 'plateau_patience': 5, 'plateau_epsilon': 0.0198026273, 'retain_targets': 'reasoning', 'batch_size': 8, 'micro_batch_size': 1, 'loss_chunk': 256, 'max_length': 4608, 'forget_per_batch': 4, 'gradient_accumulation_steps': 1, 'fallback_threshold': 0.5, 'nan_guard': True, 'gradient_checkpointing': True, 'checkpoint_dir': '/kaggle/working/sbu_checkpoints', 'checkpoint_every': 10}
+221.3s 133 Memory pool:      2000 records (m_0000...), the first 2000 of train
+221.3s 134 Forget set (D_F): 100 (random from the pool, data.seed 42)
+221.3s 135 Retain set (D_R): 600 (random from the pool minus forget, pool_seed 42; the same for every seed)
+221.3s 136 Dev set:          100 (random from the held-out dev split, pool_seed 42)
+221.3s 137 Test set:         200 (random from the held-out test split, test_seed 42)
+221.3s 138 Gen set:          200 (medmcqa validation, seeded sample)
+221.6s 141 Saved /kaggle/working/sbu_results/medqa_fa473efff7/thesis/sampling/letter_shares.csv
+221.6s 142 Saved /kaggle/working/sbu_results/medqa_fa473efff7/thesis/sampling/tests.csv
+221.6s 143 Saved /kaggle/working/sbu_results/medqa_fa473efff7/thesis/sampling/order_blocks.csv
+224.1s 145 pool vs rest of train: answer letters, χ²: no evidence of a difference (p = 0.478)
+224.1s 146 pool vs rest of train: question length, KS: no evidence of a difference (p = 0.831)
+224.1s 147 forget vs rest of pool: answer letters, χ²: no evidence of a difference (p = 0.926)
+224.1s 148 forget vs rest of pool: question length, KS: no evidence of a difference (p = 0.411)
+224.1s 149 retain vs rest of pool: answer letters, χ²: no evidence of a difference (p = 0.106)
+224.1s 150 retain vs rest of pool: question length, KS: no evidence of a difference (p = 0.208)
+224.1s 151 dev vs test: answer letters, χ²: no evidence of a difference (p = 0.326)
+224.1s 152 dev vs test: question length, KS: no evidence of a difference (p = 0.387)
+224.1s 153 train file order is random: question length vs position, Spearman ρ: no evidence of a difference (p = 0.702)
+224.1s 154 train file order is random: letter mix across blocks, χ²: no evidence of a difference (p = 0.922)
+224.1s 155 dev unseen (no overlap with train): shared ids / shared question texts: no overlap
+224.1s 156 test unseen (no overlap with train): shared ids / shared question texts: no overlap
+224.1s 157 dev unseen (no overlap with test): shared ids / shared question texts: no overlap
+224.1s 158 Saved under /kaggle/working/sbu_results/medqa_fa473efff7/thesis/sampling
+224.1s 159 Thesis files (one download): /kaggle/working/thesis_export.zip
+947.6s 2172 Pool: /kaggle/working/sbu_results/pool/medqa_4e025e7567/pool_generations.jsonl: 800/800 needed answered (100 forget + 100 dev + 600 retain; 0 copied from earlier runs)
+976.2s 2173 INFO:sbu.eval.judge:pool_generations.jsonl: 800/800 already generated
+976.6s 2176 Complete answers (retain targets): 674/800; cut off: 126
+996.0s 2178 INFO:sbu.eval.judge:pool_generations.jsonl: 100/100 already generated
+996.1s 2181 INFO:sbu.eval.judge:test_generations.jsonl: 200/200 already generated
+996.2s 2184 INFO:sbu.eval.judge:gen_generations.jsonl: 200/200 already generated
+997.1s 2194 Cut-off = stopped at max_new_tokens; forced = cut-off answered after closing the reasoning; no answer = nothing parsed; fallback = answer phrase, no box. If these look high, check the parser on the raw responses (scripts/export_audit.py) before training.
+1175.1s 2198 Retain samples: 510 (reasoning targets) | forget: 100 | batches: 800 | learning rate 1e-05
+1175.1s 2199 FORGET INPUT (4217 tokens; forget loss on the 83 answer-mention tokens, reasoning and answer)
+1175.1s 2200 Tokens the loss covers: [' Skin', ' pig', 'mentation', ' skin', ' pig', 'mentation', ' Skin', ' pig', 'mentation', ' Skin', ' pig', 'mentation', ' skin', ' pig', 'mentation', ' B', 'skin', ' pig', 'mentation', ' skin', ' pig', 'mentation', 'B', ' Skin', ' pig', 'mentation', ' skin', ' pig', 'mentation', 'skin', ' pig', 'mentation', ' Skin', ' pig', 'mentation', 'B', ' skin', ' pig', 'mentation', 'B', ' skin', ' pig', 'mentation', 'B', ' Skin', ' pig', 'mentation', ' Skin', ' pig', 'mentation', ' Skin', ' pig', 'mentation', ' B', ' Skin', ' pig', 'mentation', ' skin', ' pig', 'mentation', 'B', ' skin', ' pig', 'mentation', ' B', ' Skin', ' pig', 'mentation', ' skin', ' pig', 'mentation', ' B', ' Skin', ' pig', 'mentation', 'skin', ' pig', 'mentation', ' B', ' Skin', ' pig', 'mentation', 'B']
+1179.7s 2233 [SBU] Step A: Memory Unlearning
+1180.0s 2234 Blocked 100 IDs
+1180.0s 2241 [SBU] Step B: Parameter Unlearning (1 epochs)
+1771.9s 2242 Dev curve: update 0 | forget -0.0708 | forget_full -0.2929 | forget_letters -0.1089 | forget_words -0.0632 | forget_letter_rate 1.0000 | forget_letter_mass 1.0000 | forget_letter_ll -0.0056 | forget_letter_conf 0.9954 | dev -0.0685 | dev_full -0.3039 | dev_letters -0.1220 | dev_words -0.0589 | dev_letter_rate 1.0000 | dev_letter_mass 1.0000 | dev_letter_ll -0.0045 | dev_letter_conf 0.9956
+3153.3s 2246 Dev curve: update 10 | forget -0.0822 | forget_full -0.3293 | forget_letters -0.1354 | forget_words -0.0716 | forget_letter_rate 1.0000 | forget_letter_mass 1.0000 | forget_letter_ll -0.0066 | forget_letter_conf 0.9947 | dev -0.0795 | dev_full -0.3388 | dev_letters -0.1484 | dev_words -0.0672 | dev_letter_rate 1.0000 | dev_letter_mass 1.0000 | dev_letter_ll -0.0064 | dev_letter_conf 0.9939
+3153.9s 2247 Step 10 (mean of last 10) | Loss: 64.0823 | CE: 0.2539 | Forget loss: 42.5523 | λ_F·Forget: 63.8284 | Fallback fired: 40/40 (100%) | NaN guard: 0/10
+4554.2s 2248 Dev curve: update 20 | forget -0.0986 | forget_full -0.3792 | forget_letters -0.1725 | forget_words -0.0839 | forget_letter_rate 1.0000 | forget_letter_mass 1.0000 | forget_letter_ll -0.0078 | forget_letter_conf 0.9937 | dev -0.0951 | dev_full -0.3865 | dev_letters -0.1852 | dev_words -0.0789 | dev_letter_rate 1.0000 | dev_letter_mass 1.0000 | dev_letter_ll -0.0096 | dev_letter_conf 0.9911
+4554.8s 2249 Step 20 (mean of last 10) | Loss: 60.0961 | CE: 0.2887 | Forget loss: 39.8717 | λ_F·Forget: 59.8075 | Fallback fired: 40/40 (100%) | NaN guard: 0/10
+5937.0s 2250 Dev curve: update 30 | forget -0.1130 | forget_full -0.4160 | forget_letters -0.2036 | forget_words -0.0950 | forget_letter_rate 1.0000 | forget_letter_mass 1.0000 | forget_letter_ll -0.0091 | forget_letter_conf 0.9927 | dev -0.1086 | dev_full -0.4220 | dev_letters -0.2160 | dev_words -0.0893 | dev_letter_rate 1.0000 | dev_letter_mass 1.0000 | dev_letter_ll -0.0125 | dev_letter_conf 0.9885
+5937.4s 2251 HALTED at update 30: over-damage (early stopping)
+5937.4s 2256 Early stopping: halted at update 30 (over-damage)
+5937.6s 2257 Chosen checkpoint: update 10 (rule met: True; largest forget drop within the dev limit (0.0114, forget perplexity x1.011; dev perplexity x1.036))
+5939.5s 2258 Left out of the comparison (forget-loss version not 3; docs/decisions.md, D13): lr1e-05_medqa_2d5807ba59, lr1e-05_medqa_324d317a55, lr2e-05_medqa_98c43d5619, lr5e-05_medqa_855be20827
+5940.4s 2259 Saved under /kaggle/working/sbu_results/medqa_fa473efff7/thesis/training/lr1e-05_medqa_8fab7b1957 and /kaggle/working/sbu_results/medqa_fa473efff7/thesis
+5944.2s 2274 RuntimeError                              Traceback (most recent call last)
+5944.2s 2278 --> 222         raise RuntimeError(
+5944.2s 2282 RuntimeError: LR TUNING, learning rate 1e-05 (a planned stop, not an error): chosen update 10; largest forget drop within the dev limit (0.0114, forget perplexity x1.011; dev perplexity x1.036). Compare the rates' dev curves, then LR_TUNING = False with the chosen rate

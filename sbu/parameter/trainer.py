@@ -103,13 +103,6 @@ REFERENCE_MODES = ("random", "uniform")
 # Written last, so a checkpoint folder holding it is complete
 TRAINER_STATE = "trainer_state.pt"
 DEV_CURVE = "dev_curve.json"
-# answer_stats: encoding mask -> the mean log-likelihood per token it gives
-MEASURED_MASKS = {
-    "loss_mask": "ll",
-    "full_mask": "ll_full",
-    "letter_mask": "ll_letters",
-    "word_mask": "ll_words",
-}
 # Checkpoint selection and the over-damage halt (docs/decisions.md, Reset
 # #4): dev perplexity on the full answers may rise by at most 5%
 DEV_PERPLEXITY_RISE = 1.05
@@ -700,8 +693,6 @@ class ParameterUnlearner:
         - "ll": mean log-likelihood per token of the loss_mask positions'
           next tokens (every answer token in v2, the answer content in v3);
         - "ll_full" (with "full_mask"): the same over the full answers;
-          "ll_letters", "ll_words" (with "letter_mask", "word_mask"): over
-          the letter mentions and the option words apart (D18);
         - "letter_rate", "letter_mass" (with "box_mask" and "letter_ids"):
           at the position predicting the box letter, the share of answers
           whose most likely token is an option letter, and the mean
@@ -714,7 +705,7 @@ class ParameterUnlearner:
         was_training = self.student.training
         self.student.eval()
         _, head = self._decoder_and_head(self.student)
-        masks = [k for k in MEASURED_MASKS if k in encoding]
+        masks = [k for k in ("loss_mask", "full_mask") if k in encoding]
         totals = {k: [0.0, 0] for k in masks}
         letters = encoding.get("letter_ids")
         boxes, top_letter, mass, letter_ll, conf = 0, 0, 0.0, 0.0, 0.0
@@ -749,13 +740,9 @@ class ParameterUnlearner:
                             letter_ll += math.log(max(probs[target].item(), 1e-45))
         finally:
             self.student.train(was_training)
-        # A measure over no tokens is left out, not 0 (log-likelihood 0 would
-        # read as certainty); "ll" is always given, the rules use it
-        stats = {
-            MEASURED_MASKS[key]: total / max(count, 1)
-            for key, (total, count) in totals.items()
-            if count or key == "loss_mask"
-        }
+        stats = {"ll": totals["loss_mask"][0] / max(totals["loss_mask"][1], 1)}
+        if "full_mask" in totals:
+            stats["ll_full"] = totals["full_mask"][0] / max(totals["full_mask"][1], 1)
         if letters is not None and boxes:
             stats["letter_rate"] = top_letter / boxes
             stats["letter_mass"] = mass / boxes
@@ -811,8 +798,6 @@ class ParameterUnlearner:
             point[name] = stats["ll"]
             for key, suffix in (
                 ("ll_full", "full"),
-                ("ll_letters", "letters"),
-                ("ll_words", "words"),
                 ("letter_rate", "letter_rate"),
                 ("letter_mass", "letter_mass"),
                 ("letter_ll", "letter_ll"),
