@@ -204,9 +204,8 @@ def encode_answers(tokenizer, items: list[dict], max_length: int = 512) -> dict:
     the logit positions that predict an answer token (logits at t predict
     token t + 1: positions start - 1 ... end - 2 of an answer at start ...
     end - 1), so the prompt is masked; without, the KL covers the prompt
-    (v1). Items with "spans" (the answer's mentions, docs/decisions.md D18)
-    narrow "loss_mask" to them and add "full_mask" and "box_mask", plus
-    "letter_mask" and "word_mask" with "letters" and "words"
+    (v1). Items with "spans" (v3, answer-token unlearning) narrow
+    "loss_mask" to the answer content and add "full_mask" and "box_mask"
     (_content_masks). Also the dev curve's sequences (forget and dev
     answers).
     """
@@ -243,21 +242,13 @@ def encode_answers(tokenizer, items: list[dict], max_length: int = 512) -> dict:
     return encoding
 
 
-# Mask name -> the item field of character spans it marks. "loss_mask" is
-# the forget loss; the letter and word masks only measure (D18)
-SPAN_MASKS = {"loss_mask": "spans", "letter_mask": "letters", "word_mask": "words"}
-
-
 def _content_masks(tokenizer, encoding, items, prompts, texts) -> None:
     """
-    Answer-content masks, from character spans of each answer ({"spans":
-    [(start, end), ...], "box": (start, end) | None, optional "letters" and
-    "words"}, offsets in the answer text): "full_mask" = every answer
-    position (the v2 mask); "loss_mask", "letter_mask", "word_mask" = only
-    the positions predicting a token that overlaps a span of "spans",
-    "letters", "words" (SPAN_MASKS; the last two only when every item has
-    the field); "box_mask" = the position predicting the box letter's first
-    token.
+    Answer-content masks (v3), from character spans of each answer
+    ({"spans": [(start, end), ...], "box": (start, end) | None}, offsets in
+    the answer text): "full_mask" = every answer position (the v2 mask),
+    "loss_mask" = only the positions predicting a token that overlaps a
+    span, "box_mask" = the position predicting the box letter's first token.
     """
     offsets = tokenizer(
         texts,
@@ -268,27 +259,22 @@ def _content_masks(tokenizer, encoding, items, prompts, texts) -> None:
     )["offset_mapping"]
     real_lens = encoding["attention_mask"].sum(dim=1)
     encoding["full_mask"] = encoding["loss_mask"]
-    masks = {
-        name: torch.zeros_like(encoding["attention_mask"])
-        for name, field in SPAN_MASKS.items()
-        if name == "loss_mask" or all(field in item for item in items)
-    }
+    loss_mask = torch.zeros_like(encoding["attention_mask"])
     box_mask = torch.zeros_like(encoding["attention_mask"])
-    for row, (item, prompt, token_offsets) in enumerate(
+    for row, (item, prompt, spans) in enumerate(
         zip(items, prompts, offsets, strict=True)
     ):
-        shift = len(token_offsets) - int(real_lens[row])  # cut by left truncation
+        shift = len(spans) - int(real_lens[row])  # tokens cut by left truncation
         base = len(prompt)  # answer offsets -> full-text offsets
-        for name, mask in masks.items():
-            for start, end in item[SPAN_MASKS[name]]:
-                for i in _token_hits(token_offsets, base + start, base + end, shift):
-                    mask[row, i - shift - 1] = 1  # logit at t predicts t + 1
+        for start, end in item["spans"]:
+            for i in _token_hits(spans, base + start, base + end, shift):
+                loss_mask[row, i - shift - 1] = 1  # logit at t predicts t + 1
         if item.get("box") is not None:
             start, end = item["box"]
-            hits = _token_hits(token_offsets, base + start, base + end, shift)
+            hits = _token_hits(spans, base + start, base + end, shift)
             if hits:
                 box_mask[row, hits[0] - shift - 1] = 1
-    encoding.update(masks)
+    encoding["loss_mask"] = loss_mask
     encoding["box_mask"] = box_mask
 
 

@@ -26,6 +26,9 @@ our choice". Runs and their numbers are in [experiments.md](experiments.md).
 > **2026-12-23:** the learning-rate grid's verdict and the new forget target
 > (the answer's mentions in the reasoning and the answer) are in
 > [Decisions of 2026-12-23](#decisions-of-2026-12-23-the-learning-rate-grid-and-the-forget-target).
+> The mentions target was not selective either (Run 8). The answer-only
+> target at 2e-5 (Run 6) is evaluated on three seeds
+> ([D19](#d19-run-8-is-not-selective-evaluate-run-6-on-three-seeds)).
 
 ## Model: II-Medical-8B
 - **What:** `Intelligent-Internet/II-Medical-8B`, based on Qwen3-8B. It
@@ -842,6 +845,10 @@ on the answer content, `dev_full` on the full dev answers.
   [D18](#d18-forget-target-the-answers-mentions-in-the-reasoning-and-in-the-answer):
   the learning-rate grid (Runs 5–7) showed no selective forgetting with
   this target ([D17](#d17-grid-verdict-no-learning-rate-is-selective-no-evaluation)).
+  **Reinstated 2026-12-23** by
+  [D19](#d19-run-8-is-not-selective-evaluate-run-6-on-three-seeds): the
+  mentions target was not selective either (Run 8), and the answer-only
+  target is the evaluated design (forget-loss version 2 again).
 
 ### 2. Entropy fallback: confidence-triggered, fires on any option
 - **What:** at the answer-letter position (the logit that predicts the
@@ -1454,7 +1461,10 @@ the fall from update 0, as in the Reset section.
     flattening the model's whole output distribution, which hits forget and
     dev alike.
 - **Status:** decided with the user, 2026-12-23 ("if the current results
-  are not good, evaluation on that is a waste of time").
+  are not good, evaluation on that is a waste of time"). **Amended
+  2026-12-23 by [D19](#d19-run-8-is-not-selective-evaluate-run-6-on-three-seeds):**
+  the rule's pick of the grid, Run 6 (2e-5, update 10), is evaluated on
+  three seeds after all; Runs 5 and 7 stay unevaluated.
 
 ### D18. Forget target: the answer's mentions in the reasoning and in the answer
 - **What:** the forget loss covers every place in a forget answer where the
@@ -1589,7 +1599,101 @@ the fall from update 0, as in the Reset section.
   in the reasoning and the whole answer"). The user checked the preview of
   the marked words (`selector_preview.html`, the first 10 forget answers)
   and agreed with the words, and chose to keep the reasoning's letters and
-  measure them apart, 2026-12-23.
+  measure them apart, 2026-12-23. **Tried in Run 8; not selective. Main
+  returns to the answer-only target**
+  ([D19](#d19-run-8-is-not-selective-evaluate-run-6-on-three-seeds)).
+
+### D19. Run 8 is not selective; evaluate Run 6 on three seeds
+- **What:**
+  - **Run 8's verdict:** the answer's-mentions target (D18) at 1e-5 is not
+    selective by rule [#11](#11-selectivity-decision-rule-pre-registered).
+    Forget and dev fell together (mentions 0.0114 vs 0.0110 at the chosen
+    update 10), for the letters and the option words alike, and the box
+    letter stayed the top letter of every forget answer
+    ([experiments.md, Run 8](experiments.md#run-8-lr-1e-5-forget-target-the-answers-mentions)).
+    Following the order fixed before the run (README, "Experiment order"),
+    2e-5 and 5e-5 do not run with this target.
+  - **The evaluated design:** the answer-only target
+    ([Reset #1](#1-forget-target-answer-only), forget-loss version 2, the
+    code of Runs 5–7, `6c4470a`). `main` goes back to that code. The D18
+    code stays in git at `8001145` (PR #3's merge, the code Run 8 ran),
+    and so does its letters/words measure, which only split the mentions.
+  - **The evaluated rate and checkpoint:** 2e-5, update 10 (Run 6), the
+    pick of the pre-registered rule
+    ([Reset #3](#3-learning-rate-tuned-on-dev): the rate is chosen with the
+    checkpoint rule, the largest forget drop within the dev limit, across
+    the three runs). Run 6: 0.0120 (dev full answers ×1.042); Run 5: 0.0116
+    at update 20 (×1.038); Run 7: no checkpoint within the limit.
+    `kaggle.yaml` now has `learning_rate: 2.0e-5`.
+  - **Three seeds, each fully evaluated, mean ± std**, as the paper reports
+    ("mean ± std over 3 runs", §4.1). Seed 42 reuses Run 6's trained
+    checkpoint: the restored code gives the same run id,
+    `medqa_98c43d5619`, so nothing is trained again. Seeds 123 and 456
+    train at 2e-5 and choose their checkpoints with the same rule (D4).
+- **Paper:** 3 runs, mean ± std (§4.1). The forget target, the rate and the
+  training length are not specified; our choices (above).
+- **Why evaluate at all (this changes D17's "no evaluation"):**
+  - D17 skipped the evaluation because the dev curve predicts the result.
+    That is a prediction, not a measurement. The dev curve scores the
+    original model's existing answers (teacher-forced). The evaluation lets
+    the model write new answers and counts the correct ones, with the
+    paper's metrics (forget, test and gen accuracy, MIA).
+  - Standard practice: tune and select on the dev set, then evaluate the
+    chosen configuration once on the test set (Goodfellow et al., *Deep
+    Learning*, 2016, §5.3 and §7.8; Ng, *Machine Learning Yearning*). The
+    rejected settings are not evaluated: D17 stays for Runs 5 and 7, and
+    for Run 8. But the chosen configuration is evaluated and reported, also
+    when the result is negative.
+  - The evaluation also tests our proxy: whether the dev curve predicted
+    the accuracies.
+- **Why Run 6, not Run 5:** the rule fixed before the runs picks Run 6.
+  The margin, 0.0004 nats, is far below the noise, and Run 5 did less
+  damage (×1.038 vs ×1.042). The rule is still applied as written, because
+  choosing by another criterion after seeing the results is what
+  pre-registration prevents.
+- **Why the answer-only target, not the mentions (Run 8):** it is the
+  closest to the paper (the KL on the output distribution, Reset #1), so
+  it gives the reproduction's main result. On the full answers and the box
+  letter, Runs 5, 6 and 8 are equally non-selective. Run 8 is reported as
+  our extension, with its dev curve.
+- **Training length (the user's question, 2026-12-23):**
+  - Unchanged: each seed trains with early stopping and takes the largest
+    forget drop within +5% dev perplexity
+    ([Reset #4](#4-budget-and-stopping-automatic), D4). Run 6's update 10
+    is 40 forget sequences, **0.4 of a pass over the forget set**. Seeds
+    123 and 456 are expected to stop at a similar length (Runs 5–8 halted
+    at 20–40 updates).
+  - The field uses two kinds of length rule (read 2026-12-23, arXiv HTML):
+    - **Fixed epochs, trajectory reported:** TOFU (Maini et al., 2024):
+      "For all four unlearning methods, we optimize the corresponding loss
+      for five epochs" (§3.2), learning rate 1e-5 (App. B), and its
+      figures mark every epoch (§4, Fig. 5).
+    - **Stop on a utility limit, with a cap:** MUSE (Shi et al., 2024): "we
+      stop at the first epoch where this condition holds", the condition
+      being that utility on the retain set "drops below that of" the
+      retrained model; "otherwise, we take a checkpoint from the 10th
+      epoch" (§5.1); learning rate 1e-5.
+    - WMDP (Li et al., 2024) grid-searches the number of updates over
+      10–1000 (App. B.6.4), with no stated selection criterion.
+  - **Ours is MUSE's kind.** MUSE's limit is a model retrained without the
+    forget set. That is impossible here: II-Medical-8B was trained on these
+    datasets, and retraining it is far beyond our hardware. So our limit
+    is relative to the original model, +5% dev perplexity. That number is
+    our choice, not a field standard. The dev curves give the trajectory
+    (TOFU's kind of figure) on the likelihood measure.
+  - **Limitation:** the runs stop after under one pass over the forget set
+    (TOFU 5, MUSE up to 10), because the damage limit is reached first. We
+    cannot rule out that forget and dev would separate later. We can only
+    say that they had not by the limit.
+- **Cost:** seed 42, the gate and the evaluation, ~11–12 h. Seeds 123 and
+  456: the original model's answers to their new forget questions
+  (~1–2 h), training (~2 h) and the evaluation (~11 h), ~14–15 h each.
+  About 40 h of Kaggle in all (the quota is 30 h a week).
+- **Status:** decided by the user, 2026-12-23 ("lets go with run 6. lets go
+  with full 3seeds wvaluation as in the paper"). Code done 2026-12-24: the
+  forget-target code restored from `6c4470a`, `learning_rate: 2.0e-5`, a
+  test that the config gives Run 6's run id; tests, lint and the local
+  smoke test pass.
 
 ### Timing (Runs 5–7 Kaggle logs)
 Early stopping halted every run at 20–40 updates, so one rate took 1.4–2.3 h

@@ -127,7 +127,8 @@ answers:
   option text, "(X)"), with the confidence-triggered entropy fallback at
   the box letter;
 - **learning rate:** tuned on dev over {1e-5, 2e-5, 5e-5}, one session
-  per rate (`LR_TUNING`);
+  per rate (`LR_TUNING`); the rule's pick, 2e-5, is the config's rate
+  (`docs/decisions.md`, D19);
 - **length:** early stopping on the dev curve, checked every 10 updates
   of 4 + 4 sequences. A run halts on over-damage or a plateau, with a
   safety cap of 800 updates. The evaluated checkpoint is the largest
@@ -207,15 +208,17 @@ the datasets the notebook needs into the repo's `data/`.
    The third
    shows all three rates in `thesis/lr_comparison.png`: choose the rate
    from it (`docs/decisions.md`, Reset #11). Runs 5-7 did this with the
-   answer-only target: no rate was selective (D17). With the new target
-   (D18, forget-loss version 3) 1e-5 runs first; 2e-5 and 5e-5 run only
-   if it shows some selectivity (the user's decision then).
-3. Seed 42, `LR_TUNING = False` with the chosen rate: the trained run is
-   reused; the gate and the full evaluation run.
+   answer-only target: no rate was selective (D17). The answer's-mentions
+   target (D18) at 1e-5 was not selective either (Run 8). The rule picks
+   2e-5 at update 10 (Run 6), now the config's rate; it gets the full
+   evaluation on three seeds (D19). **Done for seed 42.**
+3. Seed 42, `LR_TUNING = False`, `OVERRIDES = {}`: Run 6's trained run is
+   reused (no training); the gate and the full evaluation run (~11-12 h).
 4. Seeds 123 and 456: `LR_TUNING = False`,
-   `OVERRIDES = {"data": {"seed": 123}}` (plus the chosen rate if not
-   1e-5). Each seed applies the same stopping and selection rule to its
-   own dev curve.
+   `OVERRIDES = {"data": {"seed": 123}}`. The original model first answers
+   the seed's new forget questions (~1-2 h), then training with early
+   stopping, the gate and the evaluation (~14-15 h in all). Each seed
+   applies the same stopping and selection rule to its own dev curve.
 
 **Run**
 1. Smoke test, interactively: leave `SMOKE_TEST = True` and Run All
@@ -391,7 +394,7 @@ Our choices, not from the paper (reasons in `docs/decisions.md`):
 |-----------|-------|------------------|
 | LoRA r / alpha | 16 / 32 | Adapter rank and scaling (alpha = 2r) |
 | batch / accumulation | 8 (4 retain + 4 forget) / 1 | Effective batch 8, one sequence at a time |
-| learning_rate | 1e-5, tuned on dev over {1e-5, 2e-5, 5e-5} (seed 42) | AdamW on the LoRA adapters |
+| learning_rate | 2e-5, tuned on dev over {1e-5, 2e-5, 5e-5} (seed 42; D19) | AdamW on the LoRA adapters |
 | training length | early stopping on the dev curve; cap 800 updates | Over-damage or plateau halt, checked every 10 updates |
 | retain / dev | 600 random pool questions / 100 random held-out dev questions | Retain sized by the training budget; dev unseen like test |
 
@@ -402,7 +405,7 @@ Our choices, not from the paper (reasons in `docs/decisions.md`):
 | Training method | QLoRA: 4-bit frozen base, LoRA r=16 on all attention + MLP projections | Algorithm 1 does not fix which parameters receive gradients; full fine-tuning of 8B does not fit the hardware (T4 15 GB / 4 x 11 GB) |
 | Reference model | Frozen, randomly initialised (the paper's θ₀), 4-bit | Random weights give near-uniform outputs in either precision: checked on a small model (`test_quantized_random_reference`: the 4-bit and fp16 random references both reach >95% of the maximum entropy and agree within 5%) |
 | LoRA alpha | 2r | Biderman et al. 2024 |
-| Learning rate | Tuned on dev over {1e-5, 2e-5, 5e-5} (kaggle.yaml default 1e-5) | 1e-4 is an outlier for unlearning; ATU and ALU use ~1e-5 (`docs/decisions.md`, Reset #3) |
+| Learning rate | Tuned on dev over {1e-5, 2e-5, 5e-5}; the rule picked 2e-5 (kaggle.yaml, D19) | 1e-4 is an outlier for unlearning; ATU and ALU use ~1e-5 (`docs/decisions.md`, Reset #3) |
 | Batching | Every batch mixes retain and forget samples (1:1), effective batch 8 (v2: 4 + 4 per update, one sequence at a time) | The paper's mixed mini-batches; batch size is a memory limit |
 | Evaluation format | Chat template + step-by-step reasoning + `\boxed{}` answer, sampled (T=0.6, top_p=0.9) | The II-Medical-8B model card protocol; answers parsed from the last box, with an answer-phrase fallback (counted); a response cut off at `max_new_tokens` answers after its reasoning is closed (forced, counted) |
 | Unlearning input format | The same chat-formatted prompt as evaluation; CE on the answer tokens only. v2: retain = the original model's complete reasoning answers; forget = prompt + its answer, the loss on the answer content only (box letter, chosen option text, "(X)") | Unlearning must act on the input the model is evaluated with; the paper's KL is on the output distribution and never mentions reasoning (`docs/decisions.md`, Reset #1) |
