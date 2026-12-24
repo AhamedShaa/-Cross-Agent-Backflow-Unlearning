@@ -29,6 +29,10 @@ our choice". Runs and their numbers are in [experiments.md](experiments.md).
 > The mentions target was not selective either (Run 8). The answer-only
 > target at 2e-5 (Run 6) is evaluated on three seeds
 > ([D19](#d19-run-8-is-not-selective-evaluate-run-6-on-three-seeds)).
+>
+> **2026-12-24:** McNemar's paired test and the thesis scope (MedQA,
+> QF = 100, three seeds; the multi-agent extension as future work) are in
+> [Decisions of 2026-12-24](#decisions-of-2026-12-24-the-paired-test-and-the-thesis-scope).
 
 ## Model: II-Medical-8B
 - **What:** `Intelligent-Internet/II-Medical-8B`, based on Qwen3-8B. It
@@ -1707,3 +1711,75 @@ Full references (title, venue) for R-TOFU (Yoon et al. 2025), R²MU (Wang et
 al. 2025), Le et al. 2026, REDaCT (Maccoby et al. 2026), TIF (Zhou et al.
 2026), TokenUnlearn (Wu et al. 2026) and ATWU (Yüce et al. 2026): please
 fill.
+
+## Decisions of 2026-12-24: the paired test and the thesis scope
+
+### D20. McNemar's paired test per seed
+- **What:** for each seed and each evaluated split (forget, test, gen):
+  - the Original's and SBU's answers are paired by question id. Both
+    answer the same questions: that seed's forget set, and the fixed test
+    and gen sets;
+  - b = right before and wrong after; c = wrong before and right after.
+    Correctness is the headline accuracy (parser v2);
+  - the exact two-sided McNemar test: a binomial test of b out of b + c
+    with p = 0.5 (`scipy.stats.binomtest`). No discordant pair
+    (b + c = 0) gives p = 1;
+  - Holm's correction over the three splits of a seed (three tests per
+    seed);
+  - reported next to mean ± std: n, b, c, p and Holm's p per seed and
+    split (`thesis/paired_tests_<dataset>_qf<qf>.csv`, from
+    `sbu/eval/significance.py` in the notebook's aggregation cell).
+- **Paper:** mean ± std over 3 runs only (§4.1), no significance test. Not
+  specified by the paper; our addition.
+- **Why:**
+  - mean ± std over three runs describes the spread. It does not say
+    whether a change is more than chance. With 200 questions an accuracy
+    has up to ±3.5 points of noise
+    ([Reset #9](#9-test-and-gen--200)), and the expected result is a small
+    change or none;
+  - a paired test uses the fact that the same questions are answered
+    before and after: only the questions whose correctness changed
+    count. That is McNemar's test (McNemar, 1947), the test recommended for
+    comparing two classifiers on one test set (Dietterich, 1998);
+  - the exact (binomial) form, because b + c can be small; the chi-square
+    approximation needs larger counts;
+  - Holm's procedure (Holm, 1979) keeps the chance of any false
+    "significant" among a seed's three tests at 5%, without assuming the
+    tests are independent, and it is never weaker than Bonferroni;
+  - the paper is not unusual here: a survey of NLP papers found
+    significance tests often missing (Dror et al., 2018).
+- **Not tested across seeds:** three seeds are too few for a test of the
+  mean. The per-seed tests and the spread are reported together.
+- **Computed for every seed present,** from the stage folders
+  (`original/` and `sbu_<run>_u<update>/` `metrics.json`), so seed 42,
+  evaluated before this code, is covered by a later session's aggregation.
+- **Status:** decided by the user, 2026-12-24 ("Yes, add it").
+
+### D21. Thesis scope
+- **What:**
+  - **Seeds:** 42, 123 and 456, each fully evaluated (D19).
+  - **The multi-agent extension is future work, not run.** To be confirmed
+    once seed 42's measured forget accuracy is in.
+  - **Data and size:** MedQA, QF = 100, SBU only. Not in scope: MedMCQA
+    and MedReason (notebooks 04 and 05), QF = 1000, and the baselines (GA,
+    NPO and the others; not implemented). These are stated as limitations.
+- **Paper:** three datasets, QF 100 and 1000, and baselines (§4, Table 2).
+  The multi-agent setting is not in the paper; it was our planned
+  extension.
+- **Why (multi-agent):** the planned experiment
+  (`sbu/eval/cross_agent_backflow.py`, notebook 08) starts from a
+  Coordinator that SBU unlearned and that "can't answer a forget-set
+  question locally". The Coordinator therefore delegates to a Worker that
+  was never unlearned, and the experiment measures whether the Worker's
+  answer leaks back (channels C1, C2, C5). In every parameter run (Runs
+  5–8) the unlearned model still gives the same boxed answer to all 100
+  forget questions (letter rate 1.0, top-letter probability ≥ 0.98). The
+  first phase's premise does not hold, so a leak-back could not be told
+  apart from never having forgotten. Single-agent forgetting has to work
+  first. The code stays in the repository and is described as future work.
+- **Why (data and size):** the thesis is due in 1–2 months, and the Kaggle
+  quota is 30 h a week. The three seeds on MedQA alone take ~40 h.
+- **Check:** the user confirms with their supervisor whether the thesis
+  proposal promised the multi-agent part.
+- **Status:** decided by the user, 2026-12-24. The multi-agent part is to
+  be confirmed with seed 42's evaluation.

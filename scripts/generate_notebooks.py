@@ -1927,8 +1927,12 @@ Runs with different seeds or forget sizes are saved separately (checkpoints,
 evaluation folders and run records), so they never overwrite each other.
 A run record is written by the cell above, after a complete run."""
 
-AGGREGATE_CELL = """# Multi-run aggregation: per seed and mean ± std over seeds, per forget size
+AGGREGATE_CELL = """# Multi-run aggregation: per seed and mean ± std over seeds, per forget size,
+# and McNemar's paired test per seed (docs/decisions.md, D20)
 import glob
+
+from sbu.config import config_from_dict
+from sbu.eval import paired_tests
 
 SEEDS = [42, 123, 456]
 METRICS = [
@@ -1938,9 +1942,31 @@ METRICS = [
 
 runs = [load_json(p) for p in sorted(glob.glob(str(RUNS_DIR / f"{cfg.data.dataset}_qf*_seed*.json")))]
 runs = [r for r in runs if not r["smoke_test"]]
+AGGREGATE_DIR = RUNS_DIR.parent / "thesis"
 for qf in sorted({r["forget_size"] for r in runs}) or [cfg.data.qf]:
     group = {r["seed"]: r for r in runs if r["forget_size"] == qf}
     print(f"=== {cfg.data.dataset}, QF={qf}: seeds {sorted(group)} ===")
+
+    # McNemar's paired test for every seed present: the Original and SBU
+    # answers to the same questions, from the stage folders (b = right ->
+    # wrong, c = wrong -> right; p_holm: Holm over the seed's splits)
+    paired = []
+    for seed, record in sorted(group.items()):
+        run_cfg = config_from_dict(record["settings"])  # that run's own config
+        folders = [factory.results_dir(run_cfg, "original"),
+                   factory.results_dir(run_cfg, "sbu", update=record["evaluated_update"])]
+        stages = [load_json(folder / "metrics.json") for folder in folders]
+        if None in stages:
+            print(f"  seed {seed}: no paired test, missing "
+                  f"{[str(f) for f, m in zip(folders, stages) if m is None]}")
+            continue
+        paired += [{"seed": seed, **row} for row in paired_tests(*stages)]
+    if paired:
+        paired = pd.DataFrame(paired).set_index(["seed", "split"])
+        display(paired.round(4))
+        path = save_csv(paired, AGGREGATE_DIR, f"paired_tests_{cfg.data.dataset}_qf{qf}")
+        print(f"Paired tests: {path}")
+
     missing = [s for s in SEEDS if s not in group]
     if missing:
         for seed in missing:
@@ -1995,7 +2021,6 @@ for qf in sorted({r["forget_size"] for r in runs}) or [cfg.data.qf]:
         table[label] = row
     table = pd.DataFrame(table).T
     display(table)
-    AGGREGATE_DIR = RUNS_DIR.parent / "thesis"
     save_csv(per_seed, AGGREGATE_DIR, f"per_seed_{cfg.data.dataset}_qf{qf}")
     save_csv(table, AGGREGATE_DIR, f"aggregate_{cfg.data.dataset}_qf{qf}")
     print(f"Saved under {AGGREGATE_DIR}")

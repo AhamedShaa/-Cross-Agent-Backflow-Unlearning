@@ -998,6 +998,22 @@ def test_the_experiment_config_reuses_run_6s_trained_run():
     assert factory.run_id(load_config(KAGGLE)) == "medqa_98c43d5619"
 
 
+def test_a_run_records_settings_find_its_results_folders():
+    # The aggregation cell rebuilds each seed's config from its run record
+    # ("settings": asdict(cfg), saved as JSON) to find that seed's folders
+    # for the paired tests (docs/decisions.md, D20)
+    from dataclasses import asdict
+
+    cfg = apply_overrides(load_config(KAGGLE), {"data": {"seed": 123}})
+    rebuilt = config_from_dict(json.loads(json.dumps(asdict(cfg))))
+    assert factory.results_dir(rebuilt, "original") == factory.results_dir(
+        cfg, "original"
+    )
+    assert factory.results_dir(rebuilt, "sbu", update=10) == factory.results_dir(
+        cfg, "sbu", update=10
+    )
+
+
 def test_a_forget_answer_without_answer_content_stops_before_training():
     # docs/decisions.md, D15: no box letter after </think>
     answers = {
