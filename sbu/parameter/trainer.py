@@ -167,7 +167,7 @@ def _sorted_curve(curve: list[dict]) -> list[dict]:
     return points
 
 
-def choose_update(curve: list[dict]) -> dict:
+def choose_update(curve: list[dict], rise: float = DEV_PERPLEXITY_RISE) -> dict:
     """
     The checkpoint to evaluate, fixed before training (docs/decisions.md,
     Reset #4): among the updates u > 0 whose dev perplexity on the full
@@ -175,6 +175,8 @@ def choose_update(curve: list[dict]) -> dict:
     largest forget drop (the forget answer content's mean log-likelihood
     per token, from update 0); ties: the earliest. Selection uses dev only;
     the test set is never used for it.
+    `rise` changes the limit for the stopping rule's sensitivity analysis
+    only (scripts/stopping_analysis.py, D22); every run uses the default.
     Returns {"update", "rule_met", "reason", "points"}: "update" None when
     no checkpoint is within the dev limit; "rule_met" False then, or when
     the forget log-likelihood never dropped.
@@ -182,7 +184,7 @@ def choose_update(curve: list[dict]) -> dict:
     points = _sorted_curve(curve)
     if len(points) < 2:
         raise ValueError("the dev curve needs update 0 and at least one more")
-    limit = math.log(DEV_PERPLEXITY_RISE)
+    limit = math.log(rise)
     forget, dev, dev_full = (
         _drops(points, key) for key in ("forget", "dev", "dev_full")
     )
@@ -202,7 +204,8 @@ def choose_update(curve: list[dict]) -> dict:
         return {
             "update": None,
             "rule_met": False,
-            "reason": "no checkpoint kept dev perplexity (full answers) within +5%",
+            "reason": "no checkpoint kept dev perplexity (full answers) within "
+            f"+{(rise - 1) * 100:g}%",
             "points": rows,
         }
     best = max(admissible, key=lambda r: r["forget_drop"])  # first max: earliest

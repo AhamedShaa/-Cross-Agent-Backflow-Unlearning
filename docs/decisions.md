@@ -33,6 +33,9 @@ our choice". Runs and their numbers are in [experiments.md](experiments.md).
 > **2026-12-24:** McNemar's paired test and the thesis scope (MedQA,
 > QF = 100, three seeds; the multi-agent extension as future work) are in
 > [Decisions of 2026-12-24](#decisions-of-2026-12-24-the-paired-test-and-the-thesis-scope).
+> The defence of the training length and the stopping rule (the field's
+> rules, the rule's sensitivity, random forget sets) is
+> [D22](#d22-the-training-length-and-the-stopping-rule-the-defence).
 
 ## Model: II-Medical-8B
 - **What:** `Intelligent-Internet/II-Medical-8B`, based on Qwen3-8B. It
@@ -1783,3 +1786,147 @@ fill.
   proposal promised the multi-agent part.
 - **Status:** decided by the user, 2026-12-24. The multi-agent part is to
   be confirmed with seed 42's evaluation.
+
+### D22. The training length and the stopping rule: the defence
+- **The question (the user's, 2026-12-24):** is the result a finding, or
+  did the runs stop too early? Seed 42 is evaluated at update 10: 40
+  forget sequences, 0.4 of a pass over the forget set.
+- **How the field sets the training length** (read 2026-12-24 in the
+  arXiv HTML; the quotes are verbatim):
+  - **Fixed length, trajectory plotted:** TOFU (Maini et al., 2024). "For
+    all four unlearning methods, we optimize the corresponding loss for five
+    epochs" (§3.2), "an effective batch size of 32" and "a learning rate of
+    10−5" (§3.2). Its figures mark every epoch ("the relative size of the
+    markers indicates the epoch of unlearning", Figs. 5–6); no epoch is
+    selected. It also reports that "the models that achieve high forget
+    quality become unusable" and "Even continuing to unlearn for more
+    epochs does not help" (§4).
+  - **Stop on a utility limit, with a cap:** MUSE (Shi et al., 2024). "if
+    the utility (i.e., KnowMem on D_retain) of a model undergoing unlearning
+    drops below that of f_retrain within 10 epochs of unlearning, we stop at
+    the first epoch where this condition holds; otherwise, we take a
+    checkpoint from the 10th epoch" (§5.1); "a constant learning rate of
+    10−5 and a batch size of 32" (App. B.2). Its Table 4 ("Optimal epochs
+    or α's for each unlearning method") shows the rule stopping GA and NPO
+    at epoch 1 on both corpora.
+  - **A grid over the length:** WMDP (Li et al., 2024) searches the number
+    of updates over [10, 50, 100, 500, 1000] (App. B.6.4) and states no
+    rule for choosing.
+  - **A target-based stop** (stop once the model behaves like a model
+    retrained without the forget set; TOFU's forget quality is a KS-test
+    p-value against such a model) **is impossible here:** II-Medical-8B was
+    trained on these datasets, and retraining it is far beyond our hardware
+    (D19).
+- **Ours is MUSE's kind,** with a selection step:
+  - stop on a utility limit, dev perplexity on the full answers +5% at two
+    consecutive checks ([Reset #4](#4-budget-and-stopping-automatic)), with
+    a cap of 800 updates;
+  - among the checkpoints within the limit, take the largest forget drop
+    (`trainer.choose_update`).
+
+  The limit is relative to the original model, because there is no
+  retrained model. +5% is our number, fixed before running.
+- **The length in updates** (derived from the quoted settings; not stated
+  by the papers):
+  - TOFU: with batch 32 and 5 epochs, its 1%, 5% and 10% forget sets (40,
+    200 and 400 of its 4,000 question-answer pairs) take about 10, 35 and
+    65 updates.
+  - MUSE: its epoch-1 stops are one pass over the forget set.
+  - Ours: Runs 5–8 stopped at 20–40 updates, inside that range. Our number
+    of passes over the forget set is smaller (0.4–1.6; TOFU 5), because an
+    update holds 4 forget sequences, not 32 (GPU memory,
+    [Reset #6](#6-batch-effective-8-4-forget--4-retain)).
+  - The SBU paper states no learning rate, epochs or T_max
+    ([paper_facts.md](paper_facts.md)).
+- **The rule's sensitivity to the 5%** (the recorded dev curves;
+  `scripts/stopping_analysis.py`, `docs/figures/stopping_sensitivity.csv`).
+  Each cell: the chosen update, then the forget / dev drop in the answer
+  content's mean log-likelihood per token (Run 8: its own target, the
+  answer's mentions).
+
+  | Limit (dev perplexity, full answers) | Run 5 (1e-5) | Run 6 (2e-5) | Run 7 (5e-5) | Run 8 (1e-5, mentions) |
+  |---|---|---|---|---|
+  | +3% | u10: 0.0040 / 0.0025 | none | none | none |
+  | **+5% (pre-registered)** | u20: 0.0116 / 0.0069 | **u10: 0.0120 / 0.0074** | none | u10: 0.0114 / 0.0110 |
+  | +10% | u40: 0.0311 / 0.0229 | u20: 0.0295 / 0.0213 | none | u20: 0.0279 / 0.0265 |
+
+  - At every chosen checkpoint the forget box letter stays the top letter
+    for all 100 answers, at ≥ 0.990 confidence (0.995 at update 0).
+  - So the conclusion (not selective; what the user sees does not change)
+    does not depend on the 5% within 3–10%.
+  - Caveat: the +10% picks are bounded by the recorded curves, because
+    every run halted at the +5% rule.
+- **Did the runs stop just before forgetting began? The curves say no**
+  (`docs/figures/tradeoff.png`):
+  - **The full answers:** forget and dev fall together at every checkpoint
+    of every run. The forget drop is 1.04–1.05× the dev drop.
+  - **The answer content (where the loss acts):** the ratio shrinks as
+    training goes on, from 1.6× to 1.36× in Run 5, 1.62× to 1.24× in Run 6,
+    and 1.41× to 1.19× in Run 7. Longer training made it less selective,
+    not more.
+  - **The furthest point:** Run 7 at update 20. At 5e-5 that is roughly the
+    weight movement of 50 updates at 2e-5, since Adam's step scales with the
+    rate. Dev perplexity on the full answers was ×1.216, the forget letter
+    confidence 0.984 and the letter rate 1.0.
+- **Why forget and dev fall together: the forget set is random.** This is
+  our interpretation, supported by the literature:
+  - our forget set is a simple random sample of the MedQA pool (D2): the
+    same kind of question as dev and test;
+  - Mavrothalassitis et al. (2025, NeurIPS) show for gradient-ascent-type
+    methods: "For random forget sets, this dependence means that degrading
+    forget set metrics (which, for a retrained model, should mirror test
+    set metrics) inevitably harms overall test performance" (abstract). The
+    argument is about the data, so we expect it to hold for our forget loss
+    too. That is our reading, not their claim;
+  - Zhao et al. (2024, NeurIPS): the entanglement of the forget and retain
+    sets is one of two key factors of how hard unlearning is (abstract);
+  - Chen et al. (2026, ICML): the hardness is measured by the similarity of
+    the forget and retain data, and it "informs users when retain utility
+    degradation is unavoidable, i.e., both objectives cannot be improved
+    simultaneously, and stopping should be considered" (abstract);
+  - a consequence for the discussion chapter:
+    - a model retrained without the 100 questions would answer them about
+      as well as unseen ones;
+    - our Original already scores forget 93.0 vs test 89.5, with MIA AUC
+      0.49 (Run 4's Original table);
+    - the paper's forget 73.0 with test 92.5 (Table 2) therefore asks for
+      suppression of chosen questions, a stricter goal than behaving like a
+      retrained model.
+- **Checked and not used** (claims from another assistant's answer, found
+  unsupported on 2026-12-24):
+  - that TOFU selects the epoch with the best forget quality: it fixes 5
+    epochs;
+  - that WMDP picks the largest forget drop with MMLU kept: no rule is
+    stated;
+  - that NPO shows that divergence losses collapse: NPO's "catastrophic
+    collapse" concerns methods "mostly based on gradient ascent (GA)"
+    (abstract), not a KL to a random reference.
+- **Limitation (as in D19):**
+  - no accuracy was measured after long training;
+  - the curves are teacher-forced log-likelihoods on the original model's
+    answers.
+
+  A measured check would close it: Run 6's setting trained on to 125
+  updates (5 passes, TOFU's 5 epochs), then forget and test accuracy,
+  ~10 h of Kaggle. It is the user's decision, to be taken after seed 42.
+- **Status:** written 2026-12-24 for the defence (the user's question; plan
+  approved). The method and the rule are unchanged. `choose_update` takes
+  an optional limit for this analysis only (default +5%).
+
+### References (D22)
+- Maini, Feng, Schwarzschild, Lipton, Kolter (2024). TOFU: A Task of
+  Fictitious Unlearning for LLMs. arXiv:2401.06121.
+- Shi et al. (2024). MUSE: Machine Unlearning Six-Way Evaluation for
+  Language Models. arXiv:2407.06460.
+- Li et al. (2024). The WMDP Benchmark: Measuring and Reducing Malicious Use
+  With Unlearning. arXiv:2403.03218.
+- Zhang, Lin, Bai, Mei (2024). Negative Preference Optimization: From
+  Catastrophic Collapse to Effective Unlearning. arXiv:2404.05868.
+- Mavrothalassitis et al. (2025). Ascent Fails to Forget. NeurIPS 2025.
+- Zhao, Kurmanji, Bărbulescu, Triantafillou, Triantafillou (2024). What
+  makes unlearning hard and what to do about it. NeurIPS 2024.
+- Chen et al. (2026). How Hard Can It Be? Hardness-Aware Multi-Objective
+  Unlearning. ICML 2026.
+
+Author lists marked "et al." and the NPO and TOFU author lists: please
+check against the papers before citing.
