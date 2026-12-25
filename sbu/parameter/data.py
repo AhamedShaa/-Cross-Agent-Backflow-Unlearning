@@ -207,17 +207,28 @@ def encode_answers(tokenizer, items: list[dict], max_length: int = 512) -> dict:
     (v1). Items with "spans" (v3, answer-token unlearning) narrow
     "loss_mask" to the answer content and add "full_mask" and "box_mask"
     (_content_masks). Also the dev curve's sequences (forget and dev
-    answers).
+    answers). Two forget inputs of docs/decisions.md, D24/D25:
+    {"prompt", "kl_text"} (the query after retrieved memories): the KL
+    covers the positions from kl_text's first token on, not the memories;
+    {"text"} (a stored memory): the text as it is, without the chat
+    template, the KL on all of it.
     """
     if any("answer" in i for i in items) and not all("answer" in i for i in items):
         raise ValueError("give an answer for every forget sample or for none")
+    if any("text" in i for i in items) and not all("text" in i for i in items):
+        raise ValueError("give a stored text for every forget sample or for none")
     if tokenizer.pad_token is None:
         tokenizer.pad_token = tokenizer.eos_token
     sides = tokenizer.padding_side, tokenizer.truncation_side
     tokenizer.padding_side, tokenizer.truncation_side = "right", "left"
     try:
-        prompts = [chat_prompt(tokenizer, i["prompt"]) for i in items]
-        texts = [p + i.get("answer", "") for p, i in zip(prompts, items, strict=True)]
+        if items and "text" in items[0]:
+            prompts = texts = [i["text"] for i in items]  # no chat template
+        else:
+            prompts = [chat_prompt(tokenizer, i["prompt"]) for i in items]
+            texts = [
+                p + i.get("answer", "") for p, i in zip(prompts, items, strict=True)
+            ]
         encoding = tokenizer(
             texts,
             padding="max_length",
@@ -237,6 +248,15 @@ def encode_answers(tokenizer, items: list[dict], max_length: int = 512) -> dict:
             encoding["loss_mask"] = loss_mask
             if "spans" in items[0]:
                 _content_masks(tokenizer, encoding, items, prompts, texts)
+        elif items and "kl_text" in items[0]:
+            starts = [
+                p.rfind(i["kl_text"]) for p, i in zip(prompts, items, strict=True)
+            ]
+            if min(starts) < 0:
+                raise ValueError("kl_text must occur in its prompt")
+            encoding["loss_mask"] = _from_offset_mask(
+                tokenizer, encoding, texts, starts
+            )
     finally:
         tokenizer.padding_side, tokenizer.truncation_side = sides
     return encoding
@@ -276,6 +296,26 @@ def _content_masks(tokenizer, encoding, items, prompts, texts) -> None:
                 box_mask[row, hits[0] - shift - 1] = 1
     encoding["loss_mask"] = loss_mask
     encoding["box_mask"] = box_mask
+
+
+def _from_offset_mask(tokenizer, encoding, texts, starts: list[int]) -> torch.Tensor:
+    """1 at the positions of the tokens that start at or after each text's
+    character `start` (left truncation and right padding as in `encoding`)."""
+    offsets = tokenizer(
+        texts,
+        add_special_tokens=False,
+        padding=False,
+        truncation=False,
+        return_offsets_mapping=True,
+    )["offset_mapping"]
+    real_lens = encoding["attention_mask"].sum(dim=1)
+    mask = torch.zeros_like(encoding["attention_mask"])
+    for row, (spans, start) in enumerate(zip(offsets, starts, strict=True)):
+        shift = len(spans) - int(real_lens[row])  # tokens cut by left truncation
+        for i, (a, _) in enumerate(spans):
+            if a >= start and i - shift >= 0:
+                mask[row, i - shift] = 1
+    return mask
 
 
 def _token_hits(offsets, start: int, end: int, shift: int) -> list[int]:

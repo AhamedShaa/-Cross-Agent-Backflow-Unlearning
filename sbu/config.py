@@ -19,7 +19,6 @@ the dataclass defaults and as defaults for components used without a config.
 
 from __future__ import annotations
 
-import math
 from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
 
@@ -46,6 +45,8 @@ REFERENCE_MODES = ("random", "uniform")
 # Retain targets: "short" = "The answer is X. text \boxed{X}" (v1, run 1);
 # "reasoning" = the original model's own complete answer from the pool (v2)
 RETAIN_TARGETS = ("short", "reasoning")
+# What the forget loss reads (docs/decisions.md, D24)
+FORGET_INPUTS = ("answer", "query", "record")
 BNB_QUANT_TYPES = ("nf4", "fp4")
 # Attention + MLP projections of Qwen2/Qwen3 (and most Llama-style models)
 LORA_TARGET_MODULES = (
@@ -115,14 +116,17 @@ class ParameterConfig:
     # size (one "epoch" of max_updates x gradient_accumulation_steps batches;
     # needs epochs: 1). None = epochs over the retain set
     max_updates: int | None = None
-    # Early stopping after each dev check (trainer.should_halt; 0 = off):
-    # halt after this many consecutive checks with dev perplexity > +5%
-    overdamage_patience: int = 0
-    # ... or when the forget drop improved by less than plateau_epsilon
-    # (nats per token) over this many checks, once it reached ln 1.05
-    plateau_patience: int = 0
-    plateau_epsilon: float = math.log(1.02)
+    # Early stop and checkpoint choice (docs/decisions.md, D26): the
+    # zero-shot dev accuracy must stay at >= utility_floor x the original's;
+    # None = no early stop (no probes, e.g. notebooks 05 and 08)
+    utility_floor: float | None = None
     retain_targets: str = "short"
+    # What the forget loss reads (docs/decisions.md, D24): "answer" = the
+    # original model's answer, the loss on its answer content (Reset #1);
+    # "query" = the forget query, the KL on its positions (Eq. 3 as
+    # written); "record" = the forget item's stored memory text, the KL on
+    # all of it (D_F ⊆ M). The entropy fallback fires only with "answer"
+    forget_input: str = "answer"
     batch_size: int = 2  # sequences per optimizer batch (sampler)
     # Sequences per forward pass within a batch; None = the whole batch. With
     # 1, each sequence runs alone and the logits and losses are computed in
@@ -174,12 +178,22 @@ class MemoryConfig:
     keyword_weight: float = KEYWORD_WEIGHT
     index_rebuild_threshold: int = INDEX_REBUILD_THRESHOLD  # tau
     persist_dir: str | None = None  # None = in-memory store
+    # The agent's retrieved memories in the training and evaluation prompts
+    # (docs/decisions.md, D25): the top_k memories, then the question
+    in_prompt: bool = False
+    # The memory pathway runs before the parameter pathway; false = the
+    # paper's "w/o Mem" (Table 6): training and evaluation see the full memory
+    unlearn: bool = True
 
 
 @dataclass
 class EmbeddingConfig:
     model: str = EMBEDDING_MODEL
     api_base: str = EMBEDDING_API_BASE
+    # Each text's vector is kept here and reused by later sessions
+    # (docs/decisions.md, D27); relative paths resolve against the project
+    # root. None = no cache
+    cache_dir: str | None = None
 
 
 @dataclass
@@ -294,13 +308,18 @@ class SBUConfig:
             errors.append("eval.top_p must be in (0, 1]")
         if self.parameter.retain_targets not in RETAIN_TARGETS:
             errors.append(f"parameter.retain_targets must be one of {RETAIN_TARGETS}")
+        if self.parameter.forget_input not in FORGET_INPUTS:
+            errors.append(f"parameter.forget_input must be one of {FORGET_INPUTS}")
+        if not self.memory.unlearn and not self.memory.in_prompt:
+            errors.append(
+                "memory.unlearn: false (w/o Mem) needs memory.in_prompt: true; "
+                "without memory in the prompts the memory pathway changes nothing"
+            )
         if not 0 <= self.parameter.fallback_threshold <= 1:
             errors.append("parameter.fallback_threshold must be in [0, 1]")
-        for name in ("overdamage_patience", "plateau_patience"):
-            if getattr(self.parameter, name) < 0:
-                errors.append(f"parameter.{name} must be >= 0 (0 = off)")
-        if self.parameter.plateau_epsilon < 0:
-            errors.append("parameter.plateau_epsilon must be >= 0")
+        floor = self.parameter.utility_floor
+        if floor is not None and not 0 < floor <= 1:
+            errors.append("parameter.utility_floor must be in (0, 1]")
         if self.parameter.max_updates is not None and self.parameter.epochs != 1:
             errors.append("parameter.max_updates needs parameter.epochs: 1")
         if self.parameter.micro_batch_size not in (None, 1):
@@ -360,8 +379,20 @@ class SBUConfig:
             raise ValueError("Invalid config:\n  " + "\n  ".join(errors))
 
 
+# Keys of earlier designs, dropped when an old config is read again (e.g. a
+# run record's "settings" in the aggregation): the likelihood stopping rule
+# replaced by D26
+RETIRED_KEYS = {
+    "parameter": ("overdamage_patience", "plateau_patience", "plateau_epsilon")
+}
+
+
 def _build_section(cls, values: dict | None, section: str):
-    values = values or {}
+    values = {
+        k: v
+        for k, v in (values or {}).items()
+        if k not in RETIRED_KEYS.get(section, ())
+    }
     known = {f.name for f in fields(cls)}
     unknown = set(values) - known
     if unknown:

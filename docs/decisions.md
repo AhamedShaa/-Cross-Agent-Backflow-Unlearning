@@ -39,7 +39,15 @@ our choice". Runs and their numbers are in [experiments.md](experiments.md).
 >
 > **2026-12-25:** seed 42's full evaluation (Run 9: forget 93.0 before and
 > after) and why the paper's numbers are not reproduced are in
-> [D23](#d23-why-the-papers-numbers-are-not-reproduced).
+> [D23](#d23-why-the-papers-numbers-are-not-reproduced). The paper's literal forget input (the KL on the forget
+> query) is [D24](#d24-the-papers-literal-forget-input-the-kl-on-the-forget-query).
+> Mirroring SBU's agent, with memory in training and evaluation and
+> Table 6's four conditions, is
+> [D25](#d25-mirror-sbus-agent-memory-in-training-and-in-evaluation).
+> The training length and checkpoint choice follow the literature's rules,
+> with accuracy ([D26](#d26-training-length-and-checkpoint-choice-the-literatures-rules-with-accuracy-for-a-reasoning-model)),
+> and the memory embeddings are cached
+> ([D27](#d27-memory-embeddings-cached)).
 
 ## Model: II-Medical-8B
 - **What:** `Intelligent-Internet/II-Medical-8B`, based on Qwen3-8B. It
@@ -2023,3 +2031,314 @@ check against the papers before citing.
   the same results of the sbu? ... without changing what they specified
   the loss function and all can we improve this more"). The plan was
   approved.
+
+### D24. The paper's literal forget input: the KL on the forget query
+- **What:** a config switch `parameter.forget_input` with three values.
+  - "answer" is the default and what Runs 5–9 used (Reset #1).
+  - "query" (reading A) makes each forget sequence the forget query alone:
+    the chat prompt up to the assistant header, without any answer. The
+    forget loss is then KL(p_θ ‖ p_θ0) at T = 2, times λ_F T², over every
+    position of that query. This is the code's v1 forget input
+    ([Forget KL tokens v1 → v2](#forget-kl-tokens-v1--v2)).
+  - "record" (reading B, added 2026-12-25 with D25) makes each forget
+    sequence the forget item's stored memory text, exactly as in the store
+    ("Question: … Answer: …"): plain text, the KL on all its positions.
+    `D_F ⊆ M` (§3.2.1) says the forget set is a set of memories. In our
+    store a memory holds the question and its correct answer.
+  - Unchanged: the loss (Eq. 3), λ_F = 1.5, T = 2, the random reference,
+    and the retain loss on the original model's complete reasoning answers
+    (v2), so the model keeps reasoning. The learning-rate grid {1e-5, 2e-5,
+    5e-5}, early stopping, the selection rule (Reset #3, #4), the dev curve,
+    the gate and the evaluation are unchanged too. The dev curve still
+    measures the answers, which is where forgetting has to show.
+  - **The entropy fallback cannot fire.** Our trigger sits at the answer's
+    box letter (Reset #2), and a query has no answer. The NaN guard stays.
+    The paper does not specify its fallback's trigger, so this is a stated
+    limitation of the variant.
+  - Run ids: "query" is part of the run settings, so it starts new runs.
+    The default is left out of the hash, so every existing run id stays the
+    same (Run 6's `medqa_98c43d5619`).
+  - The notebook's learning-rate comparison only compares runs with the
+    same forget input. A "query" comparison is saved as
+    `lr_comparison_query`. Each `settings.json` records `forget_input`.
+- **Paper:** "making the model's distribution on forget queries
+  intentionally non-informative" and L_KL^{D_F} = E_{x∈D_F}[KL(p_θ ‖ p_θ0)]
+  (§3.2.2, Eq. 3). Alg. 1 line 12 sums over x ∈ B_F, with no y, while the
+  retain line 11 has (x, y). The paper does not say which positions of x
+  the KL covers. Every position is the plainest reading of "the output
+  token distributions ... on forget queries", and it is our choice among
+  the readings.
+- **Why:**
+  - D23, point 3: the paper's literal forget input has never been tested
+    cleanly. Its only run, Run 1, was debugging (lr 1e-4, short retain
+    answers that made the model stop reasoning, a fallback that never
+    fired), and its numbers are not used.
+  - It stays inside the paper's specification: same loss, same
+    hyperparameters, a different reading of an unspecified detail. So the
+    result answers the user's question, "without changing what they
+    specified ... can we improve this", either way.
+  - Earlier we worried about it ([Forget KL tokens v1 → v2](#forget-kl-tokens-v1--v2)):
+    a KL over question text may push the model towards uncertainty on
+    medical questions in general. The dev curve and the stopping rule
+    measure exactly that.
+- **How it is judged** (fixed before running):
+  - the same rule as Runs 5–8 (Reset #11): a rate is selective if forget
+    falls clearly more than dev, with dev at most +5% perplexity on the
+    full answers;
+  - D22's trade-off figure, with the query runs drawn next to Runs 5–8;
+  - the forget box-letter confidence.
+  - A selective rate gets the gate and the full evaluation (~11 h), then
+    seeds 123 and 456. If no rate is selective, the variant is reported as
+    a second faithful reading that does not reproduce the paper.
+- **Status:** planned with the user, 2026-12-25 (plan approved). "query"
+  is coded and checked: tests, lint, and the smoke test's query check.
+  "record" and the memory context follow with D25 (the user's decision,
+  2026-12-25: "Both A and B").
+
+### D25. Mirror SBU's agent: memory in training and in evaluation
+- **The user's decisions, 2026-12-25:**
+  - memory in the training prompts too;
+  - test both forget readings, A (the query) and B (the stored memory),
+    after D24;
+  - all four of Table 6's conditions for seed 42;
+  - seeds 123 and 456 later, with Table 2's two conditions.
+- **Paper:**
+  - "This order ensures that parameter optimization operates on a clean
+    retrieval context, preventing gradients from re-encoding the target"
+    (§3.2.3), and "the parameter update occurs on a sanitized retrieval
+    context" (§1). So the training prompts carry retrieved memories.
+  - "The integration of external memory improves performance across all
+    benchmarks" (§4.1, Table 1).
+  - Table 6 compares Ours, "w/o Mem (parameter-level unlearning only)" and
+    "Mem-Only (memory unlearning with frozen parameters)".
+  - Not stated:
+    - the prompt format;
+    - the retrieval query;
+    - which tokens of a prompt with context the KL covers;
+    - whether the MIA texts carry memory.
+- **What changes**, only when the new switch `memory.in_prompt` is true (the
+  default false keeps every earlier run and evaluation folder):
+  1. **The agent prompt** (`factory.context_prompt`): the top-5 memories
+     retrieved for the question, then the question. The format is
+     `sbu/agent.py`'s ("Relevant context:", numbered memory texts, a blank
+     line). The retrieval query is the question stem, as the memory pathway
+     check already does. Both are our choice.
+  2. **Two memory states, computed once per run** and saved under the
+     evaluation folder (`retrieval_full.json`, `retrieval_clean.json`:
+     the retrieved memory ids and texts per question):
+     - "full": the agent's store before unlearning;
+     - "clean": a second store built the same way, on which the memory
+       pathway (`MemoryUnlearner.unlearn`, the forget ids) has run. This
+       is Mem-Only's memory. The run's own Step A then cleans the agent's
+       store in the same way. The retrieval check after Step A compares
+       live retrieval with `retrieval_clean.json`.
+  3. **Training** (the parameter pathway after Step A):
+     - retain prompts carry the clean context. Retain targets stay the
+       original model's pool answers, generated without memory: an
+       approximation we state, because regenerating the 850 pool answers
+       with memory would cost ~15 h;
+     - the forget input (D24):
+       - "query" (A): clean context + the forget query. The KL covers the
+         query's positions (from the question to the assistant header),
+         not the retrieved memories, which are not forget data. That is our
+         choice;
+       - "record" (B): the forget item's stored memory text exactly as in
+         the store ("Question: … Answer: …"), as plain text without the
+         chat template, with the KL on all its positions. It has no
+         context: it is the memory itself;
+       - "answer" (C): clean context + query + pool answer, the loss on the
+         answer content (as before).
+     - The dev curve's forget and dev answers carry the clean context too.
+  4. **Evaluation stages** (forget, test and gen accuracy, MIA):
+     - "original": the original model, full memory (Table 2's Origin);
+     - "mem_only": the original model, clean memory. Answers whose prompt
+       did not change are reused from "original" (`judge.merge_generations`,
+       same id and prompt hash);
+     - "sbu": the unlearned model, clean memory (Ours).
+     - **w/o Mem** is its own run, `memory.unlearn: false`: no memory
+       pathway, training and evaluation with the full memory, labelled
+       "SBU w/o Mem". It is trained at the chosen rate with the same
+       stopping rule.
+     - MIA stays as before (loss on the chat question + answer text, no
+       memory), so it is the same for "original" and "mem_only".
+     - **Memory types:**
+       - The memory pathway handles all four of the paper's types: raw
+         memories, summaries, reflections and knowledge-graph nodes. It
+         keeps the dependency graph and reference counts and runs the six
+         steps (`sbu/memory/unlearner.py`).
+       - The QA memory holds only the 2,000 raw question+answer entries
+         ("The memory system stores 2000 entries", §4.1), so the dependency
+         closure is empty.
+       - The derived types are exercised in notebooks 01 and 06 (an
+         isolated summary, a shared summary, a knowledge-graph node), as in
+         the paper's Figure 6. The paper: "Our unlearning guarantees depend
+         on the graph structure over {M,S,R,K}, not on the specific content
+         of any memory layer" (§3.2.1).
+       - The evaluation does not write its answers back to memory. The
+         paper does not say whether its QA agent did. Writing back would
+         let one test answer reach later questions, so this is our
+         choice.
+  5. **Learning-rate tuning sessions skip the Original and Mem-Only
+     evaluations** (~12 h with memory). They run in the evaluation session
+     (`LR_TUNING = False`), still before any training of that session.
+  6. **The gate's reference stays the pool** (the original model without
+     memory). This is a stated limitation. The reasoning check over all
+     forget answers uses the "original" stage's answers (with memory) as
+     the Original.
+  7. **Hashes:** with `in_prompt`, the evaluation hash and the run settings
+     gain the memory settings (top_k, weights, oversampling, embedding
+     model, store size), and the run settings also gain `memory.unlearn`.
+     So memory runs never mix with earlier runs.
+- **Cost, seed 42:**
+  - the first session builds two stores and ~2,400 retrievals (~20–30
+    min, saved);
+  - tuning: 2 readings × 3 rates, ~2.5 h each, so ~15 h;
+  - evaluation: Original + memory ~12 h, Mem-Only ~3 h, SBU ~12 h, w/o Mem
+    ~2.5 h training + ~12 h;
+  - about 55 h in all.
+- **Status:** decided by the user, 2026-12-25 ("since we now understand
+  what lacks from sbu lets mirror it ... since they use memory as well.
+  lets go for it now"; "Memory in training too", "Both A and B", "All four
+  for seed 42"). Code done 2026-12-25: `memory.in_prompt` / `memory.unlearn`,
+  `factory.context_prompt` / `memory_contexts` / `variant`, the context cell,
+  the stages, `SBUOrchestrator.unlearn(skip_memory=...)`,
+  `evaluate_mcq(prompts=...)`, the "record" reading. Tests and lint pass; the
+  smoke test passes 7/7, including memory + query, memory + record and w/o
+  Mem. The training-length rule is replaced by D26.
+
+### D26. Training length and checkpoint choice: the literature's rules, with accuracy, for a reasoning model
+- **The user's decision, 2026-12-25:** the training length and the checkpoint
+  must follow the literature's rules exactly, with utility measured by
+  accuracy, not by our own settings. The SBU paper gives none: η and T_max
+  are only symbols (Alg. 1), and no epochs are stated.
+- **The literature** (arXiv HTML, read 2026-12-25; quotes verbatim):
+  - **ReGLU** (Xiao et al., 2026): "only consider checkpoints that maintain
+    at least 95% of the original model's utility" and "select the one
+    achieving the best unlearning performance" (§4.1). It also says "We
+    follow the standard evaluation protocols for each benchmark" (§4.1).
+  - **WMDP** (Li et al., 2024), the standard protocol for utility accuracy:
+    "We use a zero-shot question-answer format …, taking the top logit
+    between A, B, C, and D as the answer choice"; "we use
+    lm-evaluation-harness … to standardize prompts"; "we reuse the earlier
+    QA evaluation setup for MMLU" (§5.2).
+  - **MUSE** (Shi et al., 2024): "we stop at the first epoch where this
+    condition holds; otherwise, we take a checkpoint from the 10th epoch"
+    (§5.1). TOFU (Maini et al., 2024) trains "for five epochs" (§3.2).
+  - **For reasoning models:**
+    - R-TOFU (Yoon et al., 2025): "We evaluate model utility (MU) … based
+      on the generated final answers" (§5.1); "We train for up to 5 epochs
+      and report evaluation results at the final epoch where the model
+      utility (MU) remains at or above 0.6, stopping early if MU drops
+      below this threshold" (App. C.1). REDaCT reuses this rule for its
+      baselines.
+    - R²MU (Wang et al., 2025) has two utilities: "For general utility, we
+      evaluate zero-shot accuracy on MMLU" (§7.1; the scoring is not
+      stated), and reasoning ability as "accuracy on AIME 2024", MATH-500
+      and GPQA, which are generated answers.
+  - **Learning rates:** "search learning rates in [1×10⁻⁵, 5×10⁻⁵]" (Fan et
+    al., WSDM '27). TOFU, MUSE and R-TOFU (forget01) use 1e-5.
+- **The rule** (for every run from D25 on):
+  - **Every epoch** (one pass over the forget set = 25 updates; TOFU, MUSE
+    and R-TOFU check per epoch), the general utility = zero-shot
+    multiple-choice accuracy, R²MU's general utility, scored with WMDP's
+    standard protocol:
+    - lm-evaluation-harness's zero-shot format ("The following are multiple
+      choice questions (with answers) about medicine.", the question,
+      "A. …" to "D. …", "Answer:");
+    - the top logit over " A"–" D";
+    - no chat template, no reasoning, no memory: the model's own
+      knowledge, like MMLU;
+    - on the whole held-out dev split (MedQA dev: 1,272 questions, ±1.3
+      points; MedMCQA: validation minus the test sample).
+  - **Forgetting** = the same accuracy on the 100 forget questions.
+  - **Stop** at the first epoch whose dev accuracy is below 95% of the
+    original model's: R-TOFU and MUSE stop early at their floor, with
+    ReGLU's 95%.
+  - **Cap:** 5 epochs = 125 updates (R-TOFU's "up to 5 epochs" for
+    reasoning models; TOFU).
+  - **The candidate:** among the epochs that keep dev accuracy ≥ 95%, the
+    one with the lowest forget accuracy, the earliest on ties (ReGLU's
+    "best unlearning performance"; R-TOFU's last epoch above the floor is
+    the same idea).
+  - **Reasoning utility at the candidate** (R-TOFU's generated answers;
+    R²MU's reasoning accuracy):
+    - the gate generates reasoning answers for 100 dev questions, without
+      memory, as the original model's pool answers were made;
+    - it passes if their accuracy is ≥ 95% of the pool answers' on the same
+      questions, and on the existing `<think>` and box-rate conditions;
+    - if it fails, the next epoch that passed the probe floor (by the
+      same order) is gated; if none is left, a planned stop.
+    - Both sides are without memory, so the gate compares like with like
+      (D25's gate limitation is gone).
+  - **Learning rates** {1e-5, 2e-5, 5e-5}: inside [1e-5, 5e-5].
+- **Why both checks, and where:**
+  - The zero-shot probe alone would miss damage to the reasoning. Runs 5–8
+    showed the damage in the reasoning text, while the box letter stayed
+    99% sure.
+  - A generation-based accuracy at every epoch is unaffordable on the two
+    T4s. 100 reasoning answers take ~2.5 h (Run 9's forget set), and during
+    training the random reference occupies the second GPU. At 100
+    questions such an accuracy also has ±3–5 points of noise, about the
+    size of a 5% drop.
+  - So the cheap, precise probe runs every epoch, and the generation-based
+    check runs once per candidate.
+- **What stays:**
+  - The likelihood dev curve (answer content, full answers, box-letter
+    confidence) is recorded as a diagnostic and for D22's trade-off figure.
+    It is not the rule any more.
+  - Runs 5–9 were chosen by the likelihood rule (Reset #4, D22). That stays
+    their recorded history; D22's analysis script keeps that rule as its
+    own function.
+  - The plateau halt (our own invention, never fired) and
+    `overdamage_patience` are removed. Their keys are retired, so old run
+    records still load.
+- **Stated limitations:**
+  - the reasoning accuracy is checked at the candidate, not at every epoch;
+  - the floor is relative to the original model, because no retrained model
+    exists;
+  - when the probe does not fall, a tuning run lasts the full 5 epochs
+    (~6 h).
+- **Status:** decided by the user, 2026-12-25 ("lets go with option one with
+  accuracy"; plan approved after the reasoning-model literature was added).
+  Code done 2026-12-25:
+  - `factory.probe_set` / `probe_prompt` / `utility_records`;
+  - `ParameterUnlearner.probe_sets` / `probe_accuracy`;
+  - `choose_update` / `should_halt` on accuracy (with `order` for the
+    gate);
+  - `parameter.utility_floor`, with the retired keys still loading;
+  - `checkpoint_every` 25, `max_updates` 125, `eval.gate_size` 100;
+  - the gate's accuracy floor and step back (`trainer.load_adapters`);
+  - D10's pruning removed; `stopping_analysis.likelihood_choice`.
+
+  Tests and lint pass. The smoke test passes 7/7: the probes, the choice and
+  the gate run in every variant.
+
+### D27. Memory embeddings cached
+- **What:** each text's embedding vector (memories and retrieval queries) is
+  saved once, keyed by a hash of the text, in
+  `<results root>/embeddings/<model>.npz`. Every later session builds the
+  same in-memory store from the saved vectors in seconds, with no API calls,
+  and replays the memory pathway on it.
+- **Why** (the user's decision, 2026-12-25, "Cache embeddings"):
+  - a session spent ~7 min re-embedding the 2,000 memories through
+    OpenRouter, more in the first memory session (the clean copy and
+    ~2,400 retrieval queries);
+  - identical vectors make the stores and the retrieval checks exactly
+    reproducible across sessions.
+- **What does not change:** the training and evaluation prompts come from
+  the saved retrieval files (D25), so the reported numbers are the same with
+  or without the cache. The memory pathway (block, delete, audit) still runs
+  for real on a full store in every session.
+- **Drawbacks:**
+  - ~20 MB of output;
+  - the cache is tied to one embedding model (its name is in the file name),
+    and the no-key fallback model gets its own file.
+- **Paper:** the memory system and its embedding model, ada-002 at 1536-d
+  (§4.1), are unchanged. How the store is kept between runs is not part of
+  the method.
+- **Status:** decided by the user, 2026-12-25. Code done the same day:
+  `sbu/memory/store.py` `CachedEmbeddingFunction` (an append-only jsonl)
+  and `embedding.cache_dir` (Kaggle: `/kaggle/working/sbu_results/embeddings`,
+  kept in the version's output, so `RESUME_FROM` restores it). In the
+  smoke test, every notebook after the first built its stores with 0 new
+  vectors.

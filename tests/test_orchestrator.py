@@ -51,3 +51,12 @@ def test_missing_parameter_unlearner_skips():
     result = SBUOrchestrator(RecordingMemory(calls)).unlearn(["m_001"])
     assert calls == ["memory"]
     assert result["parameter_skipped"]
+
+
+def test_skip_memory_runs_only_the_parameter_pathway():
+    # The paper's "w/o Mem" ablation (Table 6; docs/decisions.md, D25)
+    calls = []
+    orch = SBUOrchestrator(RecordingMemory(calls), RecordingParams(calls), ["b"])
+    result = orch.unlearn(["m_001"], param_epochs=1, skip_memory=True)
+    assert calls == ["parameter"]
+    assert result["memory_result"] is None

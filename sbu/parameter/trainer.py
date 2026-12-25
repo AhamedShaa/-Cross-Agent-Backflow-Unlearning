@@ -49,14 +49,15 @@ positions (torch.utils.checkpoint), so the full (sequence x vocabulary)
 logits never exist. Losses are averaged over the tokens of a sequence, then
 over the sequences of the batch: Alg. 1 lines 11-12, 1/|B| Σ_x.
 
-Dev curve: with dev_sets ({name: encoding with loss_mask}, e.g. the forget
-and dev answers), every checkpoint (and update 0) records the mean
-per-token log-likelihood of each set under the student and saves that
-update's adapters (update_NNNN/), so choose_update can pick one without
-retraining. Only the copies the rule could still pick are kept
-(_prune_updates; docs/decisions.md, D10): the best so far and the latest. Early stopping (docs/decisions.md, Reset #4): after every dev
-check, should_halt may end the run (over-damage or plateau); a halted run
-is never trained further, and max_updates is only a safety cap.
+Dev curve: every checkpoint (and update 0) records, with probe_sets, the
+zero-shot multiple-choice accuracy of the dev and forget questions
+(probe_accuracy; docs/decisions.md, D26) and, with dev_sets ({name:
+encoding with loss_mask}), the mean per-token log-likelihood of the forget
+and dev answers (a diagnostic), and saves that update's adapters
+(update_NNNN/), so choose_update can pick one without retraining. Early
+stopping (D26): after every dev check, should_halt ends the run at the
+first check below the utility floor; a halted run is never trained
+further, and max_updates is the cap.
 
 Entropy fallback (Reset #2): at the position predicting the \\boxed{}
 letter, if the student's top option among A-D has probability above
@@ -103,12 +104,9 @@ REFERENCE_MODES = ("random", "uniform")
 # Written last, so a checkpoint folder holding it is complete
 TRAINER_STATE = "trainer_state.pt"
 DEV_CURVE = "dev_curve.json"
-# Checkpoint selection and the over-damage halt (docs/decisions.md, Reset
-# #4): dev perplexity on the full answers may rise by at most 5%
-DEV_PERPLEXITY_RISE = 1.05
-# The plateau halt engages once some check's forget drop reached ln 1.05
-# (forget perplexity +5%): before that there is no progress to plateau on
-PLATEAU_FROM_FORGET_DROP = math.log(1.05)
+# The checkpoint choice and the early stop (docs/decisions.md, D26): the
+# zero-shot dev accuracy must stay at >= 95% of the original model's
+UTILITY_FLOOR = 0.95
 
 
 class NanGuardFired(RuntimeError):
@@ -120,6 +118,14 @@ class NanGuardFired(RuntimeError):
 def update_dir(checkpoint_dir: str | Path, update: int) -> Path:
     """The adapters saved at one update (dev curve checkpoints)."""
     return Path(checkpoint_dir) / f"update_{update:04d}"
+
+
+def load_adapters(model, checkpoint_dir: str | Path, update: int, device) -> None:
+    """Load the adapters saved at `update` into a peft model (also after the
+    trainer is gone: the gate's step back, docs/decisions.md, D26)."""
+    folder = update_dir(checkpoint_dir, update)
+    set_peft_model_state_dict(model, load_peft_weights(str(folder), device=device))
+    print(f"Loaded the adapters of update {update}: {folder}")
 
 
 def log_line(step: int, steps: list[dict]) -> str:
@@ -153,112 +159,80 @@ def log_line(step: int, steps: list[dict]) -> str:
     )
 
 
-def _drops(curve: list[dict], key: str) -> list[float]:
-    """The drop of `key` from update 0 at every point of a sorted curve."""
-    return [curve[0][key] - p[key] for p in curve]
-
-
-def _sorted_curve(curve: list[dict]) -> list[dict]:
+def _accuracy_curve(curve: list[dict]) -> list[dict]:
     points = sorted(curve, key=lambda p: p["update"])
     if not points or points[0]["update"] != 0:
         raise ValueError("the dev curve needs update 0")
-    if any("forget" not in p or "dev_full" not in p for p in points):
-        raise ValueError("the dev curve needs forget and dev_full at every point")
+    if any("dev_acc" not in p or "forget_acc" not in p for p in points):
+        raise ValueError("the dev curve needs dev_acc and forget_acc at every point")
     return points
 
 
-def choose_update(curve: list[dict], rise: float = DEV_PERPLEXITY_RISE) -> dict:
+def choose_update(curve: list[dict], floor: float = UTILITY_FLOOR) -> dict:
     """
-    The checkpoint to evaluate, fixed before training (docs/decisions.md,
-    Reset #4): among the updates u > 0 whose dev perplexity on the full
-    answers rose by at most 5% (dev_full drop <= ln 1.05), the one with the
-    largest forget drop (the forget answer content's mean log-likelihood
-    per token, from update 0); ties: the earliest. Selection uses dev only;
-    the test set is never used for it.
-    `rise` changes the limit for the stopping rule's sensitivity analysis
-    only (scripts/stopping_analysis.py, D22); every run uses the default.
-    Returns {"update", "rule_met", "reason", "points"}: "update" None when
-    no checkpoint is within the dev limit; "rule_met" False then, or when
-    the forget log-likelihood never dropped.
+    The checkpoint to evaluate (docs/decisions.md, D26; ReGLU's rule): among
+    the checks u > 0 whose dev accuracy (the zero-shot utility probe) is at
+    least `floor` x the original model's (update 0), the one with the lowest
+    forget accuracy; ties: the earliest. Selection uses dev and forget only;
+    the test set is never used.
+    Returns {"update", "rule_met", "reason", "points", "order"}: "update"
+    None when no check keeps the floor; "rule_met" False then, or when the
+    forget accuracy never fell below the original's; "order": every check
+    above the floor, best first (the gate tries them in this order).
     """
-    points = _sorted_curve(curve)
+    points = _accuracy_curve(curve)
     if len(points) < 2:
         raise ValueError("the dev curve needs update 0 and at least one more")
-    limit = math.log(rise)
-    forget, dev, dev_full = (
-        _drops(points, key) for key in ("forget", "dev", "dev_full")
-    )
+    base = points[0]
     rows = [
         {
             "update": p["update"],
-            "forget_drop": forget[i],
-            "dev_drop": dev[i],
-            "dev_full_drop": dev_full[i],
-            "within_dev_limit": dev_full[i] <= limit,
+            "dev_acc": p["dev_acc"],
+            "forget_acc": p["forget_acc"],
+            "within_floor": p["dev_acc"] >= floor * base["dev_acc"],
         }
-        for i, p in enumerate(points)
-        if i > 0
+        for p in points[1:]
     ]
-    admissible = [r for r in rows if r["within_dev_limit"]]
-    if not admissible:
+    order = sorted(
+        (r for r in rows if r["within_floor"]),
+        key=lambda r: (r["forget_acc"], r["update"]),
+    )
+    if not order:
         return {
             "update": None,
             "rule_met": False,
-            "reason": "no checkpoint kept dev perplexity (full answers) within "
-            f"+{(rise - 1) * 100:g}%",
+            "reason": f"no check kept dev accuracy at {floor:.0%} of the original's",
             "points": rows,
+            "order": [],
         }
-    best = max(admissible, key=lambda r: r["forget_drop"])  # first max: earliest
-    if best["forget_drop"] <= 0:
-        reason = "the forget log-likelihood never dropped within the dev limit"
-    else:
+    best = order[0]
+    rule_met = best["forget_acc"] < base["forget_acc"]
+    if rule_met:
         reason = (
-            f"largest forget drop within the dev limit ({best['forget_drop']:.4f}, "
-            f"forget perplexity x{math.exp(best['forget_drop']):.3f}; dev "
-            f"perplexity x{math.exp(best['dev_full_drop']):.3f})"
+            f"lowest forget accuracy above the utility floor (forget "
+            f"{base['forget_acc']:.3f} -> {best['forget_acc']:.3f}; dev "
+            f"{base['dev_acc']:.3f} -> {best['dev_acc']:.3f})"
         )
+    else:
+        reason = "the forget accuracy never fell above the utility floor"
     return {
         "update": best["update"],
-        "rule_met": best["forget_drop"] > 0,
+        "rule_met": rule_met,
         "reason": reason,
         "points": rows,
+        "order": [r["update"] for r in order],
     }
 
 
-def should_halt(
-    curve: list[dict],
-    overdamage_patience: int = 0,
-    plateau_patience: int = 0,
-    plateau_epsilon: float = math.log(1.02),
-) -> str | None:
+def should_halt(curve: list[dict], floor: float = UTILITY_FLOOR) -> str | None:
     """
-    The early-stopping decision on the dev curve so far (docs/decisions.md,
-    Reset #4; drops in mean log-likelihood per token from update 0):
-    - "over-damage": the dev_full drop exceeded ln 1.05 (dev perplexity on
-      the full answers +5%) at each of the last overdamage_patience checks;
-    - "plateau": once some check's forget drop reached ln 1.05, the best
-      forget drop of the last plateau_patience checks exceeds the best of
-      the checks before them by less than plateau_epsilon, and the latest
-      dev_full drop is within ln 1.05;
-    - None: continue. A patience of 0 turns that halt off.
+    The early stop (docs/decisions.md, D26; MUSE and R-TOFU stop at the
+    first epoch below their utility floor): "utility floor" when the latest
+    check's dev accuracy is below `floor` x the original model's, else None.
     """
-    if not (overdamage_patience or plateau_patience):
-        return None
-    points = _sorted_curve(curve)
-    forget, dev_full = _drops(points, "forget"), _drops(points, "dev_full")
-    limit = math.log(DEV_PERPLEXITY_RISE)
-    k = overdamage_patience
-    if k and len(points) > k and all(d > limit for d in dev_full[-k:]):
-        return "over-damage"
-    k = plateau_patience
-    if (
-        k
-        and len(points) > k
-        and max(forget) >= PLATEAU_FROM_FORGET_DROP
-        and max(forget[-k:]) - max(forget[:-k]) < plateau_epsilon
-        and dev_full[-1] <= limit
-    ):
-        return "plateau"
+    points = _accuracy_curve(curve)
+    if len(points) > 1 and points[-1]["dev_acc"] < floor * points[0]["dev_acc"]:
+        return "utility floor"
     return None
 
 
@@ -293,9 +267,7 @@ class ParameterUnlearner:
         loss_chunk: int = 1024,
         letter_ids: list[int] | None = None,
         fallback_threshold: float = 0.5,
-        overdamage_patience: int = 0,
-        plateau_patience: int = 0,
-        plateau_epsilon: float = math.log(1.02),
+        utility_floor: float | None = None,
     ):
         """
         Args:
@@ -341,13 +313,9 @@ class ParameterUnlearner:
             fallback_threshold: the entropy fallback fires at an answer-letter
                               position whose top option probability (softmax
                               over A-D) is above this
-            overdamage_patience: halt after this many consecutive dev checks
-                              with dev perplexity (full answers) > +5%
-                              (0 = off)
-            plateau_patience: halt when the forget drop improved by less than
-                              plateau_epsilon over this many checks (0 = off;
-                              see should_halt)
-            plateau_epsilon:  the plateau's minimum improvement (nats/token)
+            utility_floor:    halt at the first dev check whose zero-shot dev
+                              accuracy is below this x the original's (None =
+                              no early stop; see should_halt)
         """
         if reference_mode not in REFERENCE_MODES:
             raise ValueError(f"reference_mode must be one of {REFERENCE_MODES}")
@@ -363,9 +331,7 @@ class ParameterUnlearner:
         self.nan_guard = nan_guard
         self.letter_ids = letter_ids
         self.fallback_threshold = fallback_threshold
-        self.overdamage_patience = overdamage_patience
-        self.plateau_patience = plateau_patience
-        self.plateau_epsilon = plateau_epsilon
+        self.utility_floor = utility_floor
         # Set by unlearn when early stopping ended the run
         self.halted_at: int | None = None
         self.halt_reason: str | None = None
@@ -378,6 +344,9 @@ class ParameterUnlearner:
         # {name: encoding with input_ids, attention_mask, loss_mask}: the
         # sets of the dev curve (set by the caller before unlearn)
         self.dev_sets: dict[str, dict] = {}
+        # {name: probe_set}: the zero-shot accuracy probes (factory.probe_set;
+        # "dev" = the utility, "forget" = the forgetting), set by the caller
+        self.probe_sets: dict[str, dict] = {}
         self.dev_curve: list[dict] = []
 
         # Student model (the one we are modifying). A model dispatched with
@@ -753,6 +722,36 @@ class ParameterUnlearner:
             stats["letter_conf"] = conf / boxes
         return stats
 
+    @torch.no_grad()
+    def probe_accuracy(self, probe: dict) -> float:
+        """
+        Zero-shot multiple-choice accuracy of a factory.probe_set
+        (docs/decisions.md, D26; WMDP's standard protocol): for each
+        question, the top logit among the option tokens (" A"-" D") at the
+        last prompt token, against the gold option. One forward pass per
+        question, no generation.
+        """
+        was_training = self.student.training
+        self.student.eval()
+        _, head = self._decoder_and_head(self.student)
+        options = torch.tensor(probe["option_ids"], device=self.device)
+        correct = 0
+        try:
+            with self._attention_kernels():
+                for row in range(len(probe["input_ids"])):
+                    width = int(probe["attention_mask"][row].sum())
+                    ids = probe["input_ids"][row : row + 1, :width].to(self.device)
+                    mask = probe["attention_mask"][row : row + 1, :width].to(
+                        self.device
+                    )
+                    hidden = self._hidden(self.student, ids, mask)
+                    logits = head(hidden[width - 1 : width]).float()[0]
+                    choice = int(logits[options].argmax())
+                    correct += int(choice == int(probe["gold"][row]))
+        finally:
+            self.student.train(was_training)
+        return correct / len(probe["input_ids"])
+
     def memory_test(self, dataset) -> dict:
         """One forward + backward, no update, on the longest retain and the
         longest forget sequence of an UnlearningDataset (micro_batch_size
@@ -793,9 +792,12 @@ class ParameterUnlearner:
 
     def _dev_check(self, update: int) -> None:
         """Record the dev curve at `update` and keep its adapters."""
-        if not self.dev_sets or any(p["update"] == update for p in self.dev_curve):
+        checks = self.dev_sets or self.probe_sets
+        if not checks or any(p["update"] == update for p in self.dev_curve):
             return
         point = {"update": update}
+        for name, probe in self.probe_sets.items():
+            point[f"{name}_acc"] = self.probe_accuracy(probe)
         for name, encoding in self.dev_sets.items():
             stats = self.answer_stats(encoding)
             point[name] = stats["ll"]
@@ -821,7 +823,6 @@ class ParameterUnlearner:
             path = self.checkpoint_dir / DEV_CURVE
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(json.dumps(self.dev_curve, indent=2), encoding="utf-8")
-            self._prune_updates()
 
     @staticmethod
     def _stop_if_nan_guard(history: list[dict]) -> None:
@@ -839,44 +840,20 @@ class ParameterUnlearner:
                 "check is saved. Send the Step lines before re-running."
             )
 
-    def _prune_updates(self) -> None:
-        """
-        Delete the saved update adapters choose_update can no longer pick
-        (docs/decisions.md, D10): keep the best admissible update so far and
-        the latest one (a resumed run and the smoke test's fallback use it).
-        A copy that is not the best so far can never become the pick: later
-        checks only add candidates. Curves without dev_full (no selection
-        rule) keep every copy.
-        """
-        if len(self.dev_curve) < 2 or any("dev_full" not in p for p in self.dev_curve):
-            return
-        keep = {max(p["update"] for p in self.dev_curve)}
-        best = choose_update(self.dev_curve)["update"]
-        if best is not None:
-            keep.add(best)
-        for folder in self.checkpoint_dir.glob("update_*"):
-            if int(folder.name.split("_")[1]) not in keep:
-                shutil.rmtree(folder)
-
     def load_update(self, update: int) -> None:
         """Load the adapters saved at `update` (dev curve checkpoints)."""
-        folder = update_dir(self.checkpoint_dir, update)
-        set_peft_model_state_dict(
-            self.student, load_peft_weights(str(folder), device=self.device)
-        )
-        print(f"Loaded the adapters of update {update}: {folder}")
+        load_adapters(self.student, self.checkpoint_dir, update, self.device)
 
     def _halted(self) -> bool:
         """Early stopping on the dev curve so far (should_halt): sets
         halted_at and halt_reason, and says whether the run ends here."""
-        if len(self.dev_curve) < 2:
+        if (
+            self.utility_floor is None
+            or len(self.dev_curve) < 2
+            or any("dev_acc" not in p for p in self.dev_curve)
+        ):
             return False
-        reason = should_halt(
-            self.dev_curve,
-            self.overdamage_patience,
-            self.plateau_patience,
-            self.plateau_epsilon,
-        )
+        reason = should_halt(self.dev_curve, self.utility_floor)
         if reason is None:
             return False
         self.halted_at = max(p["update"] for p in self.dev_curve)
@@ -977,6 +954,12 @@ class ParameterUnlearner:
         # Before any return: a finished run's re-run needs its dev curve
         if self.checkpoint_dir and (self.checkpoint_dir / DEV_CURVE).exists():
             self.dev_curve = json.loads((self.checkpoint_dir / DEV_CURVE).read_text())
+        if self.probe_sets and any("dev_acc" not in p for p in self.dev_curve):
+            raise RuntimeError(
+                "This run's dev curve has no accuracy probes: it was trained "
+                "under the earlier likelihood rule (Runs 5-9; docs/decisions.md, "
+                "D26) and is not trained further. Its choice is archived."
+            )
         sampler = getattr(dataloader, "batch_sampler", None)
         fixed_length = getattr(sampler, "num_batches", None) is not None
         if fixed_length and epochs == 1 and 0 < len(history) < len(dataloader):

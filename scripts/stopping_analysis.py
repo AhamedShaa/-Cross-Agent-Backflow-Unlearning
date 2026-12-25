@@ -5,9 +5,10 @@ The stopping rule's sensitivity and the forget-vs-dev trade-off figure
 docs/decisions.md, D22. From the archived dev curves of Runs 5-8 (the
 learning-rate grid and the mentions target); no model, no GPU:
   docs/figures/stopping_sensitivity.csv  per run and limit (+3/5/10% dev
-      perplexity on the full answers): the update the pre-registered rule
-      (trainer.choose_update) picks, its forget and dev drops and the forget
-      box letter's confidence
+      perplexity on the full answers): the update the likelihood rule these
+      runs were chosen by (Reset #4; likelihood_choice, replaced for later
+      runs by D26) picks, its forget and dev drops and the forget box
+      letter's confidence
   docs/figures/tradeoff.png / .pdf       forget vs dev damage at every
       checkpoint, with the equal-damage diagonal and the limits
 
@@ -33,7 +34,6 @@ import pandas as pd  # noqa: E402
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from sbu.eval.results import save_csv, save_figure  # noqa: E402
-from sbu.parameter.trainer import choose_update  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 ARCHIVE = ROOT / "results_archive"
@@ -77,18 +77,44 @@ def load_curve(path: str | Path) -> list[dict]:
     ]
 
 
+def likelihood_choice(curve: list[dict], rise: float = 1.05) -> dict:
+    """
+    The rule Runs 5-9 were chosen by (docs/decisions.md, Reset #4; D26
+    replaced it for later runs): among the updates u > 0 whose dev
+    perplexity on the full answers rose by at most `rise` (dev_full drop <=
+    ln rise), the largest forget drop (the forget answer content's mean
+    log-likelihood per token, from update 0); ties: the earliest.
+    Returns {"update", "points"}: "update" None when no update is within
+    the limit; "points": every update's drops.
+    """
+    points = sorted(curve, key=lambda p: p["update"])
+    base = points[0]
+    rows = [
+        {
+            "update": p["update"],
+            "forget_drop": base["forget"] - p["forget"],
+            "dev_drop": base["dev"] - p["dev"],
+            "dev_full_drop": base["dev_full"] - p["dev_full"],
+        }
+        for p in points[1:]
+    ]
+    admissible = [r for r in rows if r["dev_full_drop"] <= math.log(rise)]
+    best = max(admissible, key=lambda r: r["forget_drop"]) if admissible else None
+    return {"update": None if best is None else best["update"], "points": rows}
+
+
 def rise_pct(drop: float) -> float:
     """A drop in mean log-likelihood per token, as a perplexity rise in %."""
     return (math.exp(drop) - 1) * 100
 
 
 def sensitivity(curves: dict[str, list[dict]], rises=RISES) -> pd.DataFrame:
-    """The rule's pick per run and limit (`choose_update` with `rise`)."""
+    """The likelihood rule's pick per run and limit (likelihood_choice)."""
     rows = []
     for name, curve in curves.items():
         conf = {p["update"]: p.get("forget_letter_conf") for p in curve}
         for rise in rises:
-            choice = choose_update(curve, rise=rise)
+            choice = likelihood_choice(curve, rise=rise)
             point = next(
                 (r for r in choice["points"] if r["update"] == choice["update"]), {}
             )

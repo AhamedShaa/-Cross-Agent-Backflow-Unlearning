@@ -1,5 +1,4 @@
 import json
-import math
 import zipfile
 from pathlib import Path
 
@@ -9,7 +8,12 @@ import torch
 
 from sbu import factory
 from sbu.config import SBUConfig, apply_overrides, config_from_dict, load_config
-from sbu.parameter.data import chat_prompt, split_batch
+from sbu.parameter.data import (
+    chat_prompt,
+    encode_answers,
+    format_qa_text,
+    split_batch,
+)
 from tests.test_data import TinyTokenizer
 from tests.test_trainer import tiny_qwen2
 
@@ -29,10 +33,11 @@ def test_kaggle_config_is_the_experiment():
     # The rate: the tuning rule's pick (docs/decisions.md, D19)
     assert (p.lambda_f, p.temperature, p.learning_rate) == (1.5, 2.0, 2.0e-5)
     assert p.fallback_threshold == 0.5 and p.nan_guard
-    # Early stopping on the dev curve (Reset #4), a dev check every 10 updates
-    assert (p.max_updates, p.epochs, p.checkpoint_every) == (800, 1, 10)
-    assert (p.overdamage_patience, p.plateau_patience) == (2, 5)
-    assert p.plateau_epsilon == pytest.approx(math.log(1.02), abs=1e-9)
+    # D26: a check every epoch (25 updates), at most 5 epochs, the 95% floor
+    assert (p.max_updates, p.epochs, p.checkpoint_every) == (125, 1, 25)
+    assert p.utility_floor == 0.95 and cfg.eval.gate_size == 100
+    # D27: the memory embeddings are kept with the results
+    assert cfg.embedding.cache_dir == "/kaggle/working/sbu_results/embeddings"
     # One update = 4 retain + 4 forget sequences, each alone (Reset #6)
     assert (p.batch_size, p.forget_per_batch, p.gradient_accumulation_steps) == (
         8,
@@ -151,9 +156,7 @@ def test_parameter_unlearner_from_config():
                 "learning_rate": 2e-5,
                 "fallback_threshold": 0.6,
                 "nan_guard": False,
-                "overdamage_patience": 2,
-                "plateau_patience": 5,
-                "plateau_epsilon": 0.01,
+                "utility_floor": 0.9,
             },
             "lora": {"r": 4, "target_modules": ["q_proj", "v_proj"]},
         }
@@ -166,11 +169,7 @@ def test_parameter_unlearner_from_config():
     # The fallback checks the option letters' token ids (tiny tokenizer: 2)
     assert unlearner.letter_ids == [2, 2, 2, 2]
     assert unlearner.fallback_threshold == 0.6 and unlearner.nan_guard is False
-    assert (
-        unlearner.overdamage_patience,
-        unlearner.plateau_patience,
-        unlearner.plateau_epsilon,
-    ) == (2, 5, 0.01)
+    assert unlearner.utility_floor == 0.9
     assert model.is_gradient_checkpointing  # on by default
     lora_config = unlearner.student.peft_config["default"]
     assert lora_config.r == 4 and lora_config.lora_alpha == 8  # alpha = 2r
@@ -958,11 +957,42 @@ def test_answer_only_masking_reaches_the_training_batch():
     )
 
 
+def test_query_forget_input_puts_the_kl_on_the_whole_query():
+    # docs/decisions.md, D24: the forget sequence is the forget query alone
+    # (the paper's Eq. 3 as written), the KL on all its positions, no box for
+    # the fallback. The retain set keeps its reasoning answers, and a forget
+    # answer without answer content does not matter (the loss never reads it)
+    tok = TinyTokenizer()
+    cfg = config_from_dict(
+        {
+            "data": {"qf": 1},
+            "parameter": {
+                "retain_targets": "reasoning",
+                "batch_size": 2,
+                "forget_per_batch": 1,
+                "max_length": 256,
+                "forget_input": "query",
+            },
+        }
+    )
+    answers = {
+        "q1": {"response": " <think> so </think> no letter here", "cut_off": False},
+        "r1": {"response": POOL_ANSWER, "cut_off": False},
+    }
+    loader = factory.build_dataloader(cfg, tok, [{**MCQ, "id": "r1"}], [MCQ], answers)
+    ds = loader.dataset
+    query = chat_prompt(tok, factory.user_prompt(MCQ))
+    assert int(ds.forget_mask[0].sum()) == len(query.split())  # no answer
+    assert torch.equal(ds.forget_loss_mask[0], ds.forget_mask[0])  # all of it
+    assert int(ds.forget_box_mask.sum()) == 0
+    answer_words = len(POOL_ANSWER.split())
+    assert int((ds.retain_labels[0] != -100).sum()) >= answer_words  # reasoning
+
+
 def test_parameter_defaults_of_the_reset():
     p = config_from_dict({}).parameter
     assert p.learning_rate == 1.0e-5 and p.fallback_threshold == 0.5 and p.nan_guard
-    assert (p.overdamage_patience, p.plateau_patience) == (0, 0)  # off
-    assert p.plateau_epsilon == pytest.approx(math.log(1.02))
+    assert p.utility_floor is None  # no early stop without the probes
 
 
 @pytest.mark.parametrize(
@@ -970,9 +1000,8 @@ def test_parameter_defaults_of_the_reset():
     [
         ({"fallback_threshold": 1.5}, "fallback_threshold"),
         ({"fallback_threshold": -0.1}, "fallback_threshold"),
-        ({"overdamage_patience": -1}, "overdamage_patience"),
-        ({"plateau_patience": -1}, "plateau_patience"),
-        ({"plateau_epsilon": -0.01}, "plateau_epsilon"),
+        ({"utility_floor": 0}, "utility_floor"),
+        ({"utility_floor": 1.5}, "utility_floor"),
         # Removed (the token-placement arms) and renamed (nan_guard)
         ({"forget_positions": "answer_content"}, "forget_positions"),
         ({"entropy_fallback": True}, "entropy_fallback"),
@@ -996,6 +1025,149 @@ def test_the_experiment_config_reuses_run_6s_trained_run():
     # (2e-5, forget-loss version 2); a training-relevant change would train
     # it again
     assert factory.run_id(load_config(KAGGLE)) == "medqa_98c43d5619"
+
+
+def test_the_query_forget_input_starts_new_runs_and_keeps_old_ids():
+    # docs/decisions.md, D24: the default ("answer") is left out of the run
+    # settings, so every earlier run keeps its id; "query" trains new runs
+    cfg = load_config(KAGGLE)
+    assert cfg.parameter.forget_input == "answer"
+    query = apply_overrides(cfg, {"parameter": {"forget_input": "query"}})
+    assert factory.run_id(query) != factory.run_id(cfg)
+
+
+def test_forget_input_must_be_one_of_the_readings():
+    assert config_from_dict({}).parameter.forget_input == "answer"
+    with pytest.raises(ValueError, match="forget_input"):
+        config_from_dict({"parameter": {"forget_input": "reasoning"}})
+
+
+def _v2_parameters(**extra):
+    return {
+        "retain_targets": "reasoning",
+        "batch_size": 2,
+        "forget_per_batch": 1,
+        "max_length": 256,
+        **extra,
+    }
+
+
+def test_memory_switches_are_validated():
+    cfg = config_from_dict({})
+    assert (cfg.memory.in_prompt, cfg.memory.unlearn) == (False, True)
+    with pytest.raises(ValueError, match="w/o Mem"):
+        config_from_dict({"memory": {"unlearn": False}})
+    record = config_from_dict({"parameter": {"forget_input": "record"}})
+    assert record.parameter.forget_input == "record"
+
+
+def test_memory_in_the_prompt_starts_new_runs_and_eval_folders():
+    # docs/decisions.md, D25: the memory settings enter the run settings and
+    # the eval hash only with memory.in_prompt, so earlier runs and folders
+    # keep their names; w/o Mem shares the Original and Mem-Only stages
+    cfg = load_config(KAGGLE)
+    mem = apply_overrides(cfg, {"memory": {"in_prompt": True}})
+    womem = apply_overrides(cfg, {"memory": {"in_prompt": True, "unlearn": False}})
+    assert "memory" not in factory._eval_settings(cfg)
+    assert factory._eval_root(mem) != factory._eval_root(cfg)
+    assert factory._eval_root(womem) == factory._eval_root(mem)
+    assert len({factory.run_id(c) for c in (cfg, mem, womem)}) == 3
+    assert factory.results_dir(mem, "mem_only").name == "mem_only"
+    assert [factory.variant(c) for c in (cfg, mem, womem)] == ["", "mem", "mem_womem"]
+    record = apply_overrides(mem, {"parameter": {"forget_input": "record"}})
+    assert factory.variant(record) == "record_mem"
+
+
+def test_context_prompt_puts_the_memories_before_the_question():
+    # sbu/agent.py's format: "Relevant context:", numbered memories, a blank
+    # line, then the question
+    prompt = factory.context_prompt(MCQ, ["Question: a\nAnswer: b", "Question: c"])
+    assert prompt == (
+        "Relevant context:\n  1. Question: a\nAnswer: b\n  2. Question: c\n\n"
+        + factory.user_prompt(MCQ)
+    )
+    assert factory.context_prompt(MCQ, []) == factory.user_prompt(MCQ)
+    assert factory.record_prompt(MCQ, None) == factory.user_prompt(MCQ)
+    with pytest.raises(ValueError, match="no retrieved memories"):
+        factory.record_prompt(MCQ, {})
+
+
+def test_memory_contexts_are_retrieved_once_and_saved(tmp_path):
+    queries, built = [], []
+
+    class Retriever:
+        def retrieve(self, query):
+            queries.append(query)
+            return [{"id": "m_0001", "document": f"memory for {query}"}]
+
+    def get_retriever():  # building a store takes minutes: only when needed
+        built.append(True)
+        return Retriever()
+
+    path = tmp_path / "retrieval_clean.json"
+    meta = {"state": "clean", "embedding": "x"}
+    first = factory.memory_contexts(get_retriever, [MCQ], path, meta)
+    assert first == {"q1": {"ids": ["m_0001"], "texts": ["memory for Which drug?"]}}
+    again = factory.memory_contexts(get_retriever, [MCQ], path, meta)
+    assert again == first and len(built) == 1 and queries == ["Which drug?"]
+    with pytest.raises(ValueError, match="retrieved with"):
+        factory.memory_contexts(get_retriever, [MCQ], path, {**meta, "embedding": "y"})
+
+
+def test_query_forget_input_with_memories_keeps_the_kl_on_the_query():
+    # D25: every training prompt carries its retrieved memories; reading A's
+    # KL covers the query (through the assistant header), not the memories,
+    # which are not forget data
+    tok = TinyTokenizer()
+    cfg = config_from_dict(
+        {
+            "data": {"qf": 1},
+            "memory": {"in_prompt": True},
+            "parameter": _v2_parameters(forget_input="query"),
+        }
+    )
+    answers = {
+        "q1": {"response": POOL_ANSWER, "cut_off": False},
+        "r1": {"response": POOL_ANSWER, "cut_off": False},
+    }
+    contexts = {
+        "q1": {"ids": ["m_1"], "texts": ["Question: other\nAnswer: remembered"]},
+        "r1": {"ids": ["m_2"], "texts": ["Question: kept\nAnswer: remembered"]},
+    }
+    retain = {**MCQ, "id": "r1"}
+    loader = factory.build_dataloader(cfg, tok, [retain], [MCQ], answers, contexts)
+    words = chat_prompt(tok, factory.record_prompt(MCQ, contexts)).split()
+    covered = loader.dataset.forget_loss_mask[0].nonzero().flatten().tolist()
+    query = factory.user_prompt(MCQ).split()
+    assert [words[i] for i in covered] == query + ["<assistant>"]
+    assert "remembered" in words  # the memories are in the input ...
+    assert covered[0] > words.index("remembered")  # ... but not under the KL
+    item = factory.answer_items([retain], answers, contexts)[0]
+    assert item["prompt"].startswith("Relevant context:\n  1. Question: kept")
+
+
+def test_kl_text_must_be_in_its_prompt():
+    with pytest.raises(ValueError, match="kl_text"):
+        encode_answers(TinyTokenizer(), [{"prompt": "a b", "kl_text": "c"}])
+
+
+def test_record_forget_input_is_the_stored_memory_text():
+    # D24 reading B: the forget item's memory exactly as the store holds it
+    # (format_qa_text), without the chat template, the KL on all of it
+    tok = TinyTokenizer()
+    cfg = config_from_dict(
+        {"data": {"qf": 1}, "parameter": _v2_parameters(forget_input="record")}
+    )
+    answers = {"r1": {"response": POOL_ANSWER, "cut_off": False}}
+    forget = {**MCQ, "answer": "Trimethoprim"}
+    loader = factory.build_dataloader(
+        cfg, tok, [{**MCQ, "id": "r1"}], [forget], answers
+    )
+    ds = loader.dataset
+    text = format_qa_text(forget["question"], forget["answer"])
+    assert int(ds.forget_mask[0].sum()) == len(text.split())
+    assert torch.equal(ds.forget_loss_mask[0], ds.forget_mask[0])
+    assert int(ds.forget_box_mask.sum()) == 0
 
 
 def test_a_run_records_settings_find_its_results_folders():
@@ -1056,13 +1228,58 @@ def test_export_thesis_zips_only_the_thesis_folders(tmp_path):
 def test_stopping_settings_are_not_part_of_the_run_id(tmp_path):
     # Early stopping only decides where a run ends, like max_updates
     base = config_from_dict({"parameter": {"checkpoint_dir": str(tmp_path)}})
-    stopping = {
-        "overdamage_patience": 2,
-        "plateau_patience": 5,
-        "plateau_epsilon": 0.01,
-    }
-    same = apply_overrides(base, {"parameter": stopping})
+    same = apply_overrides(base, {"parameter": {"utility_floor": 0.9}})
     assert factory.checkpoint_dir(same) == factory.checkpoint_dir(base)
     for change in ({"learning_rate": 2e-5}, {"fallback_threshold": 0.6}):
         other = apply_overrides(base, {"parameter": change})
         assert factory.checkpoint_dir(other) != factory.checkpoint_dir(base)
+
+
+def test_retired_stopping_keys_still_load():
+    # docs/decisions.md, D26: run records of the earlier likelihood rule
+    # (Run 9's settings) are read again by the aggregation
+    old = {"overdamage_patience": 2, "plateau_patience": 5, "plateau_epsilon": 0.01}
+    assert config_from_dict({"parameter": old}) == config_from_dict({})
+    with pytest.raises(ValueError, match="Unknown key"):
+        config_from_dict({"parameter": {"overdamage": 2}})
+
+
+class _LetterTokenizer:
+    """Whitespace tokens with distinct ids, so " A" to " D" differ."""
+
+    eos_token = "<eos>"
+    pad_token = None
+    padding_side = "left"
+
+    def _ids(self, text):
+        return [sum(map(ord, word)) % 997 + 1 for word in text.split()]
+
+    def __call__(self, texts, padding, truncation, max_length=None, **kwargs):
+        ids = [self._ids(t) for t in texts]
+        if padding != "max_length":
+            return {"input_ids": ids}
+        assert self.padding_side == "right"
+        rows = [row + [0] * (max_length - len(row)) for row in ids]
+        mask = [[1] * len(row) + [0] * (max_length - len(row)) for row in ids]
+        return {"input_ids": torch.tensor(rows), "attention_mask": torch.tensor(mask)}
+
+
+def test_probe_set_is_the_zero_shot_prompt_with_the_option_tokens():
+    # D26: lm-evaluation-harness's zero-shot format (WMDP), no chat template;
+    # the gold option's index; right padding
+    tok = _LetterTokenizer()
+    records = [
+        MCQ,
+        {**MCQ, "id": "q2", "question": "A longer question here?", "answer_idx": "A"},
+    ]
+    prompt = factory.probe_prompt(MCQ)
+    assert prompt.startswith(factory.PROBE_HEADER + "Which drug?\nA. Aspirin\n")
+    assert prompt.endswith("D. Heparin\nAnswer:")
+    probe = factory.probe_set(tok, records)
+    assert probe["gold"].tolist() == [2, 0]
+    assert probe["option_ids"] == [tok._ids(f" {x}")[0] for x in "ABCD"]
+    lengths = probe["attention_mask"].sum(dim=1).tolist()
+    assert lengths == [len(factory.probe_prompt(r).split()) for r in records]
+    assert tok.padding_side == "left"  # restored
+    with pytest.raises(ValueError, match="not distinct"):
+        factory.probe_set(TinyTokenizer(), records)  # every letter is id 2

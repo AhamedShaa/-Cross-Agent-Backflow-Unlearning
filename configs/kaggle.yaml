@@ -52,20 +52,20 @@ parameter:
   # 2e-5, the rule's pick (Run 6; D19), fixed for every seed. Another rate:
   # OVERRIDES = {"parameter": {"learning_rate": 1.0e-5}}
   learning_rate: 2.0e-5
-  # Training length: early stopping on the dev curve (Reset #4). A dev check
-  # every checkpoint_every updates; halt after overdamage_patience checks in
-  # a row with dev perplexity (full answers) > +5%, or on a plateau: the
-  # forget drop improved by < plateau_epsilon (ln 1.02) over plateau_patience
-  # checks, once it reached ln 1.05. max_updates is a far safety cap (800 =
-  # 32 forget-set epochs of 25 updates). The evaluated update: the largest
-  # forget drop within the dev limit (trainer.choose_update), the same rule
-  # for every seed (docs/decisions.md, D4)
+  # Training length and the evaluated update (docs/decisions.md, D26): a
+  # check every epoch (checkpoint_every 25 = one pass over the forget set);
+  # stop at the first check whose zero-shot dev accuracy is below
+  # utility_floor x the original's (R-TOFU, MUSE; ReGLU's 95%); at most 5
+  # epochs (R-TOFU, TOFU); the evaluated update: the lowest forget accuracy
+  # above the floor (trainer.choose_update), the same rule for every seed (D4)
   epochs: 1
-  max_updates: 800
-  overdamage_patience: 2
-  plateau_patience: 5
-  plateau_epsilon: 0.0198026273  # ln 1.02
+  max_updates: 125
+  utility_floor: 0.95
   retain_targets: "reasoning"  # complete pool answers (v1: "short")
+  # "answer": the forget loss on the original model's answer (below);
+  # "query": the KL on the forget query alone, the paper's Eq. 3 as written
+  # (docs/decisions.md, D24; per run: OVERRIDES)
+  forget_input: "answer"
   # The forget loss covers the answer content only (Reset #1): the \boxed{}
   # letter, the chosen option's text and "(X)" after </think>. At the box
   # letter, the entropy over A-D replaces the KL when the top option's
@@ -87,7 +87,7 @@ parameter:
   # version's output; a new version continues from it (README, "Running on
   # Kaggle").
   checkpoint_dir: "/kaggle/working/sbu_checkpoints"
-  checkpoint_every: 10     # the dev check interval (Reset #4)
+  checkpoint_every: 25     # one epoch: the dev check interval (D26)
 
 lora:
   r: 16                    # raise to 32/64 if forget accuracy does not drop enough
@@ -116,10 +116,17 @@ memory:
   keyword_weight: 0.3
   index_rebuild_threshold: 100
   persist_dir: null
+  # The agent's retrieved memories in the training and evaluation prompts
+  # (docs/decisions.md, D25; per run: OVERRIDES = {"memory": {"in_prompt": true}})
+  in_prompt: false
+  # false = the paper's "w/o Mem": no memory pathway (needs in_prompt: true)
+  unlearn: true
 
 embedding:
   model: "text-embedding-ada-002"
   api_base: "https://openrouter.ai/api/v1"
+  # Each text's vector is kept and reused by later sessions (D27)
+  cache_dir: "/kaggle/working/sbu_results/embeddings"
 
 data:
   dataset: "medqa"         # each notebook sets its own dataset
@@ -145,6 +152,7 @@ eval:
   batch_size: 8            # per GPU: peak 12.2 GB of the T4. Measured with both
                            # GPUs: ~90 s per question (batch 4: ~96 s)
   data_parallel: true      # generate on both T4s, one student copy each
+  gate_size: 100           # the gate's reasoning-utility check: 100 dev questions (D26)
   max_new_tokens: 4096     # cut-off reasoning = "no answer"
   temperature: 0.6
   top_p: 0.9

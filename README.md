@@ -129,10 +129,17 @@ answers:
 - **learning rate:** tuned on dev over {1e-5, 2e-5, 5e-5}, one session
   per rate (`LR_TUNING`); the rule's pick, 2e-5, is the config's rate
   (`docs/decisions.md`, D19);
-- **length:** early stopping on the dev curve, checked every 10 updates
-  of 4 + 4 sequences. A run halts on over-damage or a plateau, with a
-  safety cap of 800 updates. The evaluated checkpoint is the largest
-  forget drop with dev perplexity within +5%.
+- **length** (`docs/decisions.md`, D26: the literature's rules for
+  reasoning models):
+  - a check every epoch (25 updates of 4 + 4 sequences), using zero-shot
+    multiple-choice accuracy on the whole held-out dev split (utility) and
+    on the forget questions;
+  - a stop at the first epoch below 95% of the original's dev accuracy, at
+    most 5 epochs;
+  - the evaluated checkpoint: the lowest forget accuracy above that floor.
+    The gate then checks the reasoning answers' dev accuracy (≥ 95% of the
+    original's), stepping back an epoch if needed.
+  - Runs 5–9 used the earlier likelihood rule (Reset #4, D22).
 
 The archived runs (`results_archive/`) are debugging, not results: they
 used learning rate 1e-4 and an entropy fallback that never fired.
@@ -214,12 +221,33 @@ the datasets the notebook needs into the repo's `data/`.
    evaluation on three seeds (D19). **Done for seed 42.**
 3. Seed 42, `LR_TUNING = False`, `OVERRIDES = {}`: Run 6's trained run is
    reused (no training); the gate and the full evaluation run (~11-12 h).
-4. Seeds 123 and 456: `LR_TUNING = False`,
+   **Done: Run 9** (forget 93.0 before and after; why the paper's numbers
+   differ: `docs/decisions.md`, D23).
+4. Mirror the paper's agent (`docs/decisions.md`, D24, D25): the
+   retrieved memories in the training and evaluation prompts, the forget
+   input read as the query (A) or as the stored memory (B). Learning-rate
+   tuning, one version per rate and reading, each with `RESUME_FROM` the
+   previous output: `LR_TUNING = True`,
+   `OVERRIDES = {"memory": {"in_prompt": True}, "parameter":
+   {"forget_input": "query", "learning_rate": 1.0e-5}}` (then 2e-5, 5e-5;
+   then `"record"`); each trains up to 5 epochs (~6 h; D26). The first
+   session builds the two memory states
+   (~20–30 min, saved as `retrieval_full.json` / `retrieval_clean.json`).
+   The tuning sessions skip the Original and Mem-Only evaluations. The
+   comparisons are `thesis/lr_comparison_query_mem.*` and
+   `thesis/lr_comparison_record_mem.*`.
+5. The chosen reading and rate, `LR_TUNING = False` with the same
+   `OVERRIDES`: the Original with memory (~12 h), Mem-Only (~3 h), the gate,
+   and SBU (~12 h), over several versions, each with `RESUME_FROM`. Then
+   w/o Mem: the same `OVERRIDES` with `"memory": {"in_prompt": True,
+   "unlearn": False}` (training up to 5 epochs, ~6 h, and evaluation ~12 h). The summary
+   table then holds Table 6's four rows.
+6. Seeds 123 and 456 (after step 5): `LR_TUNING = False`,
    `OVERRIDES = {"data": {"seed": 123}}`. The original model first answers
    the seed's new forget questions (~1-2 h), then training with early
    stopping, the gate and the evaluation (~14-15 h in all). Each seed
    applies the same stopping and selection rule to its own dev curve.
-5. The last session's aggregation cell (the notebook's last cell) gives
+7. The last session's aggregation cell (the notebook's last cell) gives
    the per-seed results, mean ± std and McNemar's paired test per seed
    and split (`docs/decisions.md`, D20).
 
@@ -402,7 +430,7 @@ Our choices, not from the paper (reasons in `docs/decisions.md`):
 | LoRA r / alpha | 16 / 32 | Adapter rank and scaling (alpha = 2r) |
 | batch / accumulation | 8 (4 retain + 4 forget) / 1 | Effective batch 8, one sequence at a time |
 | learning_rate | 2e-5, tuned on dev over {1e-5, 2e-5, 5e-5} (seed 42; D19) | AdamW on the LoRA adapters |
-| training length | early stopping on the dev curve; cap 800 updates | Over-damage or plateau halt, checked every 10 updates |
+| training length | ≤ 5 epochs (125 updates); stop at the first epoch below 95% of the original's zero-shot dev accuracy | R-TOFU, MUSE, ReGLU (D26); Runs 5–9 used the likelihood rule |
 | retain / dev | 600 random pool questions / 100 random held-out dev questions | Retain sized by the training budget; dev unseen like test |
 
 ## Decisions not specified by the paper

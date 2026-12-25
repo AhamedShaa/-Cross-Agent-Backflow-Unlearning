@@ -55,3 +55,15 @@ def test_the_analysis_only_reads_the_archive():
     # Archived folders are never written (CLAUDE.md, "Research log")
     assert stopping_analysis.ARCHIVE.name == "results_archive"
     assert stopping_analysis.OUT.parts[-2:] == ("docs", "figures")
+
+
+def test_likelihood_choice_reproduces_run_6s_pick():
+    # The rule Runs 5-9 were chosen by stays in the script (D26): on the
+    # archived Run 6 curve (2e-5) it picks update 10, as recorded
+    name, folder, training, *_ = stopping_analysis.RUNS[1]
+    path = (
+        stopping_analysis.ARCHIVE / folder / stopping_analysis.TRAINING / training
+    ) / "dev_curve.csv"
+    curve = stopping_analysis.load_curve(path)
+    assert name.startswith("Run 6")
+    assert stopping_analysis.likelihood_choice(curve)["update"] == 10

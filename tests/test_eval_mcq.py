@@ -127,6 +127,24 @@ def test_evaluate_mcq_scores_boxed_answers(monkeypatch):
     assert (seen["temperature"], seen["top_p"]) == (0.6, 0.9)
 
 
+def test_evaluate_mcq_takes_the_given_prompts(monkeypatch):
+    # e.g. the agent's retrieved memories before the question (D25)
+    seen = {}
+
+    def fake_generate(model, tokenizer, prompts, **kwargs):
+        seen["prompts"] = prompts
+        return ["\\boxed{B}"]
+
+    monkeypatch.setattr(mcq, "generate_answers", fake_generate)
+    record = _record(0, "B")
+    prompt = "Relevant context:\n  1. a memory\n\n" + format_mcq_prompt(record)
+    result = evaluate_mcq(None, None, [record], prompts=[prompt])
+    assert seen["prompts"] == [prompt]
+    assert result["predictions"][0]["prompt"] == prompt
+    with pytest.raises(ValueError, match="one prompt per record"):
+        evaluate_mcq(None, None, [record], prompts=[])
+
+
 def test_evaluate_mcq_needs_records():
     with pytest.raises(ValueError, match="at least one record"):
         evaluate_mcq(None, None, [])

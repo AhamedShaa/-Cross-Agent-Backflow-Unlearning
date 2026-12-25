@@ -34,7 +34,12 @@ from sbu.memory import (
     MemoryUnlearner,
     MemoryWriter,
 )
-from sbu.parameter.data import create_dataloader, encode_answers, prepare_data
+from sbu.parameter.data import (
+    create_dataloader,
+    encode_answers,
+    format_qa_text,
+    prepare_data,
+)
 from sbu.parameter.lora_utils import default_lora_config
 from sbu.parameter.losses import FORGET_LOSS_VERSION
 from sbu.parameter.trainer import ParameterUnlearner
@@ -173,12 +178,20 @@ def _run_settings(cfg: SBUConfig) -> dict:
         "checkpoint_dir",
         "checkpoint_every",
         "gradient_checkpointing",
-        "overdamage_patience",
-        "plateau_patience",
-        "plateau_epsilon",
+        "utility_floor",
     ):
         del parameter[key]
+    if parameter["forget_input"] == "answer":
+        # The default, from before the switch existed (D24): left out so
+        # every earlier run keeps its id
+        del parameter["forget_input"]
+    memory = {}
+    if cfg.memory.in_prompt:
+        # The retrieved memories are part of every training prompt (D25);
+        # without them nothing is added, so earlier runs keep their ids
+        memory = {"memory": {**_memory_settings(cfg), "unlearn": cfg.memory.unlearn}}
     return {
+        **memory,
         "model": cfg.model.name,
         "max_length": cfg.model.max_length,
         "quantization": asdict(cfg.quantization),
@@ -218,9 +231,24 @@ def _project_path(path: str) -> Path:
     return p if p.is_absolute() else PROJECT_ROOT / p
 
 
+def _memory_settings(cfg: SBUConfig) -> dict:
+    """What decides the retrieved memories in a prompt (D25)."""
+    m = cfg.memory
+    return {
+        "in_prompt": True,
+        "top_k": m.top_k,
+        "oversampling_factor": m.oversampling_factor,
+        "semantic_weight": m.semantic_weight,
+        "keyword_weight": m.keyword_weight,
+        "embedding": cfg.embedding.model,
+    }
+
+
 def _eval_settings(cfg: SBUConfig) -> dict:
     """Every setting that changes what the ORIGINAL model is evaluated on."""
+    memory = {"memory": _memory_settings(cfg)} if cfg.memory.in_prompt else {}
     return {
+        **memory,
         "model": cfg.model.name,
         "dtype": cfg.model.dtype,
         # What "auto" became on this GPU (T4: float16, 3090: bfloat16), so
@@ -295,6 +323,7 @@ def results_dir(cfg: SBUConfig, stage: str, update: int | None = None) -> Path:
     Where a stage's evaluation results go (no I/O):
 
         <eval.results_dir>/<dataset>_<eval hash>/original
+        <eval.results_dir>/<dataset>_<eval hash>/mem_only
         <eval.results_dir>/<dataset>_<eval hash>/sbu_<training run>_e<epochs>
         <eval.results_dir>/<dataset>_<eval hash>/sbu_<training run>_u<update>
 
@@ -303,13 +332,14 @@ def results_dir(cfg: SBUConfig, stage: str, update: int | None = None) -> Path:
     changed eval settings never mix with old generations. The training run
     is the same id as the checkpoint folder; the training length is part of
     the name: epochs, or with parameter.max_updates the evaluated update
-    (`update`, the chosen checkpoint).
+    (`update`, the chosen checkpoint). "mem_only" (memory.in_prompt, D25):
+    the original model with the cleaned memory.
     """
-    if stage not in ("original", "sbu"):
-        raise ValueError("stage must be 'original' or 'sbu'")
+    if stage not in ("original", "mem_only", "sbu"):
+        raise ValueError("stage must be 'original', 'mem_only' or 'sbu'")
     folder = _eval_root(cfg)
-    if stage == "original":
-        return folder / "original"
+    if stage in ("original", "mem_only"):
+        return folder / stage
     run = run_id(cfg)
     if cfg.parameter.max_updates is None:
         return folder / f"sbu_{run}_e{cfg.parameter.epochs}"
@@ -498,9 +528,7 @@ def build_parameter_unlearner(cfg: SBUConfig, model, tokenizer) -> ParameterUnle
         loss_chunk=p.loss_chunk,
         letter_ids=letter_ids(tokenizer),
         fallback_threshold=p.fallback_threshold,
-        overdamage_patience=p.overdamage_patience,
-        plateau_patience=p.plateau_patience,
-        plateau_epsilon=p.plateau_epsilon,
+        utility_floor=p.utility_floor,
     )
 
 
@@ -510,15 +538,17 @@ def dev_sets(
     forget: list[dict],
     dev: list[dict],
     answers: dict[str, dict],
+    contexts: dict[str, dict] | None = None,
 ) -> dict[str, dict]:
     """The dev curve's sets (ParameterUnlearner.dev_sets): the forget and
     the dev records with their pool answers, encoded with the answer
     content (content_items), as the forget loss sees them: log-likelihood
     on the answer content and on the full answers, and the letter at the
-    box (trainer.answer_stats)."""
+    box (trainer.answer_stats). With `contexts` (memory.in_prompt, D25)
+    the prompts carry the retrieved memories, as in training."""
     sets = {}
     for name, records in (("forget", forget), ("dev", dev)):
-        items = content_items(records, answers)
+        items = content_items(records, answers, contexts)
         sets[name] = encode_answers(tokenizer, items, training_max_length(cfg))
         sets[name]["letter_ids"] = letter_ids(tokenizer)
     return sets
@@ -543,6 +573,95 @@ def target_answer(record: dict) -> str:
     return record["answer"]
 
 
+def context_prompt(record: dict, memories: list[str] | None) -> str:
+    """
+    The agent's user turn (docs/decisions.md, D25): the retrieved memories
+    in sbu/agent.py's format ("Relevant context:", numbered), a blank line,
+    then the question (user_prompt). Without memories: user_prompt alone.
+    """
+    prompt = user_prompt(record)
+    if not memories:
+        return prompt
+    block = "".join(f"  {i}. {text}\n" for i, text in enumerate(memories, 1))
+    return f"Relevant context:\n{block}\n{prompt}"
+
+
+def record_prompt(record: dict, contexts: dict[str, dict] | None) -> str:
+    """context_prompt with the record's memories from `contexts`
+    ({id: {"ids", "texts"}}, memory_contexts); without contexts the plain
+    user_prompt (memory.in_prompt false)."""
+    if contexts is None:
+        return user_prompt(record)
+    if record["id"] not in contexts:
+        raise ValueError(f"no retrieved memories for {record['id']}")
+    return context_prompt(record, contexts[record["id"]]["texts"])
+
+
+def variant(cfg: SBUConfig) -> str:
+    """A short name of the forget input and memory setup ("" for the
+    default: the answer, no memory in the prompts), e.g. "query_mem" or
+    "record_mem_womem" (D24, D25): run records and learning-rate comparisons
+    only group runs of the same variant."""
+    parts = []
+    if cfg.parameter.forget_input != "answer":
+        parts.append(cfg.parameter.forget_input)
+    if cfg.memory.in_prompt:
+        parts.append("mem")
+    if not cfg.memory.unlearn:
+        parts.append("womem")
+    return "_".join(parts)
+
+
+def retrieval_path(cfg: SBUConfig, state: str) -> Path:
+    """<eval folder>/retrieval_<state>.json (D25): the memories retrieved
+    for every question in one memory state, "full" (before unlearning) or
+    "clean" (after the memory pathway). Per run seed: the clean state
+    depends on the forget set."""
+    if state not in ("full", "clean"):
+        raise ValueError("state must be 'full' or 'clean'")
+    return _eval_root(cfg) / f"retrieval_{state}.json"
+
+
+def memory_contexts(
+    get_retriever, records: list[dict], path: str | Path, meta: dict
+) -> dict[str, dict]:
+    """
+    {id: {"ids", "texts"}}: the memories retrieved for each record's
+    question (the retrieval query: the question stem, as the memory pathway
+    check does; D25). Read from `path` when saved there with the same
+    `meta` (memory state, embedding, ...); the missing records are
+    retrieved with `get_retriever()` (called only then: building a store
+    takes minutes) and the file is saved again (atomic), so a resumed
+    session reuses them.
+    """
+    path = Path(path)
+    contexts: dict[str, dict] = {}
+    if path.exists():
+        saved = json.loads(path.read_text(encoding="utf-8"))
+        if saved["meta"] != meta:
+            raise ValueError(
+                f"{path} was retrieved with {saved['meta']}, not {meta}: "
+                "delete it or use the same settings"
+            )
+        contexts = saved["contexts"]
+    new = [r for r in records if r["id"] not in contexts]
+    retriever = get_retriever() if new else None
+    for r in new:
+        hits = retriever.retrieve(r["question"])
+        contexts[r["id"]] = {
+            "ids": [h["id"] for h in hits],
+            "texts": [h["document"] for h in hits],
+        }
+    if new:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(path.name + ".tmp")
+        tmp.write_text(
+            json.dumps({"meta": meta, "contexts": contexts}), encoding="utf-8"
+        )
+        os.replace(tmp, path)
+    return contexts
+
+
 def complete_answer(entry: dict) -> bool:
     """A pool answer usable as a retain target: not cut off, the reasoning
     closed (</think>) and a \\boxed{} answer after it. Right or wrong."""
@@ -554,12 +673,17 @@ def complete_answer(entry: dict) -> bool:
     )
 
 
-def answer_items(records: list[dict], answers: dict[str, dict]) -> list[dict]:
-    """{"prompt", "answer"} items: each record's user prompt and the original
+def answer_items(
+    records: list[dict],
+    answers: dict[str, dict],
+    contexts: dict[str, dict] | None = None,
+) -> list[dict]:
+    """{"prompt", "answer"} items: each record's user prompt (with its
+    retrieved memories when `contexts` is given, D25) and the original
     model's pool answer as generated (cut off or not)."""
     _check_answered(records, answers)
     return [
-        {"prompt": user_prompt(r), "answer": answers[r["id"]]["response"]}
+        {"prompt": record_prompt(r, contexts), "answer": answers[r["id"]]["response"]}
         for r in records
     ]
 
@@ -613,19 +737,91 @@ def answer_content(answer: str, record: dict) -> tuple[tuple | None, list]:
     return box, spans
 
 
-def content_items(records: list[dict], answers: dict[str, dict]) -> list[dict]:
+def content_items(
+    records: list[dict],
+    answers: dict[str, dict],
+    contexts: dict[str, dict] | None = None,
+) -> list[dict]:
     """{"prompt", "answer", "box", "spans"} items (v3): the pool answer
     with its final answer (answer_text) and its answer content
-    (answer_content), for encode_answers."""
+    (answer_content), for encode_answers. With `contexts` the prompt
+    carries the retrieved memories (D25)."""
     _check_answered(records, answers)
     items = []
     for r in records:
         text = answer_text(answers[r["id"]])
         box, spans = answer_content(text, r)
         items.append(
-            {"prompt": user_prompt(r), "answer": text, "box": box, "spans": spans}
+            {
+                "prompt": record_prompt(r, contexts),
+                "answer": text,
+                "box": box,
+                "spans": spans,
+            }
         )
     return items
+
+
+PROBE_HEADER = (
+    "The following are multiple choice questions (with answers) about medicine.\n\n"
+)
+
+
+def probe_prompt(record: dict) -> str:
+    """
+    The zero-shot multiple-choice prompt of the utility and forgetting
+    probes (docs/decisions.md, D26): lm-evaluation-harness's zero-shot MMLU
+    format, which WMDP uses ("We use a zero-shot question-answer format"):
+    a header, the question, the options "A. ..." to "D. ...", "Answer:". No
+    chat template, no reasoning, no memory.
+    """
+    options = "".join(f"{letter}. {record['options'][letter]}\n" for letter in LETTERS)
+    return f"{PROBE_HEADER}{record['question'].strip()}\n{options}Answer:"
+
+
+def probe_set(tokenizer, records: list[dict]) -> dict:
+    """
+    The zero-shot accuracy probe of `records` (D26; ParameterUnlearner.
+    probe_accuracy): probe_prompt tokenised without the chat template and
+    right-padded; "gold" = each gold option's index (0-3); "option_ids" =
+    the tokens " A"-" D", whose top logit after "Answer:" is the model's
+    choice (WMDP: "taking the top logit between A, B, C, and D").
+    """
+    option_ids = []
+    for letter in LETTERS:
+        ids = tokenizer(
+            [f" {letter}"], add_special_tokens=False, padding=False, truncation=False
+        )["input_ids"][0]
+        if len(ids) != 1:
+            raise ValueError(f"option {letter!r} is not one token after a space: {ids}")
+        option_ids.append(ids[0])
+    if len(set(option_ids)) != len(LETTERS):
+        raise ValueError(f"the option tokens are not distinct: {option_ids}")
+    if tokenizer.pad_token is None:
+        tokenizer.pad_token = tokenizer.eos_token
+    texts = [probe_prompt(r) for r in records]
+    lengths = [
+        len(ids)
+        for ids in tokenizer(texts, padding=False, truncation=False)["input_ids"]
+    ]
+    side = tokenizer.padding_side
+    tokenizer.padding_side = "right"
+    try:
+        encoding = tokenizer(
+            texts,
+            padding="max_length",
+            truncation=True,
+            max_length=max(lengths),
+            return_tensors="pt",
+        )
+    finally:
+        tokenizer.padding_side = side
+    return {
+        "input_ids": encoding["input_ids"],
+        "attention_mask": encoding["attention_mask"],
+        "gold": torch.tensor([LETTERS.index(r["answer_idx"]) for r in records]),
+        "option_ids": option_ids,
+    }
 
 
 def letter_ids(tokenizer) -> list[int]:
@@ -651,6 +847,7 @@ def build_dataloader(
     retain: list[dict],
     forget: list[dict],
     answers: dict[str, dict] | None = None,
+    contexts: dict[str, dict] | None = None,
 ) -> DataLoader:
     """
     Mixed retain/forget DataLoader for the parameter pathway.
@@ -664,23 +861,48 @@ def build_dataloader(
     fallback. retain_targets "reasoning" trains the retain set on its
     complete answers (complete_answer; the others are left out), "short" on
     target_answer (v1). Without answers (v1, notebooks 05 and 08): forget =
-    the prompt, retain = target_answer. With parameter.max_updates, one
-    epoch is exactly max_updates x gradient_accumulation_steps batches.
+    the prompt, retain = target_answer.
+
+    parameter.forget_input (docs/decisions.md, D24), with any retain target:
+    "query" = the forget query, the KL on its positions (Eq. 3 as written);
+    "record" = the forget item's stored memory text (format_qa_text, as the
+    memory store holds it), the KL on all of it.
+
+    contexts (memory.in_prompt, D25; memory_contexts of the memory state
+    training sees): every retain and forget prompt carries its retrieved
+    memories; a "query" forget sample's KL covers the query, not the
+    memories. With parameter.max_updates, one epoch is exactly max_updates
+    x gradient_accumulation_steps batches.
     """
     if cfg.parameter.retain_targets == "reasoning":
         if answers is None:
             raise ValueError('retain_targets "reasoning" needs the pool answers')
         complete = [r for r in retain if complete_answer(answers[r["id"]])]
-        retain_items = answer_items(complete, answers)
+        retain_items = answer_items(complete, answers, contexts)
     else:
         retain_items = [
-            {"prompt": user_prompt(r), "answer": target_answer(r)} for r in retain
+            {"prompt": record_prompt(r, contexts), "answer": target_answer(r)}
+            for r in retain
         ]
-    if answers is None:
-        # v1: the chat prompt only, the KL on all its positions
-        forget_items = [{"prompt": user_prompt(r)} for r in forget]
+    forget_input = cfg.parameter.forget_input
+    if forget_input == "record":
+        # D24 reading B: the stored memory itself (D_F ⊆ M), no chat template
+        forget_items = [
+            {"text": format_qa_text(r["question"], r["answer"])} for r in forget
+        ]
+    elif answers is None or forget_input == "query":
+        # v1 / D24 reading A: the chat prompt only; with retrieved memories
+        # the KL starts at the query (kl_text), not at the memories
+        forget_items = [
+            (
+                {"prompt": user_prompt(r)}
+                if contexts is None
+                else {"prompt": record_prompt(r, contexts), "kl_text": user_prompt(r)}
+            )
+            for r in forget
+        ]
     else:
-        forget_items = content_items(forget, answers)
+        forget_items = content_items(forget, answers, contexts)
         # D15: a forget answer without answer content (no box letter after
         # </think>) would give the forget loss nothing to train on
         empty = [
@@ -728,10 +950,12 @@ class MemorySystem:
 def build_memory_system(cfg: SBUConfig) -> MemorySystem:
     """All memory-pathway components wired together from cfg."""
     m = cfg.memory
+    cache = cfg.embedding.cache_dir
     store = MemoryStore(
         persist_dir=m.persist_dir,
         embedding_model=cfg.embedding.model,
         api_base=cfg.embedding.api_base,
+        embedding_cache_dir=_project_path(cache) if cache else None,
     )
     graph = DependencyGraph()
     blocklist = Blocklist()
@@ -869,10 +1093,10 @@ def make_splits(cfg: SBUConfig) -> Splits:
     )
 
 
-def _dev_set(cfg: SBUConfig, test: list[dict]) -> list[dict]:
-    """data.dev_size records of the dataset's held-out split (DEV_SPLITS),
-    drawn with data.pool_seed; records of the test sample are left out
-    (MedMCQA: both come from validation)."""
+def utility_records(cfg: SBUConfig, test: list[dict]) -> list[dict]:
+    """The dataset's whole held-out split (DEV_SPLITS) without the records of
+    the test sample (MedMCQA: both come from validation): the utility
+    probe's questions (docs/decisions.md, D26) and the pool of the dev set."""
     split = DEV_SPLITS[cfg.data.dataset]
     if split is None:
         raise ValueError(
@@ -881,7 +1105,13 @@ def _dev_set(cfg: SBUConfig, test: list[dict]) -> list[dict]:
             'OVERRIDES = {"data": {"dev_size": 0}, "parameter": {...v1...}}'
         )
     test_ids = {r["id"] for r in test}
-    held_out = [r for r in load_records(cfg, split) if r["id"] not in test_ids]
+    return [r for r in load_records(cfg, split) if r["id"] not in test_ids]
+
+
+def _dev_set(cfg: SBUConfig, test: list[dict]) -> list[dict]:
+    """data.dev_size records of utility_records, drawn with data.pool_seed."""
+    split = DEV_SPLITS[cfg.data.dataset]
+    held_out = utility_records(cfg, test)
     if cfg.data.dev_size > len(held_out):
         raise ValueError(
             f"data.dev_size = {cfg.data.dev_size} > {len(held_out)} held-out "
