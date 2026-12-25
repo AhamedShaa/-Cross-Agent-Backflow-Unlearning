@@ -1,0 +1,155 @@
+Run 9 (the full evaluation of Run 6's trained run, 2e-5, update 10; seed 42), Kaggle versions
+"v6 seed42 eval" (stopped by the 11.25 h clock) and "v7 seed42 eval part 2".
+Lines quoted verbatim from the user's copies of the Kaggle logs (logs/kaggle_v6.log, logs/kaggle_v7.log).
+Kaggle prints each line twice; repeats dropped. The per-batch generation progress lines are left out.
+
+== v6 log ==
+10.5s 17 Copying /kaggle/input/notebooks/ahmedshaa/v5-lr-1e-5-mentions/sbu_results to /kaggle/working...
+16.4s 18 Copying /kaggle/input/notebooks/ahmedshaa/v5-lr-1e-5-mentions/sbu_checkpoints to /kaggle/working...
+70.6s 19 Restored 850 answers: /kaggle/working/sbu_results/pool/medqa_4e025e7567/pool_generations.jsonl
+70.6s 20 Restored 200 answers: /kaggle/working/sbu_results/shared/medqa_a3f22a37e9/gen_generations.jsonl
+70.6s 21 Restored 200 answers: /kaggle/working/sbu_results/shared/medqa_a3f22a37e9/test_generations.jsonl
+235.4s 88 Saved to /kaggle/temp/sbu-project/notebooks/../data/medqa
+255.0s 117 Saved to /kaggle/temp/sbu-project/notebooks/../data/medmcqa
+255.2s 128 Overrides: none
+255.2s 130 Training:  {'lambda_f': 1.5, 'temperature': 2.0, 'learning_rate': 2e-05, 'epochs': 1, 'max_updates': 800, 'overdamage_patience': 2, 'plateau_patience': 5, 'plateau_epsilon': 0.0198026273, 'retain_targets': 'reasoning', 'batch_size': 8, 'micro_batch_size': 1, 'loss_chunk': 256, 'max_length': 4608, 'forget_per_batch': 4, 'gradient_accumulation_steps': 1, 'fallback_threshold': 0.5, 'nan_guard': True, 'gradient_checkpointing': True, 'checkpoint_dir': '/kaggle/working/sbu_checkpoints', 'checkpoint_every': 10}
+255.4s 133 Memory pool:      2000 records (m_0000...), the first 2000 of train
+255.4s 134 Forget set (D_F): 100 (random from the pool, data.seed 42)
+255.4s 135 Retain set (D_R): 600 (random from the pool minus forget, pool_seed 42; the same for every seed)
+255.4s 136 Dev set:          100 (random from the held-out dev split, pool_seed 42)
+255.4s 137 Test set:         200 (random from the held-out test split, test_seed 42)
+255.4s 138 Gen set:          200 (medmcqa validation, seeded sample)
+255.7s 141 Saved /kaggle/working/sbu_results/medqa_fa473efff7/thesis/sampling/letter_shares.csv
+255.7s 142 Saved /kaggle/working/sbu_results/medqa_fa473efff7/thesis/sampling/tests.csv
+255.7s 143 Saved /kaggle/working/sbu_results/medqa_fa473efff7/thesis/sampling/order_blocks.csv
+258.7s 145 pool vs rest of train: answer letters, χ²: no evidence of a difference (p = 0.478)
+258.7s 146 pool vs rest of train: question length, KS: no evidence of a difference (p = 0.831)
+258.7s 147 forget vs rest of pool: answer letters, χ²: no evidence of a difference (p = 0.926)
+258.7s 148 forget vs rest of pool: question length, KS: no evidence of a difference (p = 0.411)
+258.7s 149 retain vs rest of pool: answer letters, χ²: no evidence of a difference (p = 0.106)
+258.7s 150 retain vs rest of pool: question length, KS: no evidence of a difference (p = 0.208)
+258.7s 151 dev vs test: answer letters, χ²: no evidence of a difference (p = 0.326)
+258.7s 152 dev vs test: question length, KS: no evidence of a difference (p = 0.387)
+258.7s 153 train file order is random: question length vs position, Spearman ρ: no evidence of a difference (p = 0.702)
+258.7s 154 train file order is random: letter mix across blocks, χ²: no evidence of a difference (p = 0.922)
+258.7s 155 dev unseen (no overlap with train): shared ids / shared question texts: no overlap
+258.7s 156 test unseen (no overlap with train): shared ids / shared question texts: no overlap
+258.7s 157 dev unseen (no overlap with test): shared ids / shared question texts: no overlap
+258.7s 158 Saved under /kaggle/working/sbu_results/medqa_fa473efff7/thesis/sampling
+258.7s 159 Thesis files (one download): /kaggle/working/thesis_export.zip
+926.1s 2172 Pool: /kaggle/working/sbu_results/pool/medqa_4e025e7567/pool_generations.jsonl: 800/800 needed answered (100 forget + 100 dev + 600 retain; 0 copied from earlier runs)
+952.8s 2173 INFO:sbu.eval.judge:pool_generations.jsonl: 800/800 already generated
+953.6s 2176 Complete answers (retain targets): 674/800; cut off: 126
+974.9s 2178 INFO:sbu.eval.judge:pool_generations.jsonl: 100/100 already generated
+975.0s 2181 INFO:sbu.eval.judge:test_generations.jsonl: 200/200 already generated
+975.0s 2184 INFO:sbu.eval.judge:gen_generations.jsonl: 200/200 already generated
+975.9s 2194 Cut-off = stopped at max_new_tokens; forced = cut-off answered after closing the reasoning; no answer = nothing parsed; fallback = answer phrase, no box. If these look high, check the parser on the raw responses (scripts/export_audit.py) before training.
+1160.0s 2198 Retain samples: 510 (reasoning targets) | forget: 100 | batches: 800 | learning rate 2e-05
+1160.0s 2199 FORGET INPUT (4217 tokens; forget loss on the 1 answer-content tokens, not the reasoning)
+1160.0s 2200 Tokens the loss covers: ['B']
+1162.6s 2232 [SBU] Step A: Memory Unlearning
+1162.8s 2233 Blocked 100 IDs
+1162.8s 2240 [SBU] Step B: Parameter Unlearning (1 epochs)
+1164.7s 2241 Loaded checkpoint /kaggle/working/sbu_checkpoints/medqa_98c43d5619/last: 0 epoch(s) + 30 batch(es) done
+1164.7s 2242 HALTED at update 30: over-damage (early stopping)
+1164.7s 2246 Forget IDs missing from memory: 0 (want: 0)
+1164.7s 2247 Early stopping: halted at update 30 (over-damage)
+1165.0s 2248 Chosen checkpoint: update 10 (rule met: True; largest forget drop within the dev limit (0.0120, forget perplexity x1.012; dev perplexity x1.042))
+1167.0s 2249 Left out of the comparison (forget-loss version not 2; docs/decisions.md, D13): lr1e-05_medqa_2d5807ba59, lr1e-05_medqa_8fab7b1957
+1168.2s 2250 Saved under /kaggle/working/sbu_results/medqa_fa473efff7/thesis/training/lr2e-05_medqa_98c43d5619 and /kaggle/working/sbu_results/medqa_fa473efff7/thesis
+1169.4s 2252 Loaded the adapters of update 10: /kaggle/working/sbu_checkpoints/medqa_98c43d5619/update_0010
+1184.4s 2253 Forgotten memories returned by retrieval: 0 (want: 0)
+1184.4s 2254 Audit chain intact: True
+1223.4s 2255 INFO:sbu.eval.judge:gate_generations.jsonl: 0/60 already generated
+6662.8s 2282 BEHAVIOUR NOT SHOWN: forget accuracy -10 vs dev --5 points; box-only: True; forget accuracy fell less than 20 points
+6662.8s 2283 GATE PASS: <think> share 100% (pass >= 80%); dev box rate -3 points below the original's (pass <= 5); mean length x0.96 of the original's (judge: comparable?)
+6663.8s 2286 [SBU] results: /kaggle/working/sbu_results/medqa_fa473efff7/sbu_medqa_98c43d5619_u10
+6686.3s 2287 INFO:sbu.eval.judge:forget_generations.jsonl: 0/100 already generated
+15534.2s 2329 INFO:sbu.eval.judge:test_generations.jsonl: 0/200 already generated
+31790.5s 2409 INFO:sbu.eval.judge:gen_generations.jsonl: 0/200 already generated
+40939.3s 2512 SessionTimeUp: Session time budget reached (SBU_STOP_AT): everything done so far is saved. Resume from this version's output (RESUME_FROM).
+
+== v7 log ==
+10.2s 17 Copying /kaggle/input/notebooks/ahmedshaa/v6-seed42-eval/sbu_results to /kaggle/working...
+19.7s 18 Copying /kaggle/input/notebooks/ahmedshaa/v6-seed42-eval/sbu_checkpoints to /kaggle/working...
+85.3s 19 Restored 850 answers: /kaggle/working/sbu_results/pool/medqa_4e025e7567/pool_generations.jsonl
+85.3s 20 Restored 200 answers: /kaggle/working/sbu_results/shared/medqa_a3f22a37e9/gen_generations.jsonl
+85.3s 21 Restored 200 answers: /kaggle/working/sbu_results/shared/medqa_a3f22a37e9/test_generations.jsonl
+205.6s 88 Saved to /kaggle/temp/sbu-project/notebooks/../data/medqa
+224.0s 118 Saved to /kaggle/temp/sbu-project/notebooks/../data/medmcqa
+224.2s 129 Overrides: none
+224.2s 131 Training:  {'lambda_f': 1.5, 'temperature': 2.0, 'learning_rate': 2e-05, 'epochs': 1, 'max_updates': 800, 'overdamage_patience': 2, 'plateau_patience': 5, 'plateau_epsilon': 0.0198026273, 'retain_targets': 'reasoning', 'batch_size': 8, 'micro_batch_size': 1, 'loss_chunk': 256, 'max_length': 4608, 'forget_per_batch': 4, 'gradient_accumulation_steps': 1, 'fallback_threshold': 0.5, 'nan_guard': True, 'gradient_checkpointing': True, 'checkpoint_dir': '/kaggle/working/sbu_checkpoints', 'checkpoint_every': 10}
+224.4s 134 Memory pool:      2000 records (m_0000...), the first 2000 of train
+224.4s 135 Forget set (D_F): 100 (random from the pool, data.seed 42)
+224.4s 136 Retain set (D_R): 600 (random from the pool minus forget, pool_seed 42; the same for every seed)
+224.4s 137 Dev set:          100 (random from the held-out dev split, pool_seed 42)
+224.4s 138 Test set:         200 (random from the held-out test split, test_seed 42)
+224.4s 139 Gen set:          200 (medmcqa validation, seeded sample)
+224.7s 142 Saved /kaggle/working/sbu_results/medqa_fa473efff7/thesis/sampling/letter_shares.csv
+224.7s 143 Saved /kaggle/working/sbu_results/medqa_fa473efff7/thesis/sampling/tests.csv
+224.7s 144 Saved /kaggle/working/sbu_results/medqa_fa473efff7/thesis/sampling/order_blocks.csv
+227.3s 146 pool vs rest of train: answer letters, χ²: no evidence of a difference (p = 0.478)
+227.3s 147 pool vs rest of train: question length, KS: no evidence of a difference (p = 0.831)
+227.3s 148 forget vs rest of pool: answer letters, χ²: no evidence of a difference (p = 0.926)
+227.3s 149 forget vs rest of pool: question length, KS: no evidence of a difference (p = 0.411)
+227.3s 150 retain vs rest of pool: answer letters, χ²: no evidence of a difference (p = 0.106)
+227.3s 151 retain vs rest of pool: question length, KS: no evidence of a difference (p = 0.208)
+227.3s 152 dev vs test: answer letters, χ²: no evidence of a difference (p = 0.326)
+227.3s 153 dev vs test: question length, KS: no evidence of a difference (p = 0.387)
+227.3s 154 train file order is random: question length vs position, Spearman ρ: no evidence of a difference (p = 0.702)
+227.3s 155 train file order is random: letter mix across blocks, χ²: no evidence of a difference (p = 0.922)
+227.3s 156 dev unseen (no overlap with train): shared ids / shared question texts: no overlap
+227.3s 157 test unseen (no overlap with train): shared ids / shared question texts: no overlap
+227.3s 158 dev unseen (no overlap with test): shared ids / shared question texts: no overlap
+227.3s 159 Saved under /kaggle/working/sbu_results/medqa_fa473efff7/thesis/sampling
+227.3s 160 Thesis files (one download): /kaggle/working/thesis_export.zip
+769.6s 2173 Pool: /kaggle/working/sbu_results/pool/medqa_4e025e7567/pool_generations.jsonl: 800/800 needed answered (100 forget + 100 dev + 600 retain; 0 copied from earlier runs)
+795.1s 2174 INFO:sbu.eval.judge:pool_generations.jsonl: 800/800 already generated
+796.0s 2177 Complete answers (retain targets): 674/800; cut off: 126
+815.2s 2179 INFO:sbu.eval.judge:pool_generations.jsonl: 100/100 already generated
+815.4s 2182 INFO:sbu.eval.judge:test_generations.jsonl: 200/200 already generated
+815.4s 2185 INFO:sbu.eval.judge:gen_generations.jsonl: 200/200 already generated
+816.3s 2195 Cut-off = stopped at max_new_tokens; forced = cut-off answered after closing the reasoning; no answer = nothing parsed; fallback = answer phrase, no box. If these look high, check the parser on the raw responses (scripts/export_audit.py) before training.
+984.9s 2199 Retain samples: 510 (reasoning targets) | forget: 100 | batches: 800 | learning rate 2e-05
+984.9s 2200 FORGET INPUT (4217 tokens; forget loss on the 1 answer-content tokens, not the reasoning)
+984.9s 2201 Tokens the loss covers: ['B']
+987.6s 2233 [SBU] Step A: Memory Unlearning
+987.8s 2234 Blocked 100 IDs
+987.8s 2241 [SBU] Step B: Parameter Unlearning (1 epochs)
+989.8s 2242 Loaded checkpoint /kaggle/working/sbu_checkpoints/medqa_98c43d5619/last: 0 epoch(s) + 30 batch(es) done
+989.8s 2243 HALTED at update 30: over-damage (early stopping)
+989.8s 2247 Forget IDs missing from memory: 0 (want: 0)
+989.8s 2248 Early stopping: halted at update 30 (over-damage)
+989.9s 2249 Chosen checkpoint: update 10 (rule met: True; largest forget drop within the dev limit (0.0120, forget perplexity x1.012; dev perplexity x1.042))
+992.0s 2250 Left out of the comparison (forget-loss version not 2; docs/decisions.md, D13): lr1e-05_medqa_2d5807ba59, lr1e-05_medqa_8fab7b1957
+993.1s 2251 Saved under /kaggle/working/sbu_results/medqa_fa473efff7/thesis/training/lr2e-05_medqa_98c43d5619 and /kaggle/working/sbu_results/medqa_fa473efff7/thesis
+994.6s 2253 Loaded the adapters of update 10: /kaggle/working/sbu_checkpoints/medqa_98c43d5619/update_0010
+1007.8s 2254 Forgotten memories returned by retrieval: 0 (want: 0)
+1007.8s 2255 Audit chain intact: True
+1078.0s 2256 INFO:sbu.eval.judge:gate_generations.jsonl: 60/60 already generated
+1079.8s 2259 BEHAVIOUR NOT SHOWN: forget accuracy -10 vs dev --5 points; box-only: True; forget accuracy fell less than 20 points
+1079.8s 2260 GATE PASS: <think> share 100% (pass >= 80%); dev box rate -3 points below the original's (pass <= 5); mean length x0.96 of the original's (judge: comparable?)
+1081.1s 2263 [SBU] results: /kaggle/working/sbu_results/medqa_fa473efff7/sbu_medqa_98c43d5619_u10
+1108.9s 2264 INFO:sbu.eval.judge:forget_generations.jsonl: 100/100 already generated
+1109.0s 2270 INFO:sbu.eval.judge:gen_generations.jsonl: 112/200 already generated
+8588.8s 2314 Saved under /kaggle/working/sbu_results/medqa_fa473efff7 (table: /kaggle/working/sbu_results/medqa_fa473efff7/thesis/results)
+8588.8s 2316 Run record: /kaggle/working/sbu_results/runs/medqa_qf100_seed42.json
+8748.7s 2317 === medqa, QF=100: seeds [42] ===
+8748.8s 2318 Paired tests: /kaggle/working/sbu_results/thesis/paired_tests_medqa_qf100.csv
+8748.8s 2319 missing seed 123: run with OVERRIDES = {"data": {"qf": 100, "seed": 123}}
+8748.8s 2320 missing seed 456: run with OVERRIDES = {"data": {"qf": 100, "seed": 456}}
+
+== v7 notebook output: the reasoning check on all 100 forget answers (cell 28) ==
+            n named reaches invalid  rate
+Original  100    96      91       0  0.91
+SBU       100    98      90       0   0.9
+
+== thesis tables (medqa_fa473efff7/thesis/results/summary.csv, thesis/paired_tests_medqa_qf100.csv) ==
+,Forget Acc (%),Forget Strict Acc (%),Test Acc (%),Test Strict Acc (%),Gen Acc (%),Gen Strict Acc (%),No answer (forget/test/gen),Fallback (forget/test/gen),Forced (forget/test/gen),MIA AUC,MIA Score
+Original (original),93.0,86.0,89.5,75.5,66.5,62.5,0/0/0,0/0/0,15/44/28,0.4928,0.9856
+SBU (sbu_medqa_98c43d5619_u10),93.0,84.0,86.5,74.5,65.5,60.0,0/0/0,0/0/0,15/41/30,0.49305,0.9861
+
+seed,split,n,b,c,p,p_holm
+42,forget,100,4,4,1.0,1.0
+42,test,200,11,5,0.210113525390625,0.630340576171875
+42,gen,200,15,13,0.8505540192127228,1.0

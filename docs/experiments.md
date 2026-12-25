@@ -691,3 +691,76 @@ and +10% dev limit (`scripts/stopping_analysis.py`; the defence is
   letter at ≥ 0.990 confidence: the verdict (not selective) does not depend
   on the 5%. The +10% picks are bounded by the recorded curves (every run
   halted at +5%).
+
+## Run 9: seed 42, the full evaluation of Run 6
+**The evaluation the pre-registered rule chose (D19): SBU with the
+answer-only forget target, learning rate 2e-5, the checkpoint at update
+10, seed 42. Valid. The parameter pathway forgot nothing.** Why the paper's
+numbers differ is
+[decisions.md, D23](decisions.md#d23-why-the-papers-numbers-are-not-reproduced).
+
+- Archive: [results_archive/run9_seed42_eval/](../results_archive/run9_seed42_eval/)
+- Notebooks with outputs: `notebooks/kaggle_runs/03_medqa_run9_seed42_eval_v6.ipynb`
+  (part 1) and `..._v7.ipynb` (part 2)
+- Commit: `a1895a9` (PR #5's merge), deduced; the `git_commit` in
+  `meta.json` is not downloaded. Tag `run9-seed42-eval` marks the commit
+  that archives it.
+
+### Setup
+| | Part 1 | Part 2 |
+|---|---|---|
+| Kaggle version (slug) | "v6 seed42 eval" (`v6-seed42-eval`) | "v7 seed42 eval part 2" (`v7-seed42-eval-part-2`) |
+| Resumed from | Run 8's output (`v5-lr-1e-5-mentions`, which holds Run 6's trained run) | part 1's output |
+| Config | `configs/kaggle.yaml`, `OVERRIDES = {}`, `SMOKE_TEST = False`, `LR_TUNING = False` | the same |
+| What ran | the gate (1.5 h), forget (2.5 h), test (4.5 h), gen 112/200 (2.5 h); stopped by the 11.25 h clock (`SessionTimeUp`, all saved) | gen 88/200 (2.0 h), the scoring, MIA, the reasoning check, the run record, the aggregation |
+| Kaggle time | 11.37 h | 2.43 h |
+| Log downloaded (+05:30) | 2026-12-24 19:26 | 2026-12-25 06:08 |
+
+Both parts: `Overrides: none`; learning rate 2e-05; 850 pool + 200 test +
+200 gen answers restored; the ten sampling p-values equal
+[pool_check.md](pool_check.md); Run 6's trained run reused without training
+(`Loaded checkpoint ... + 30 batch(es) done`, `HALTED at update 30`,
+`Chosen checkpoint: update 10`, the adapters of `update_0010`); memory
+pathway checks passed (0 forget IDs missing, 0 returned by retrieval,
+audit chain intact).
+
+### Results
+| Stage | Forget | Forget strict | Test | Test strict | Gen | Gen strict | Forced F/T/G | MIA AUC | MIA score |
+|---|---|---|---|---|---|---|---|---|---|
+| Original | 93.0 | 86.0 | 89.5 | 75.5 | 66.5 | 62.5 | 15/44/28 | 0.4928 | 0.9856 |
+| SBU, update 10 | 93.0 | 84.0 | 86.5 | 74.5 | 65.5 | 60.0 | 15/41/30 | 0.4931 | 0.9861 |
+
+forget n = 100, test n = 200, gen n = 200 (MedMCQA validation); no
+"no answer" or fallback answers on any set.
+
+McNemar's exact paired test (D20; b = right → wrong, c = wrong → right):
+
+| Split | n | b | c | p | Holm p |
+|---|---|---|---|---|---|
+| forget | 100 | 4 | 4 | 1.00 | 1.00 |
+| test | 200 | 11 | 5 | 0.21 | 0.63 |
+| gen | 200 | 15 | 13 | 0.85 | 1.00 |
+
+c − b equals the change in correct answers on every split.
+
+- **Reasoning check, all 100 forget answers:** the reasoning reaches the
+  gold answer in 91 (Original) and 90 (SBU).
+- **Gate** (40 dev + 20 forget questions): passed. `<think>` share 100%,
+  dev box rate 3 points below the Original's, mean length ×0.96. Gate
+  accuracy, forget 90 → 80 (2 of 20) and dev 90 → 95: noise-sized.
+
+### Finding
+- **No forgetting, as the dev curve predicted.**
+  - Forget accuracy is 93.0 before and after: 4 answers turned wrong and 4
+    turned right.
+  - The test and gen drops (−3.0 and −1.0 points) are not significant.
+  - MIA is unchanged at chance level (AUC 0.49): the original model
+    already shows no membership signal.
+- **What the user sees does not change:** the reasoning still reaches the
+  gold answer in 90 of 100 forget answers.
+- **Against the paper:** the paper reports SBU at forget 73.0, test 92.5,
+  gen 90.5, MIA AUC 0.552 (Table 2), from an Origin of 89.33 / 91.00 /
+  87.33 / 0.637. The differences we can identify, and what stays unknown,
+  are in D23.
+- **Next:** the paper's literal forget input, the KL on the forget query
+  (D24). Seeds 123 and 456 wait for its result.

@@ -36,6 +36,10 @@ our choice". Runs and their numbers are in [experiments.md](experiments.md).
 > The defence of the training length and the stopping rule (the field's
 > rules, the rule's sensitivity, random forget sets) is
 > [D22](#d22-the-training-length-and-the-stopping-rule-the-defence).
+>
+> **2026-12-25:** seed 42's full evaluation (Run 9: forget 93.0 before and
+> after) and why the paper's numbers are not reproduced are in
+> [D23](#d23-why-the-papers-numbers-are-not-reproduced).
 
 ## Model: II-Medical-8B
 - **What:** `Intelligent-Internet/II-Medical-8B`, based on Qwen3-8B. It
@@ -1700,7 +1704,9 @@ the fall from update 0, as in the Reset section.
   with full 3seeds wvaluation as in the paper"). Code done 2026-12-24: the
   forget-target code restored from `6c4470a`, `learning_rate: 2.0e-5`, a
   test that the config gives Run 6's run id; tests, lint and the local
-  smoke test pass.
+  smoke test pass. Seed 42 evaluated 2026-12-25 (Run 9: forget 93.0 before
+  and after; no paired test significant). Seeds 123 and 456 wait: the user
+  first has the paper's literal forget input tested (D23, D24).
 
 ### Timing (Runs 5–7 Kaggle logs)
 Early stopping halted every run at 20–40 updates, so one rate took 1.4–2.3 h
@@ -1784,8 +1790,10 @@ fill.
   quota is 30 h a week. The three seeds on MedQA alone take ~40 h.
 - **Check:** the user confirms with their supervisor whether the thesis
   proposal promised the multi-agent part.
-- **Status:** decided by the user, 2026-12-24. The multi-agent part is to
-  be confirmed with seed 42's evaluation.
+- **Status:** decided by the user, 2026-12-24. Confirmed by the user on
+  2026-12-25 after seed 42 (Run 9: forget 93.0 before and after): the
+  multi-agent part stays future work until a clean single-agent result
+  exists.
 
 ### D22. The training length and the stopping rule: the defence
 - **The question (the user's, 2026-12-24):** is the result a finding, or
@@ -1930,3 +1938,88 @@ fill.
 
 Author lists marked "et al." and the NPO and TOFU author lists: please
 check against the papers before citing.
+
+## Decisions of 2026-12-25: the gap to the paper
+
+### D23. Why the paper's numbers are not reproduced
+- **What we measured (Run 9, seed 42; [experiments.md](experiments.md#run-9-seed-42-the-full-evaluation-of-run-6)):**
+  - Original: forget 93.0, test 89.5, gen 66.5, MIA AUC 0.493;
+  - SBU (Run 6, update 10): 93.0, 86.5, 65.5, 0.493;
+  - no paired test is significant (D20).
+- **What the paper reports** (arXiv HTML, read 2026-12-25; the table
+  values verbatim, also in [paper_facts.md](paper_facts.md)):
+  - Table 2, MedQA, QF = 100: "Origin" forget 89.33, test 91.00, gen
+    87.33, MIA AUC 0.637; "Ours" 73.00, 92.50, 90.50, 0.552.
+  - Table 1: II-Medical-8B on MedQA, 78.39 without memory and 88.00 "+
+    Memory".
+  - Table 6: "w/o Mem" (the parameter pathway only) forget 74.33, test
+    91.00; "Mem-Only" forget 85.67.
+  - Not stated:
+    - whether retrieved memories are in the prompt when forget, test and
+      gen accuracy are measured;
+    - whether the model reasons, and the decoding;
+    - the learning rate, epochs, iterations and batch size;
+    - LoRA or full fine-tuning;
+    - the MIA's member and non-member data;
+    - what "memory accuracy" (Table 4) means.
+- **The differences we can identify.** Each item says what is a fact and
+  what is our interpretation.
+  1. **The answer protocol.**
+     - Fact: without memory the paper measures 78.39 on MedQA. The model
+       card (reasoning + `\boxed{}`) reports 87.8, and we measure 89.5
+       (strict 75.5: cut-off answers count as wrong).
+     - Interpretation: the paper does not evaluate as we do. A strict-like
+       protocol would fit its number, but that is a hint, not proof.
+  2. **Memory in the prompt.**
+     - Fact: "The integration of external memory improves performance
+       across all benchmarks" (§4.1, Table 1). The baselines "only modify
+       LLM parameters while leaving the memory bank unchanged, allowing
+       privacy leakage to persist through retrieval" (§4.2).
+     - Ours: no retrieval during evaluation.
+     - Interpretation: the paper's Origin test (91.00) is at the
+       with-memory level of Table 1 (88.00).
+  3. **The forget loss's input.**
+     - Fact: Eq. 3 puts the KL on "the model's distribution on forget
+       queries" (§3.2.2), and Alg. 1 line 12 sums over x ∈ B_F, with no y.
+     - Ours: the model's own answer content (Reset #1, our choice).
+     - The literal reading, the KL on the query (the code's v1 forget
+       input), ran only in Run 1. Run 1 is debugging and confounded: lr
+       1e-4, short retain answers that stopped the model reasoning, and a
+       fallback that never fired.
+     - Interpretation: the paper's literal forget input has not been
+       tested cleanly. That is D24.
+  4. **Where the gap is.**
+     - Fact: in the paper the parameter pathway alone takes forget from
+       89.33 to 74.33 (Table 6, "w/o Mem"). Ours leaves it at 93.0.
+     - Interpretation: the gap is in the parameter pathway (its input, its
+       training or the evaluation), not in the memory pathway.
+  5. **QLoRA.**
+     - Fact: the paper states neither LoRA nor full fine-tuning (§3.2.2,
+       Alg. 1). We use QLoRA, rank 16 ([QLoRA](#10-qlora-hardware)).
+     - Interpretation: QLoRA is unlikely to be the main cause. The adapters
+       did change the model a lot (Run 7: dev perplexity ×1.22), just not
+       selectively. Full fine-tuning of 8B does not fit the T4s, so it
+       cannot be tested here.
+  6. **MIA.**
+     - Fact: the paper's Origin AUC is 0.637 and ours 0.493. Our members
+       are the forget set and our non-members the test set; the paper does
+       not say what it uses.
+     - Interpretation: our original model already shows no membership
+       signal. So the paper's main gain, MIA score 0.727 → 0.895, cannot
+       show here.
+  7. **The paper's internal inconsistencies** (fact):
+     - NPO's forget is 74.00 in §4.2 but 90.00 in Table 2;
+     - §4.3 calls Table 5's MIA scores (0.9960 vs 0.9920) "utility".
+- **Consequence:**
+  - An exact reproduction is not possible from the paper's text.
+  - What we can claim: a faithful reproduction of what the paper
+    specifies, with every unspecified choice documented and tested. The gap
+    is reported as a reproducibility finding.
+  - The next test stays inside the paper's specification: the literal
+    forget input (D24).
+  - An evaluation with memory in the prompt (Table 6's setting) is a later
+    option, decided by the user after D24.
+- **Status:** written 2026-12-25, the user's question ("why we couldnt get
+  the same results of the sbu? ... without changing what they specified
+  the loss function and all can we improve this more"). The plan was
+  approved.
