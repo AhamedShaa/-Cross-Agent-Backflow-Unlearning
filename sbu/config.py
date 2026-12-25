@@ -47,7 +47,7 @@ REFERENCE_MODES = ("random", "uniform")
 # "reasoning" = the original model's own complete answer from the pool (v2)
 RETAIN_TARGETS = ("short", "reasoning")
 # What the forget loss reads (docs/decisions.md, D24)
-FORGET_INPUTS = ("answer", "query")
+FORGET_INPUTS = ("answer", "query", "record")
 BNB_QUANT_TYPES = ("nf4", "fp4")
 # Attention + MLP projections of Qwen2/Qwen3 (and most Llama-style models)
 LORA_TARGET_MODULES = (
@@ -127,8 +127,9 @@ class ParameterConfig:
     retain_targets: str = "short"
     # What the forget loss reads (docs/decisions.md, D24): "answer" = the
     # original model's answer, the loss on its answer content (Reset #1);
-    # "query" = the forget query alone, the KL on all its positions (Eq. 3
-    # as written; the entropy fallback cannot fire: no answer letter)
+    # "query" = the forget query, the KL on its positions (Eq. 3 as
+    # written); "record" = the forget item's stored memory text, the KL on
+    # all of it (D_F ⊆ M). The entropy fallback fires only with "answer"
     forget_input: str = "answer"
     batch_size: int = 2  # sequences per optimizer batch (sampler)
     # Sequences per forward pass within a batch; None = the whole batch. With
@@ -181,6 +182,12 @@ class MemoryConfig:
     keyword_weight: float = KEYWORD_WEIGHT
     index_rebuild_threshold: int = INDEX_REBUILD_THRESHOLD  # tau
     persist_dir: str | None = None  # None = in-memory store
+    # The agent's retrieved memories in the training and evaluation prompts
+    # (docs/decisions.md, D25): the top_k memories, then the question
+    in_prompt: bool = False
+    # The memory pathway runs before the parameter pathway; false = the
+    # paper's "w/o Mem" (Table 6): training and evaluation see the full memory
+    unlearn: bool = True
 
 
 @dataclass
@@ -303,6 +310,11 @@ class SBUConfig:
             errors.append(f"parameter.retain_targets must be one of {RETAIN_TARGETS}")
         if self.parameter.forget_input not in FORGET_INPUTS:
             errors.append(f"parameter.forget_input must be one of {FORGET_INPUTS}")
+        if not self.memory.unlearn and not self.memory.in_prompt:
+            errors.append(
+                "memory.unlearn: false (w/o Mem) needs memory.in_prompt: true; "
+                "without memory in the prompts the memory pathway changes nothing"
+            )
         if not 0 <= self.parameter.fallback_threshold <= 1:
             errors.append("parameter.fallback_threshold must be in [0, 1]")
         for name in ("overdamage_patience", "plateau_patience"):

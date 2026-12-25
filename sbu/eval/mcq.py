@@ -118,6 +118,7 @@ def evaluate_mcq(
     cache_path: str | Path | None = None,
     seed: int | None = None,
     replicas: list | tuple = (),
+    prompts: list[str] | None = None,
 ) -> dict:
     """
     Accuracy of the model on normalised MCQ records (reasoning + \\boxed{}).
@@ -125,16 +126,22 @@ def evaluate_mcq(
     always runs on the stored full text, so it reflects the current parser.
     The cut-off flags and forced answers come from the cache (None without
     one). seed, replicas: per-batch sampling seeds and model copies on more
-    GPUs (generate_answers).
+    GPUs (generate_answers). prompts: one user turn per record in place of
+    its MCQ prompt, e.g. with the agent's retrieved memories
+    (factory.context_prompt; docs/decisions.md, D25).
 
     Returns score_mcq's result.
     """
     if not records:
         raise ValueError("evaluate_mcq needs at least one record")
+    if prompts is None:
+        prompts = [format_mcq_prompt(r) for r in records]
+    if len(prompts) != len(records):
+        raise ValueError("give one prompt per record")
     responses = generate_answers(
         model,
         tokenizer,
-        [format_mcq_prompt(r) for r in records],
+        prompts,
         max_new_tokens=max_new_tokens,
         batch_size=batch_size,
         temperature=temperature,
@@ -151,11 +158,11 @@ def evaluate_mcq(
         {
             "id": r.get("id"),
             "gold": r["answer_idx"],
-            "prompt": format_mcq_prompt(r),
+            "prompt": prompt,
             "cut_off": cached.get(r.get("id"), {}).get("cut_off"),
             "forced": cached.get(r.get("id"), {}).get("forced"),
         }
-        for r in records
+        for r, prompt in zip(records, prompts, strict=True)
     ]
     return score_mcq(items, responses)
 

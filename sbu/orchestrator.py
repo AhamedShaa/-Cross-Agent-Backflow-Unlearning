@@ -60,6 +60,7 @@ class SBUOrchestrator:
         forget_ids: list[str],
         param_epochs: int = 3,
         skip_parameters: bool = False,
+        skip_memory: bool = False,
     ) -> dict:
         """
         Execute the full SBU unlearning protocol.
@@ -73,6 +74,9 @@ class SBUOrchestrator:
             param_epochs:    training epochs for parameter pathway
             skip_parameters: if True, only run memory pathway
                             (use when LLM was not fine-tuned on forget data)
+            skip_memory:     if True, only run the parameter pathway: the
+                            paper's "w/o Mem" ablation (Table 6;
+                            docs/decisions.md, D25), on the full memory
 
         Returns:
             dict with results from both pathways
@@ -96,16 +100,19 @@ class SBUOrchestrator:
         #
         # The retrieval context is now SAFE for parameter training.
 
-        print("[SBU] Step A: Memory Unlearning")
-        mem_result = self._mem_unlearner.unlearn(forget_ids)
-        result["memory_result"] = mem_result
+        if skip_memory:
+            print("[SBU] Step A: Memory Unlearning — SKIPPED (w/o Mem)")
+        else:
+            print("[SBU] Step A: Memory Unlearning")
+            mem_result = self._mem_unlearner.unlearn(forget_ids)
+            result["memory_result"] = mem_result
 
-        print(f"  Blocked {len(forget_ids)} IDs")
-        print(f"  Closure: {mem_result['closure_size']} derived nodes")
-        print(f"  Deleted: {mem_result['deleted_derived']} derived nodes")
-        print(f"  Outdated: {mem_result['marked_outdated']} shared nodes")
-        print(f"  Blocklist size: {mem_result['blocklist_size']}")
-        print("[SBU] Memory pathway complete.\n")
+            print(f"  Blocked {len(forget_ids)} IDs")
+            print(f"  Closure: {mem_result['closure_size']} derived nodes")
+            print(f"  Deleted: {mem_result['deleted_derived']} derived nodes")
+            print(f"  Outdated: {mem_result['marked_outdated']} shared nodes")
+            print(f"  Blocklist size: {mem_result['blocklist_size']}")
+            print("[SBU] Memory pathway complete.\n")
 
         # ═══════════════════════════════════════════════════════
         # STEP B: PARAMETER UNLEARNING (runs on clean context)

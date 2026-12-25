@@ -93,6 +93,11 @@ memory:
   keyword_weight: 0.3
   index_rebuild_threshold: 100
   persist_dir: null
+  # The agent's retrieved memories in the training and evaluation prompts
+  # (docs/decisions.md, D25; per run: OVERRIDES = {"memory": {"in_prompt": true}})
+  in_prompt: false
+  # false = the paper's "w/o Mem": no memory pathway (needs in_prompt: true)
+  unlearn: true
 
 embedding:
   model: "text-embedding-ada-002"

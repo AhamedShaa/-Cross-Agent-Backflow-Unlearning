@@ -41,6 +41,9 @@ our choice". Runs and their numbers are in [experiments.md](experiments.md).
 > after) and why the paper's numbers are not reproduced are in
 > [D23](#d23-why-the-papers-numbers-are-not-reproduced). The paper's literal forget input (the KL on the forget
 > query) is [D24](#d24-the-papers-literal-forget-input-the-kl-on-the-forget-query).
+> Mirroring SBU's agent, with memory in training and evaluation and
+> Table 6's four conditions, is
+> [D25](#d25-mirror-sbus-agent-memory-in-training-and-in-evaluation).
 
 ## Model: II-Medical-8B
 - **What:** `Intelligent-Internet/II-Medical-8B`, based on Qwen3-8B. It
@@ -2026,13 +2029,18 @@ check against the papers before citing.
   approved.
 
 ### D24. The paper's literal forget input: the KL on the forget query
-- **What:** a config switch `parameter.forget_input` with two values.
+- **What:** a config switch `parameter.forget_input` with three values.
   - "answer" is the default and what Runs 5–9 used (Reset #1).
-  - "query" makes each forget sequence the forget query alone: the chat
-    prompt up to the assistant header, without any answer. The forget loss
-    is then KL(p_θ ‖ p_θ0) at T = 2, times λ_F T², over every position of
-    that query. This is the code's v1 forget input
+  - "query" (reading A) makes each forget sequence the forget query alone:
+    the chat prompt up to the assistant header, without any answer. The
+    forget loss is then KL(p_θ ‖ p_θ0) at T = 2, times λ_F T², over every
+    position of that query. This is the code's v1 forget input
     ([Forget KL tokens v1 → v2](#forget-kl-tokens-v1--v2)).
+  - "record" (reading B, added 2026-12-25 with D25) makes each forget
+    sequence the forget item's stored memory text, exactly as in the store
+    ("Question: … Answer: …"): plain text, the KL on all its positions.
+    `D_F ⊆ M` (§3.2.1) says the forget set is a set of memories. In our
+    store a memory holds the question and its correct answer.
   - Unchanged: the loss (Eq. 3), λ_F = 1.5, T = 2, the random reference,
     and the retain loss on the original model's complete reasoning answers
     (v2), so the model keeps reasoning. The learning-rate grid {1e-5, 2e-5,
@@ -2078,5 +2086,101 @@ check against the papers before citing.
   - A selective rate gets the gate and the full evaluation (~11 h), then
     seeds 123 and 456. If no rate is selective, the variant is reported as
     a second faithful reading that does not reproduce the paper.
-- **Status:** planned with the user, 2026-12-25 (plan approved). Code and
-  checks follow.
+- **Status:** planned with the user, 2026-12-25 (plan approved). "query"
+  is coded and checked: tests, lint, and the smoke test's query check.
+  "record" and the memory context follow with D25 (the user's decision,
+  2026-12-25: "Both A and B").
+
+### D25. Mirror SBU's agent: memory in training and in evaluation
+- **The user's decisions, 2026-12-25:**
+  - memory in the training prompts too;
+  - test both forget readings, A (the query) and B (the stored memory),
+    after D24;
+  - all four of Table 6's conditions for seed 42;
+  - seeds 123 and 456 later, with Table 2's two conditions.
+- **Paper:**
+  - "This order ensures that parameter optimization operates on a clean
+    retrieval context, preventing gradients from re-encoding the target"
+    (§3.2.3), and "the parameter update occurs on a sanitized retrieval
+    context" (§1). So the training prompts carry retrieved memories.
+  - "The integration of external memory improves performance across all
+    benchmarks" (§4.1, Table 1).
+  - Table 6 compares Ours, "w/o Mem (parameter-level unlearning only)" and
+    "Mem-Only (memory unlearning with frozen parameters)".
+  - Not stated:
+    - the prompt format;
+    - the retrieval query;
+    - which tokens of a prompt with context the KL covers;
+    - whether the MIA texts carry memory.
+- **What changes**, only when the new switch `memory.in_prompt` is true (the
+  default false keeps every earlier run and evaluation folder):
+  1. **The agent prompt** (`factory.context_prompt`): the top-5 memories
+     retrieved for the question, then the question. The format is
+     `sbu/agent.py`'s ("Relevant context:", numbered memory texts, a blank
+     line). The retrieval query is the question stem, as the memory pathway
+     check already does. Both are our choice.
+  2. **Two memory states, computed once per run** and saved under the
+     evaluation folder (`retrieval_full.json`, `retrieval_clean.json`:
+     the retrieved memory ids and texts per question):
+     - "full": the agent's store before unlearning;
+     - "clean": a second store built the same way, on which the memory
+       pathway (`MemoryUnlearner.unlearn`, the forget ids) has run. This
+       is Mem-Only's memory. The run's own Step A then cleans the agent's
+       store in the same way. The retrieval check after Step A compares
+       live retrieval with `retrieval_clean.json`.
+  3. **Training** (the parameter pathway after Step A):
+     - retain prompts carry the clean context. Retain targets stay the
+       original model's pool answers, generated without memory: an
+       approximation we state, because regenerating the 850 pool answers
+       with memory would cost ~15 h;
+     - the forget input (D24):
+       - "query" (A): clean context + the forget query. The KL covers the
+         query's positions (from the question to the assistant header),
+         not the retrieved memories, which are not forget data. That is our
+         choice;
+       - "record" (B): the forget item's stored memory text exactly as in
+         the store ("Question: … Answer: …"), as plain text without the
+         chat template, with the KL on all its positions. It has no
+         context: it is the memory itself;
+       - "answer" (C): clean context + query + pool answer, the loss on the
+         answer content (as before).
+     - The dev curve's forget and dev answers carry the clean context too.
+  4. **Evaluation stages** (forget, test and gen accuracy, MIA):
+     - "original": the original model, full memory (Table 2's Origin);
+     - "mem_only": the original model, clean memory. Answers whose prompt
+       did not change are reused from "original" (`judge.merge_generations`,
+       same id and prompt hash);
+     - "sbu": the unlearned model, clean memory (Ours).
+     - **w/o Mem** is its own run, `memory.unlearn: false`: no memory
+       pathway, training and evaluation with the full memory, labelled
+       "SBU w/o Mem". It is trained at the chosen rate with the same
+       stopping rule.
+     - MIA stays as before (loss on the chat question + answer text, no
+       memory), so it is the same for "original" and "mem_only".
+  5. **Learning-rate tuning sessions skip the Original and Mem-Only
+     evaluations** (~12 h with memory). They run in the evaluation session
+     (`LR_TUNING = False`), still before any training of that session.
+  6. **The gate's reference stays the pool** (the original model without
+     memory). This is a stated limitation. The reasoning check over all
+     forget answers uses the "original" stage's answers (with memory) as
+     the Original.
+  7. **Hashes:** with `in_prompt`, the evaluation hash and the run settings
+     gain the memory settings (top_k, weights, oversampling, embedding
+     model, store size), and the run settings also gain `memory.unlearn`.
+     So memory runs never mix with earlier runs.
+- **Cost, seed 42:**
+  - the first session builds two stores and ~2,400 retrievals (~20–30
+    min, saved);
+  - tuning: 2 readings × 3 rates, ~2.5 h each, so ~15 h;
+  - evaluation: Original + memory ~12 h, Mem-Only ~3 h, SBU ~12 h, w/o Mem
+    ~2.5 h training + ~12 h;
+  - about 55 h in all.
+- **Status:** decided by the user, 2026-12-25 ("since we now understand
+  what lacks from sbu lets mirror it ... since they use memory as well.
+  lets go for it now"; "Memory in training too", "Both A and B", "All four
+  for seed 42"). Code done 2026-12-25: `memory.in_prompt` / `memory.unlearn`,
+  `factory.context_prompt` / `memory_contexts` / `variant`, the context cell,
+  the stages, `SBUOrchestrator.unlearn(skip_memory=...)`,
+  `evaluate_mcq(prompts=...)`, the "record" reading. Tests and lint pass; the
+  smoke test passes 7/7, including memory + query, memory + record and w/o
+  Mem. The training-length rule is replaced by D26.

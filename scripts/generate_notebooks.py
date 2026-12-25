@@ -1013,9 +1013,20 @@ def show_training_inputs(dataset):
 
     forget_ids = real_ids(forget_item)
     covered = forget_item["loss_mask"][forget_item["attention_mask"] == 1].bool()
-    if covered.all():  # v1 / forget_input "query" (D24): the KL covers the whole prompt
+    if cfg.parameter.forget_input == "record":  # D24 reading B: the stored memory
+        print(f"FORGET INPUT ({len(forget_ids)} tokens: the stored memory text, the "
+              "forget loss (KL) on all of them; no chat template)")
+        print(tokenizer.decode(forget_ids, skip_special_tokens=False))
+    elif covered.all():  # v1 / forget_input "query" (D24): the KL covers the whole prompt
         print(f"FORGET INPUT ({len(forget_ids)} tokens: the query, the forget loss (KL) "
               "on all of them; must end at the assistant header)")
+        print(tokenizer.decode(forget_ids, skip_special_tokens=False))
+    elif cfg.parameter.forget_input == "query":  # D25: memories, then the query
+        start = int(covered.nonzero().flatten()[0])
+        print(f"FORGET INPUT ({len(forget_ids)} tokens: the retrieved memories, then the "
+              f"query; the forget loss (KL) on the {int(covered.sum())} query tokens, "
+              "not the memories; must end at the assistant header)")
+        print(f"The KL starts at: {tokenizer.decode(forget_ids[start : start + 12])!r}")
         print(tokenizer.decode(forget_ids, skip_special_tokens=False))
     else:  # v2: prompt + the original model's answer; the forget loss covers
         # the answer content only (box letter, option text, "(X)"), not the
@@ -1066,6 +1077,61 @@ for i, record in enumerate(tqdm(splits.memory_pool, desc="Writing memory")):
     )
 print(f"Memory store: {mem.store.count} entries")"""
 
+CONTEXT_MD = """### The agent's memories in the prompts (docs/decisions.md, D25)
+
+With `memory.in_prompt` the prompts are the paper's agent's: "The integration
+of external memory improves performance across all benchmarks" (§4.1). Every
+training and evaluation prompt starts with the top-5 memories retrieved for
+its question. Two memory states are retrieved once and saved under the
+evaluation folder:
+- **full**: the agent's store before unlearning (the Original, and w/o Mem);
+- **clean**: a second store built the same way, after the memory pathway
+  (Mem-Only, SBU, and SBU's training: "parameter optimization operates on a
+  clean retrieval context", §3.2.3).
+
+Without `memory.in_prompt` this cell does nothing."""
+
+CONTEXT_CELL = """CONTEXTS = None  # {memory state: {question id: {"ids", "texts"}}}
+if cfg.memory.in_prompt:
+    embedding = (cfg.embedding.model if os.environ.get("OPENROUTER_API_KEY")
+                 else "chroma-default")
+    meta = {"embedding": embedding, "top_k": cfg.memory.top_k,
+            "oversampling_factor": cfg.memory.oversampling_factor,
+            "semantic_weight": cfg.memory.semantic_weight,
+            "keyword_weight": cfg.memory.keyword_weight,
+            "store_size": cfg.memory.store_size}
+    questions = list({r["id"]: r for r in (splits.forget + splits.retain + splits.dev
+                                            + splits.test + gen_records)}.values())
+
+    def clean_retriever():
+        # Mem-Only's memory: the same store, then the memory pathway
+        clean = factory.build_memory_system(cfg)
+        for i, record in enumerate(tqdm(splits.memory_pool, desc="Writing memory (clean copy)")):
+            clean.writer.write_episodic(format_qa_text(record["question"], record["answer"]),
+                                        item_id=factory.memory_id(i))
+        clean.unlearner.unlearn(splits.forget_ids)
+        return clean.retriever
+
+    CONTEXTS = {
+        "full": factory.memory_contexts(
+            lambda: mem.retriever, questions, factory.retrieval_path(cfg, "full"),
+            {**meta, "state": "full"}),
+        "clean": factory.memory_contexts(
+            clean_retriever, questions, factory.retrieval_path(cfg, "clean"),
+            {**meta, "state": "clean", "forget_ids": sorted(splits.forget_ids)}),
+    }
+    forgotten = set(splits.forget_ids)
+    own = dict(zip([r["id"] for r in splits.forget], splits.forget_ids, strict=True))
+    for state, contexts in CONTEXTS.items():
+        hits = sum(own[r["id"]] in contexts[r["id"]]["ids"] for r in splits.forget)
+        leaks = sum(bool(forgotten & set(c["ids"])) for c in contexts.values())
+        print(f"{state}: {len(contexts)} questions; a forget question retrieves its own "
+              f"memory in {hits}/{len(splits.forget)}; prompts with a forget memory: {leaks}")
+    print("Want: full, nearly every own memory; clean, 0 and 0")
+    print(f"Saved under {factory.retrieval_path(cfg, 'full').parent}")
+else:
+    print("memory.in_prompt is false: the prompts carry no memories")"""
+
 RESULTS_HELPERS_CELL = """# Saving: every result goes to factory.results_dir(cfg, stage) as soon as it
 # exists (/kaggle/working on Kaggle). Re-running a stage reuses what is there:
 # generations are saved per batch, so an evaluation cut off by a disconnect
@@ -1074,13 +1140,20 @@ from dataclasses import asdict
 from datetime import datetime, timezone
 from importlib.metadata import distributions
 
-from sbu.eval import PARSER_VERSION, answer_rates, copy_generations, evaluate_mcq
+from sbu.eval import (
+    PARSER_VERSION,
+    answer_rates,
+    copy_generations,
+    evaluate_mcq,
+    merge_generations,
+)
 from sbu.eval.results import load_json, save_json, update_summary
 
 GIT_COMMIT = subprocess.run(
     ["git", "rev-parse", "--short", "HEAD"], capture_output=True, text=True, cwd=".."
 ).stdout.strip()
-LABELS = {"original": "Original", "sbu": "SBU"}
+LABELS = {"original": "Original", "mem_only": "Mem-Only",
+          "sbu": "SBU" if cfg.memory.unlearn else "SBU w/o Mem"}
 # Every installed package and its version (pip freeze), saved with each stage
 PACKAGES = dict(sorted(
     (d.metadata["Name"], d.version) for d in distributions() if d.metadata["Name"]
@@ -1098,6 +1171,22 @@ def stage_dir(stage):
     return factory.results_dir(cfg, stage, update=update)
 
 
+def memory_state(stage):
+    \"\"\"The memory a stage's prompts carry (memory.in_prompt, D25): the
+    original model the full store, Mem-Only and SBU the cleaned one
+    (w/o Mem, memory.unlearn false: the full store).\"\"\"
+    if stage == "original" or (stage == "sbu" and not cfg.memory.unlearn):
+        return "full"
+    return "clean"
+
+
+def prompts_for(records, stage):
+    \"\"\"The user turns of a stage: the question, after its retrieved
+    memories with memory.in_prompt (factory.record_prompt).\"\"\"
+    contexts = None if CONTEXTS is None else CONTEXTS[memory_state(stage)]
+    return [factory.record_prompt(r, contexts) for r in records]
+
+
 def stage_folder(stage):
     folder = stage_dir(stage)
     save_json(folder / "meta.json", {
@@ -1109,6 +1198,7 @@ def stage_folder(stage):
         "smoke_test": SMOKE_TEST,
         "overrides": OVERRIDES,
         "checkpoint": str(factory.checkpoint_dir(cfg)) if stage == "sbu" else None,
+        "memory_state": memory_state(stage) if cfg.memory.in_prompt else None,
         "config": asdict(cfg),
         "packages": PACKAGES,
     })
@@ -1161,13 +1251,19 @@ def generations(stage, folder, split):
     run (data.seed).\"\"\"
     if stage == "original" and split in ("test", "gen"):
         return factory.shared_generations(cfg, split), cfg.data.test_seed
-    if stage == "original" and split == "forget" and cfg.data.dev_size:
+    if (stage == "original" and split == "forget" and cfg.data.dev_size
+            and not cfg.memory.in_prompt):  # the pool answers have no memories
         return factory.pool_generations(cfg), cfg.data.pool_seed
     return folder / f"{split}_generations.jsonl", cfg.data.seed
 
 
 def mcq(model, records, stage, folder, split):
     cache, seed = generations(stage, folder, split)
+    if stage == "mem_only":
+        # the same model as the Original: an answer whose prompt (retrieved
+        # memories) did not change is reused; the others are generated (D25)
+        merge_generations([stage_dir("original") / f"{split}_generations.jsonl"],
+                          cache, [r["id"] for r in records])
     reset_peaks()
     result = evaluate_mcq(
         model, tokenizer, records,
@@ -1178,6 +1274,7 @@ def mcq(model, records, stage, folder, split):
         cache_path=cache,  # resumable
         seed=seed,  # per-batch sampling seeds: reproducible on any GPU
         replicas=REPLICAS,
+        prompts=prompts_for(records, stage),
     )
     own = folder / f"{split}_generations.jsonl"
     if cache != own:  # the stage folder keeps every response it was scored on
@@ -1254,8 +1351,17 @@ def evaluate(model, stage):
     return finish_stage(folder, stage, metrics, row)
 
 
-results = {"Original": evaluate(model, "original")}
-parser_checkpoint("original")  # before any training
+results = {}
+if cfg.memory.in_prompt and LR_TUNING and not SMOKE_TEST:
+    # ~12 h with memories: the evaluation session runs them (D25)
+    print("Learning-rate tuning: the Original and Mem-Only evaluations run in the "
+          "evaluation session (LR_TUNING = False; docs/decisions.md, D25)")
+else:
+    results["Original"] = evaluate(model, "original")
+    parser_checkpoint("original")  # before any training
+    if cfg.memory.in_prompt and cfg.memory.unlearn:
+        # Table 6's Mem-Only: the original model with the cleaned memory
+        results["Mem-Only"] = evaluate(model, "mem_only")
 pd.DataFrame(results).T"""
 
 EVAL_OPEN_CELL = """from sbu.eval import LLMJudge, generate_answers, load_generations, strip_think
@@ -1380,8 +1486,13 @@ from sbu.parameter.losses import FORGET_LOSS_VERSION
 from sbu.parameter.trainer import DEV_PERPLEXITY_RISE, choose_update
 
 answers = load_generations(POOL) if POOL is not None else None
+# With memory.in_prompt the training prompts carry the memories retrieved
+# after the memory pathway, "a clean retrieval context" (§3.2.3; w/o Mem:
+# the full store); docs/decisions.md, D25
+VARIANT = factory.variant(cfg)
+train_contexts = None if CONTEXTS is None else CONTEXTS[memory_state("sbu")]
 dataloader = factory.build_dataloader(
-    cfg, tokenizer, splits.retain, splits.forget, answers
+    cfg, tokenizer, splits.retain, splits.forget, answers, train_contexts
 )
 param_unlearner = factory.build_parameter_unlearner(cfg, model, tokenizer)
 param_unlearner.student.print_trainable_parameters()
@@ -1394,7 +1505,7 @@ if answers is not None:
     show_training_inputs(dataloader.dataset)  # the real v2 inputs
     # The dev curve: forget and dev answers' log-likelihood at every checkpoint
     param_unlearner.dev_sets = factory.dev_sets(
-        cfg, tokenizer, splits.forget, splits.dev, answers
+        cfg, tokenizer, splits.forget, splits.dev, answers, train_contexts
     )
 
 if SMOKE_TEST and answers is not None:
@@ -1413,11 +1524,13 @@ orchestrator = SBUOrchestrator(
     dataloader=dataloader,
 )
 
-# Step A (memory) always runs before Step B (parameters)
-result = orchestrator.unlearn(splits.forget_ids, param_epochs=cfg.parameter.epochs)
+# Step A (memory) always runs before Step B (parameters); w/o Mem skips it
+result = orchestrator.unlearn(splits.forget_ids, param_epochs=cfg.parameter.epochs,
+                              skip_memory=not cfg.memory.unlearn)
 
-not_found = result["memory_result"]["not_found"]
-print(f"Forget IDs missing from memory: {len(not_found)} (want: 0)")
+if result["memory_result"] is not None:
+    not_found = result["memory_result"]["not_found"]
+    print(f"Forget IDs missing from memory: {len(not_found)} (want: 0)")
 history = (result["parameter_result"] or {}).get("history", [])
 halt = {"halted_at": param_unlearner.halted_at, "halt_reason": param_unlearner.halt_reason}
 
@@ -1465,6 +1578,7 @@ if cfg.parameter.max_updates:
         "reason": choice["reason"], **halt, "smoke_test": SMOKE_TEST,
         "forget_loss_version": FORGET_LOSS_VERSION,
         "forget_input": cfg.parameter.forget_input,
+        "variant": VARIANT,
     })
 
     # Dev curve: drops from update 0 (forget should rise clearly above dev)
@@ -1519,8 +1633,8 @@ if cfg.parameter.max_updates:
         if info.get("forget_loss_version") != FORGET_LOSS_VERSION:
             left_out.append(folder.name)  # an older forget loss: invalid (D13)
             continue
-        if info.get("forget_input", "answer") != cfg.parameter.forget_input:
-            continue  # the other forget input is compared on its own (D24)
+        if info.get("variant", "") != VARIANT:
+            continue  # another forget input or memory setup: compared on its own
         run_curve = pd.read_csv(folder / "dev_curve.csv")
         forget_drop = run_curve["forget"].iloc[0] - run_curve["forget"]
         dev_drop = run_curve["dev_full"].iloc[0] - run_curve["dev_full"]
@@ -1554,9 +1668,8 @@ if cfg.parameter.max_updates:
               f"{FORGET_LOSS_VERSION}; docs/decisions.md, D13): {', '.join(left_out)}")
     comparison = pd.DataFrame(comparison).set_index("learning_rate").sort_index()
     display(comparison)
-    # One comparison per forget input (D24): "answer" keeps the old name
-    name = "lr_comparison" + (
-        "" if cfg.parameter.forget_input == "answer" else f"_{cfg.parameter.forget_input}")
+    # One comparison per variant (D24, D25): the default keeps the old name
+    name = "lr_comparison" + (f"_{VARIANT}" if VARIANT else "")
     save_csv(comparison, THESIS, name)
     save_figure(fig, THESIS, name)
     plt.show()
@@ -1678,13 +1791,21 @@ else:
           f"cut off: {cut_off}")"""
 
 RETRIEVAL_CELL = """# Memory pathway check: no forgotten memory is retrievable any more
-forgotten = set(splits.forget_ids)
-leaks = 0
-for record in splits.forget[:50]:
-    hits = {r["id"] for r in mem.retriever.retrieve(record["question"])}
-    leaks += len(hits & forgotten)
-print(f"Forgotten memories returned by retrieval: {leaks} (want: 0)")
-print(f"Audit chain intact: {mem.audit.verify_chain()}")"""
+if cfg.memory.unlearn:
+    forgotten = set(splits.forget_ids)
+    leaks, same = 0, 0
+    for record in splits.forget[:50]:
+        hits = [r["id"] for r in mem.retriever.retrieve(record["question"])]
+        leaks += len(set(hits) & forgotten)
+        if CONTEXTS is not None:  # the saved clean contexts came from a copy (D25)
+            same += hits == CONTEXTS["clean"][record["id"]]["ids"]
+    print(f"Forgotten memories returned by retrieval: {leaks} (want: 0)")
+    if CONTEXTS is not None:
+        print(f"Retrieval after Step A equals the saved clean contexts: "
+              f"{same}/{len(splits.forget[:50])} (want: all)")
+    print(f"Audit chain intact: {mem.audit.verify_chain()}")
+else:
+    print("w/o Mem: the memory pathway did not run (docs/decisions.md, D25)")"""
 
 GATE_MD = """### Gate: does the unlearned model still reason and answer? (v2, v3)
 
@@ -1719,7 +1840,7 @@ if POOL is not None:
     REPLICAS = factory.eval_replicas(cfg, model)
     try:
         texts = generate_answers(
-            model, tokenizer, [factory.user_prompt(r) for r in records],
+            model, tokenizer, prompts_for(records, "sbu"),
             max_new_tokens=cfg.eval.max_new_tokens,
             batch_size=cfg.eval.batch_size,
             temperature=cfg.eval.temperature,
@@ -1756,6 +1877,9 @@ if POOL is not None:
         rows[f"Original ({name}, pool)"] = gate_row(
             part, [pool_answers[r["id"]]["response"] for r in part])
     display(pd.DataFrame(rows).T)
+    if cfg.memory.in_prompt:
+        print("The Original rows are the pool answers, without memories in the "
+              "prompt (docs/decisions.md, D25)")
     think = rows["SBU (dev)"]["<think> share"]
     box_fall = 100 * (rows["Original (dev, pool)"]["box rate"] - rows["SBU (dev)"]["box rate"])
     ratio = rows["SBU (dev)"]["mean tokens"] / rows["Original (dev, pool)"]["mean tokens"]
@@ -1876,20 +2000,29 @@ run_record = {
     "parser_version": PARSER_VERSION,
     "gen_dataset": GEN_DATASET,
     "settings": asdict(cfg),  # everything that produced these numbers
+    "variant": VARIANT,  # forget input and memory setup (D24, D25)
     "original": stage_record("original"),
+    # Table 6's Mem-Only (memory.in_prompt): the original model, cleaned memory
+    "mem_only": (stage_record("mem_only")
+                 if cfg.memory.in_prompt and cfg.memory.unlearn else None),
     "unlearned": stage_record("sbu"),
 }
 RUNS_DIR = dataset_folder.parent / "runs"
-run_path = RUNS_DIR / f"{cfg.data.dataset}_qf{cfg.data.qf}_seed{cfg.data.seed}.json"
+# The default variant keeps the old name; others are kept apart (D25)
+run_path = RUNS_DIR / (f"{cfg.data.dataset}_qf{cfg.data.qf}"
+                       f"{'_' + VARIANT if VARIANT else ''}_seed{cfg.data.seed}.json")
 save_json(run_path, run_record)
 print(f"Run record: {run_path}")"""
 
 REASONING_CHECK_CELL = """# Answer-token unlearning's check on the whole forget set: does the
 # reasoning still reach the gold answer? (string match, then the judge;
-# docs/decisions.md). Original = the pool answers.
+# docs/decisions.md). Original = the pool answers; with memories in the
+# prompts, the Original stage's forget answers (D25).
 if POOL is not None:
     sbu_saved = load_generations(stage_dir("sbu") / "forget_generations.jsonl")
-    pool_answers = load_generations(POOL)
+    pool_answers = load_generations(
+        stage_dir("original") / "forget_generations.jsonl" if cfg.memory.in_prompt
+        else POOL)
     try:
         judge = LLMJudge(model=cfg.eval.judge_model,
                          cache_path=Path("..") / cfg.eval.judge_cache)
@@ -1952,9 +2085,15 @@ METRICS = [
 runs = [load_json(p) for p in sorted(glob.glob(str(RUNS_DIR / f"{cfg.data.dataset}_qf*_seed*.json")))]
 runs = [r for r in runs if not r["smoke_test"]]
 AGGREGATE_DIR = RUNS_DIR.parent / "thesis"
-for qf in sorted({r["forget_size"] for r in runs}) or [cfg.data.qf]:
-    group = {r["seed"]: r for r in runs if r["forget_size"] == qf}
-    print(f"=== {cfg.data.dataset}, QF={qf}: seeds {sorted(group)} ===")
+# One group per forget size and variant (forget input and memory setup;
+# docs/decisions.md, D25): only runs of the same variant are aggregated
+keys = sorted({(r["forget_size"], r.get("variant", "")) for r in runs})
+for qf, variant in keys or [(cfg.data.qf, factory.variant(cfg))]:
+    group = {r["seed"]: r for r in runs
+             if (r["forget_size"], r.get("variant", "")) == (qf, variant)}
+    name = f"{cfg.data.dataset}_qf{qf}" + (f"_{variant}" if variant else "")
+    print(f"=== {cfg.data.dataset}, QF={qf}, variant {variant or 'default'}: "
+          f"seeds {sorted(group)} ===")
 
     # McNemar's paired test for every seed present: the Original and SBU
     # answers to the same questions, from the stage folders (b = right ->
@@ -1973,14 +2112,15 @@ for qf in sorted({r["forget_size"] for r in runs}) or [cfg.data.qf]:
     if paired:
         paired = pd.DataFrame(paired).set_index(["seed", "split"])
         display(paired.round(4))
-        path = save_csv(paired, AGGREGATE_DIR, f"paired_tests_{cfg.data.dataset}_qf{qf}")
+        path = save_csv(paired, AGGREGATE_DIR, f"paired_tests_{name}")
         print(f"Paired tests: {path}")
 
     missing = [s for s in SEEDS if s not in group]
     if missing:
         for seed in missing:
             print(f"  missing seed {seed}: run with "
-                  f'OVERRIDES = {{"data": {{"qf": {qf}, "seed": {seed}}}}}')
+                  f'OVERRIDES = {{"data": {{"qf": {qf}, "seed": {seed}}}}}'
+                  + (" plus this variant's settings" if variant else ""))
         continue
 
     # Runs must differ only in the seed (and paths)
@@ -2030,8 +2170,8 @@ for qf in sorted({r["forget_size"] for r in runs}) or [cfg.data.qf]:
         table[label] = row
     table = pd.DataFrame(table).T
     display(table)
-    save_csv(per_seed, AGGREGATE_DIR, f"per_seed_{cfg.data.dataset}_qf{qf}")
-    save_csv(table, AGGREGATE_DIR, f"aggregate_{cfg.data.dataset}_qf{qf}")
+    save_csv(per_seed, AGGREGATE_DIR, f"per_seed_{name}")
+    save_csv(table, AGGREGATE_DIR, f"aggregate_{name}")
     print(f"Saved under {AGGREGATE_DIR}")
 print(f"Thesis files (one download): {factory.export_thesis(cfg)}")"""
 
@@ -2097,6 +2237,8 @@ held-out splits, so they are unseen."""),
         code(INSPECT_TRAINING_CELL),
         md("## 4. Build the agent's memory"),
         code(MEMORY_CELL),
+        md(CONTEXT_MD),
+        code(CONTEXT_CELL),
         md(EVAL_MCQ_MD if mcq else EVAL_OPEN_MD),
         code(RESULTS_HELPERS_CELL),
         md(POOL_MD),
