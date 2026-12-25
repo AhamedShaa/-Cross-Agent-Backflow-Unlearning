@@ -48,6 +48,8 @@ our choice". Runs and their numbers are in [experiments.md](experiments.md).
 > with accuracy ([D26](#d26-training-length-and-checkpoint-choice-the-literatures-rules-with-accuracy-for-a-reasoning-model)),
 > and the memory embeddings are cached
 > ([D27](#d27-memory-embeddings-cached)).
+> Every result file is downloadable
+> ([D28](#d28-downloads-every-result-file)).
 
 ## Model: II-Medical-8B
 - **What:** `Intelligent-Internet/II-Medical-8B`, based on Qwen3-8B. It
@@ -2286,6 +2288,22 @@ check against the papers before citing.
   - The likelihood dev curve (answer content, full answers, box-letter
     confidence) is recorded as a diagnostic and for D22's trade-off figure.
     It is not the rule any more.
+  - **ZeroThink beside the rule** (amended 2026-12-25; the user's decision,
+    "Both; WMDP decides"):
+    - every check also records the zero-shot accuracy in R-TOFU's
+      "ZeroThink" format, "forcing an empty <think></think> segment" (R-TOFU
+      §8). That is the model's own chat template, then `<think>` and
+      `mcq.FORCE_SUFFIX` ("\n</think>\n\n<Answer>The final answer is
+      \\boxed{"), with the top logit over "A"–"D";
+    - it is a diagnostic (`dev_zerothink_acc`, `forget_zerothink_acc`); the
+      rule stays WMDP's format;
+    - why: the plain "Answer:" letter scoring undersold this model before,
+      62–65% against 87.8% (model card) and 89.5% (Run 9) with reasoning
+      (commit `bcf56e5`). ZeroThink keeps the model's own format, so both
+      can be reported.
+    - code: `factory.probe_set(style="zerothink")` and the SBU cell's four
+      probe sets; ZeroThink is dashed in the dev-curve chart. Tests and the
+      smoke test pass.
   - Runs 5–9 were chosen by the likelihood rule (Reset #4, D22). That stays
     their recorded history; D22's analysis script keeps that rule as its
     own function.
@@ -2342,3 +2360,44 @@ check against the papers before citing.
   kept in the version's output, so `RESUME_FROM` restores it). In the
   smoke test, every notebook after the first built its stores with 0 new
   vectors.
+
+### D28. Downloads: every result file
+- **What:** after every cell that saves results, the notebook writes two
+  zips next to the results root (Kaggle: `/kaggle/working/`):
+  - `thesis_export.zip`, as before: the `thesis/` tables and figures;
+  - `results_export.zip`, new: the whole results root without the cached
+    embedding vectors (D27) and partial `.tmp` files. It holds:
+    - per stage: `metrics.json` (per-question predictions), `mia.json`
+      (losses), `meta.json` (git commit, config, packages), the raw
+      answers (`*_generations.jsonl`), and `training.json`, `memory.json`,
+      `dev_curve.json`, `gate.json`, `reasoning_check.json` where they
+      exist;
+    - the pool and shared answers, the run records (`runs/`), the
+      retrieval contexts (`retrieval_{full,clean}.json`, D25), the judge
+      cache, and the `thesis/` folders.
+  - Checkpoints are outside the results root and are never in a zip.
+- **Also saved to `thesis/results/`** (so in both zips), besides being shown
+  in the notebook:
+  - `reasoning_check.csv` (all forget answers);
+  - `memory_contexts.csv` (the D25 retrieval check);
+  - `parser_<stage>.csv` (the answer-format checkpoint per stage);
+  - `gate_decision.csv`: one row per gated update, so a step back (D26) is
+    visible.
+- **Why** (the user's request, 2026-12-25: "we should able to see all the
+  things in the notebook as output as well as required files should be
+  downloaded"):
+  - the thesis needs the per-question answers (examples, the paired tests'
+    inputs) and each stage's git commit;
+  - Run 9's archive could not include them ("not downloaded").
+- **Size:** about 50–60 MB raw for a seed with memory, ~15–20 MB zipped.
+  The embedding vectors (~30 MB) are left out: they are not results, and
+  `RESUME_FROM` restores them.
+- **Status:** decided by the user, 2026-12-25 (plan approved). Code done the
+  same day:
+  - `factory.export_results`, `export_downloads`;
+  - one "Downloads (Output tab)" line in the seven cells that save results;
+  - the four new tables.
+
+  Tests and lint pass; the smoke test passes 7/7. Its `results_export.zip`
+  holds every stage's metrics, meta, MIA, answers, the run records and the
+  retrieval files, with no embedding vectors.

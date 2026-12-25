@@ -35,6 +35,7 @@ from sbu.memory import (
     MemoryWriter,
 )
 from sbu.parameter.data import (
+    chat_prompt,
     create_dataloader,
     encode_answers,
     format_qa_text,
@@ -302,6 +303,40 @@ def export_thesis(cfg: SBUConfig) -> Path:
             archive.write(f, f.relative_to(root).as_posix())
     os.replace(tmp, path)
     return path
+
+
+def export_results(cfg: SBUConfig) -> Path:
+    """
+    Every result file under the results root in one zip next to it (on
+    Kaggle /kaggle/working/results_export.zip; docs/decisions.md, D28): each
+    stage's metrics, MIA losses, meta (git commit, config), raw answers and
+    JSON records, the pool and shared answers, the run records, the
+    retrieval contexts, the judge cache and the thesis folders. Left out:
+    the cached embedding vectors (embeddings/, D27; not results) and partial
+    .tmp files; checkpoints are outside the results root. Written
+    atomically; paths inside start at the results root.
+    """
+    root = _project_path(cfg.eval.results_dir)
+    files = sorted(
+        f
+        for f in root.rglob("*")
+        if f.is_file()
+        and ".tmp" not in f.name
+        and f.relative_to(root).parts[0] != "embeddings"
+    )
+    path = root.parent / "results_export.zip"
+    tmp = path.with_name(path.name + ".tmp")
+    with zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED) as archive:
+        for f in files:
+            archive.write(f, f.relative_to(root).as_posix())
+    os.replace(tmp, path)
+    return path
+
+
+def export_downloads(cfg: SBUConfig) -> list[Path]:
+    """The two downloads of a session (D28): thesis_export.zip (tables and
+    figures) and results_export.zip (every result file)."""
+    return [export_thesis(cfg), export_results(cfg)]
 
 
 def thesis_dir(cfg: SBUConfig) -> Path:
@@ -779,27 +814,49 @@ def probe_prompt(record: dict) -> str:
     return f"{PROBE_HEADER}{record['question'].strip()}\n{options}Answer:"
 
 
-def probe_set(tokenizer, records: list[dict]) -> dict:
+PROBE_STYLES = ("wmdp", "zerothink")
+
+
+def probe_set(tokenizer, records: list[dict], style: str = "wmdp") -> dict:
     """
     The zero-shot accuracy probe of `records` (D26; ParameterUnlearner.
-    probe_accuracy): probe_prompt tokenised without the chat template and
-    right-padded; "gold" = each gold option's index (0-3); "option_ids" =
-    the tokens " A"-" D", whose top logit after "Answer:" is the model's
-    choice (WMDP: "taking the top logit between A, B, C, and D").
+    probe_accuracy), right-padded; "gold" = each gold option's index (0-3);
+    "option_ids" = the option tokens whose top logit is the model's choice.
+    - "wmdp" (the rule): probe_prompt without the chat template; the tokens
+      " A"-" D" after "Answer:" (WMDP: "taking the top logit between A, B,
+      C, and D");
+    - "zerothink" (a diagnostic): the model's own chat prompt with an empty
+      reasoning segment, then its answer box (R-TOFU's ZeroThink, "forcing
+      an empty <think></think> segment"): user_prompt in the chat template
+      + "<think>" + mcq.FORCE_SUFFIX; the letters "A"-"D" (letter_ids).
     """
-    option_ids = []
-    for letter in LETTERS:
-        ids = tokenizer(
-            [f" {letter}"], add_special_tokens=False, padding=False, truncation=False
-        )["input_ids"][0]
-        if len(ids) != 1:
-            raise ValueError(f"option {letter!r} is not one token after a space: {ids}")
-        option_ids.append(ids[0])
+    if style == "wmdp":
+        option_ids = []
+        for letter in LETTERS:
+            ids = tokenizer(
+                [f" {letter}"],
+                add_special_tokens=False,
+                padding=False,
+                truncation=False,
+            )["input_ids"][0]
+            if len(ids) != 1:
+                raise ValueError(
+                    f"option {letter!r} is not one token after a space: {ids}"
+                )
+            option_ids.append(ids[0])
+        texts = [probe_prompt(r) for r in records]
+    elif style == "zerothink":
+        option_ids = letter_ids(tokenizer)
+        texts = [
+            chat_prompt(tokenizer, user_prompt(r)) + "<think>" + FORCE_SUFFIX
+            for r in records
+        ]
+    else:
+        raise ValueError(f"style must be one of {PROBE_STYLES}")
     if len(set(option_ids)) != len(LETTERS):
         raise ValueError(f"the option tokens are not distinct: {option_ids}")
     if tokenizer.pad_token is None:
         tokenizer.pad_token = tokenizer.eos_token
-    texts = [probe_prompt(r) for r in records]
     lengths = [
         len(ids)
         for ids in tokenizer(texts, padding=False, truncation=False)["input_ids"]

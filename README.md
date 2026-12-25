@@ -322,11 +322,19 @@ run: future work.
    "/kaggle/input/notebooks/<user>/sbu-04-medmcqa",
    "/kaggle/input/notebooks/<user>/sbu-05-medreason"]`.
 
-**Download the thesis files**: `thesis_export.zip` at the top of the
-version's Output holds every `thesis/` folder below (CSV tables, PNG + PDF
-figures) and nothing else: one download of a few MB, without checkpoints
-or generations. The notebook rewrites it after every cell that saves
-thesis files. **Download everything**: the version's Output tab →
+**After every version, download four things** (`docs/decisions.md`, D28):
+- the log;
+- the notebook (with all its outputs);
+- `thesis_export.zip`: every `thesis/` folder below (CSV tables, PNG + PDF
+  figures), a few MB;
+- `results_export.zip`: every result file (per-question metrics, raw
+  answers, MIA losses, `meta.json` with the git commit, run records,
+  retrieval contexts, the judge cache), without the embedding vectors and
+  the checkpoints, ~15–20 MB.
+
+The notebook rewrites both zips after every cell that saves results, and
+the log says where (`Downloads (Output tab): …`). **Download everything**
+(checkpoints included): the version's Output tab →
 Download, or `kaggle kernels output <user>/<notebook-slug> -p
 ./kaggle_backup`. What a run leaves behind, under `sbu_results/` and
 `sbu_checkpoints/`:

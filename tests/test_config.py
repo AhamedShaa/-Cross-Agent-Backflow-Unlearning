@@ -1225,6 +1225,44 @@ def test_export_thesis_zips_only_the_thesis_folders(tmp_path):
         assert archive.read("thesis/aggregate_medqa_qf100.csv") == b"c"
 
 
+def test_export_results_zips_every_result_file_but_the_vectors(tmp_path):
+    # docs/decisions.md, D28: per-question results, raw answers, meta, run
+    # records and retrieval contexts; not the embedding vectors (D27), not
+    # partial writes, never the checkpoints
+    root = tmp_path / "sbu_results"
+    cfg = config_from_dict({"eval": {"results_dir": str(root)}})
+    files = {
+        "medqa_abc/original/metrics.json": "{}",
+        "medqa_abc/original/meta.json": "{}",
+        "medqa_abc/original/test_generations.jsonl": "answers",
+        "medqa_abc/retrieval_clean.json": "{}",
+        "medqa_abc/thesis/results/summary.csv": "a",
+        "runs/medqa_qf100_seed42.json": "{}",
+        "embeddings/text-embedding-ada-002__X.jsonl": "vectors",
+        "medqa_abc/original/metrics.json.tmp": "a partial write",
+    }
+    for name, text in files.items():
+        (root / name).parent.mkdir(parents=True, exist_ok=True)
+        (root / name).write_text(text)
+    (tmp_path / "sbu_checkpoints" / "medqa_x" / "last").mkdir(parents=True)
+    thesis, results = factory.export_downloads(cfg)
+    assert (thesis, results) == (
+        tmp_path / "thesis_export.zip",
+        tmp_path / "results_export.zip",
+    )
+    with zipfile.ZipFile(results) as archive:
+        assert sorted(archive.namelist()) == [
+            "medqa_abc/original/meta.json",
+            "medqa_abc/original/metrics.json",
+            "medqa_abc/original/test_generations.jsonl",
+            "medqa_abc/retrieval_clean.json",
+            "medqa_abc/thesis/results/summary.csv",
+            "runs/medqa_qf100_seed42.json",
+        ]
+    with zipfile.ZipFile(thesis) as archive:
+        assert archive.namelist() == ["medqa_abc/thesis/results/summary.csv"]
+
+
 def test_stopping_settings_are_not_part_of_the_run_id(tmp_path):
     # Early stopping only decides where a run ends, like max_updates
     base = config_from_dict({"parameter": {"checkpoint_dir": str(tmp_path)}})
@@ -1253,6 +1291,9 @@ class _LetterTokenizer:
 
     def _ids(self, text):
         return [sum(map(ord, word)) % 997 + 1 for word in text.split()]
+
+    def apply_chat_template(self, messages, tokenize, add_generation_prompt=False):
+        return f"<user> {messages[0]['content']} <assistant>"
 
     def __call__(self, texts, padding, truncation, max_length=None, **kwargs):
         ids = [self._ids(t) for t in texts]
@@ -1283,3 +1324,20 @@ def test_probe_set_is_the_zero_shot_prompt_with_the_option_tokens():
     assert tok.padding_side == "left"  # restored
     with pytest.raises(ValueError, match="not distinct"):
         factory.probe_set(TinyTokenizer(), records)  # every letter is id 2
+
+
+def test_zerothink_probe_is_the_chat_prompt_with_an_empty_think():
+    # D26 amendment: R-TOFU's ZeroThink ("forcing an empty <think></think>
+    # segment"): the model's own chat prompt, an empty reasoning segment and
+    # its answer box; the letters A-D (letter_ids) after "\\boxed{"
+    from sbu.eval.mcq import FORCE_SUFFIX
+
+    tok = _LetterTokenizer()
+    probe = factory.probe_set(tok, [MCQ], "zerothink")
+    text = chat_prompt(tok, factory.user_prompt(MCQ)) + "<think>" + FORCE_SUFFIX
+    assert text.endswith("<think>\n</think>\n\n<Answer>The final answer is \\boxed{")
+    assert int(probe["attention_mask"].sum()) == len(text.split())
+    assert probe["option_ids"] == factory.letter_ids(tok)
+    assert probe["gold"].tolist() == [2]
+    with pytest.raises(ValueError, match="style"):
+        factory.probe_set(tok, [MCQ], "fewshot")
