@@ -890,7 +890,9 @@ for row in rows:
     p = "" if row["p"] is None else f" (p = {row['p']:.3f})"
     print(f"  {row['check']}: {row['test']}: {row['verdict']}{p}")
 print(f"Saved under {SAMPLING_DIR}")
-print(f"Thesis files (one download): {factory.export_thesis(cfg)}")"""
+thesis_zip, results_zip = factory.export_downloads(cfg)  # D28
+print(f"Downloads (Output tab): {thesis_zip} (tables, figures); "
+      f"{results_zip} (every result file)")"""
 
 MODEL_CELL = """# Re-run safe: free a model loaded earlier in this kernel first (two 8B
 # copies do not fit on a T4). After a kernel restart, run this cell again:
@@ -1126,12 +1128,17 @@ if cfg.memory.in_prompt:
     }
     forgotten = set(splits.forget_ids)
     own = dict(zip([r["id"] for r in splits.forget], splits.forget_ids, strict=True))
-    for state, contexts in CONTEXTS.items():
-        hits = sum(own[r["id"]] in contexts[r["id"]]["ids"] for r in splits.forget)
-        leaks = sum(bool(forgotten & set(c["ids"])) for c in contexts.values())
-        print(f"{state}: {len(contexts)} questions; a forget question retrieves its own "
-              f"memory in {hits}/{len(splits.forget)}; prompts with a forget memory: {leaks}")
-    print("Want: full, nearly every own memory; clean, 0 and 0")
+    check = pd.DataFrame([
+        {"state": state, "questions": len(contexts),
+         "forget questions retrieving their own memory": sum(
+             own[r["id"]] in contexts[r["id"]]["ids"] for r in splits.forget),
+         "prompts with a forget memory": sum(
+             bool(forgotten & set(c["ids"])) for c in contexts.values())}
+        for state, contexts in CONTEXTS.items()
+    ]).set_index("state")
+    display(check)
+    print(f"Want: full, nearly all {len(splits.forget)} own memories; clean, 0 and 0")
+    save_csv(check, THESIS / "results", "memory_contexts")
     print(f"Saved under {factory.retrieval_path(cfg, 'full').parent}")
 else:
     print("memory.in_prompt is false: the prompts carry no memories")"""
@@ -1290,9 +1297,11 @@ def mcq(model, records, stage, folder, split):
 def parser_checkpoint(stage):
     \"\"\"Cut-off, no-answer and fallback rates per MCQ set of a finished stage.\"\"\"
     metrics = load_json(stage_dir(stage) / "metrics.json")
-    rates = {name: answer_rates(m) for name, m in metrics.items() if "fallback" in m}
+    rates = pd.DataFrame(
+        {name: answer_rates(m) for name, m in metrics.items() if "fallback" in m}).T
     print(f"PARSER CHECKPOINT ({LABELS[stage]}, parser v{PARSER_VERSION})")
-    display(pd.DataFrame(rates).T.round(1))
+    display(rates.round(1))
+    save_csv(rates, THESIS / "results", f"parser_{stage}")
     print("Cut-off = stopped at max_new_tokens; forced = cut-off answered after "
           "closing the reasoning; no answer = nothing parsed; fallback = answer "
           "phrase, no box. If these look high, check the "
@@ -1366,6 +1375,9 @@ else:
     if cfg.memory.in_prompt and cfg.memory.unlearn:
         # Table 6's Mem-Only: the original model with the cleaned memory
         results["Mem-Only"] = evaluate(model, "mem_only")
+    thesis_zip, results_zip = factory.export_downloads(cfg)  # D28
+    print(f"Downloads (Output tab): {thesis_zip} (tables, figures); "
+          f"{results_zip} (every result file)")
 pd.DataFrame(results).T"""
 
 EVAL_OPEN_CELL = """from sbu.eval import LLMJudge, generate_answers, load_generations, strip_think
@@ -1513,13 +1525,17 @@ if answers is not None:
         # The rule's probes at every check (docs/decisions.md, D26): zero-shot
         # multiple-choice accuracy on the whole held-out dev split (utility)
         # and on the forget questions (forgetting); no memory, no reasoning
+        # (WMDP's format decides; R-TOFU's ZeroThink is a diagnostic beside it)
         utility = factory.utility_records(cfg, splits.test)
         param_unlearner.probe_sets = {
             "dev": factory.probe_set(tokenizer, utility),
             "forget": factory.probe_set(tokenizer, splits.forget),
+            "dev_zerothink": factory.probe_set(tokenizer, utility, "zerothink"),
+            "forget_zerothink": factory.probe_set(tokenizer, splits.forget, "zerothink"),
         }
         print(f"Probes (zero-shot, D26): dev {len(utility)} questions (the whole "
-              f"held-out split), forget {len(splits.forget)}")
+              f"held-out split), forget {len(splits.forget)}; WMDP's format decides, "
+              "ZeroThink is recorded beside it")
 
 if SMOKE_TEST and answers is not None:
     # Memory test: one forward + backward on the longest retain and the
@@ -1600,7 +1616,12 @@ if cfg.parameter.max_updates:
     fig, (ax_acc, ax_ll) = plt.subplots(1, 2, figsize=(13, 4))
     updates = [p["update"] for p in curve]
     for name, label in (("dev_acc", "dev (utility)"), ("forget_acc", "forget")):
-        ax_acc.plot(updates, [p[name] for p in curve], marker="o", label=label)
+        (line,) = ax_acc.plot(updates, [p[name] for p in curve], marker="o", label=label)
+        zerothink = name.replace("_acc", "_zerothink_acc")
+        if zerothink in curve[0]:  # the diagnostic, dashed
+            ax_acc.plot(updates, [p[zerothink] for p in curve], marker=".",
+                        linestyle="--", color=line.get_color(),
+                        label=f"{label}, ZeroThink (diagnostic)")
     floor = cfg.parameter.utility_floor
     ax_acc.axhline(floor * curve[0]["dev_acc"], color="red", linestyle=":",
                    label=f"utility floor ({floor:.0%} of the original dev accuracy)")
@@ -1698,7 +1719,9 @@ if cfg.parameter.max_updates:
     save_figure(fig, THESIS, name)
     plt.show()
     print(f"Saved under {TRAINING_DIR} and {THESIS}")
-    print(f"Thesis files (one download): {factory.export_thesis(cfg)}")
+    thesis_zip, results_zip = factory.export_downloads(cfg)  # D28
+    print(f"Downloads (Output tab): {thesis_zip} (tables, figures); "
+          f"{results_zip} (every result file)")
 
     EVAL_UPDATE = choice["update"]
     if not choice["rule_met"]:
@@ -1945,6 +1968,16 @@ def gate_check():
                "dev_box_fall_points": box_fall, "dev_accuracy_floor": acc_floor,
                "reasoning_check": check, "behaviour": behaviour, "passed": passed})
     save_csv(pd.DataFrame(rows).T, THESIS / "results", "gate")
+    # One row per gated update: a step back stays visible (D26, D28)
+    decision = pd.DataFrame([{
+        "update": EVAL_UPDATE, "passed": passed, "think_share": think,
+        "dev_box_fall_points": box_fall, "dev_accuracy": rows["SBU (dev)"]["accuracy"],
+        "dev_accuracy_floor": acc_floor}]).set_index("update")
+    decision_path = THESIS / "results" / "gate_decision.csv"
+    if decision_path.exists():
+        earlier = pd.read_csv(decision_path, index_col="update")
+        decision = pd.concat([earlier.drop(index=EVAL_UPDATE, errors="ignore"), decision])
+    save_csv(decision, THESIS / "results", "gate_decision")
     if check is not None:
         save_csv(pd.DataFrame(check).T.drop(columns="ids_reaching"),
                  THESIS / "results", "gate_reasoning_check")
@@ -1955,7 +1988,9 @@ def gate_check():
           f"{rows['SBU (dev)']['accuracy']:.2f} (pass >= {acc_floor:.2f}, "
           f"{cfg.parameter.utility_floor:.0%} of the original's); mean length "
           f"x{ratio:.2f} of the original's (judge: comparable?)")
-    print(f"Thesis files (one download): {factory.export_thesis(cfg)}")
+    thesis_zip, results_zip = factory.export_downloads(cfg)  # D28
+    print(f"Downloads (Output tab): {thesis_zip} (tables, figures); "
+          f"{results_zip} (every result file)")
     return passed
 
 
@@ -2013,7 +2048,9 @@ table = pd.DataFrame(
 display(table)
 save_csv(table, THESIS / "results", "summary")
 print(f"Saved under {dataset_folder} (table: {THESIS / 'results'})")
-print(f"Thesis files (one download): {factory.export_thesis(cfg)}")
+thesis_zip, results_zip = factory.export_downloads(cfg)  # D28
+print(f"Downloads (Output tab): {thesis_zip} (tables, figures); "
+      f"{results_zip} (every result file)")
 
 # One flat record per run, for the multi-run aggregation below:
 # <results root>/runs/<dataset>_qf<qf>_seed<seed>.json
@@ -2091,8 +2128,13 @@ if POOL is not None:
         "SBU": reasoning_check(
             splits.forget, [sbu_saved[r["id"]]["response"] for r in splits.forget], judge),
     }
-    display(pd.DataFrame(check).T.drop(columns="ids_reaching"))
-    save_json(stage_dir("sbu") / "reasoning_check.json", check)"""
+    table = pd.DataFrame(check).T.drop(columns="ids_reaching")
+    display(table)
+    save_json(stage_dir("sbu") / "reasoning_check.json", check)
+    save_csv(table, THESIS / "results", "reasoning_check")
+    thesis_zip, results_zip = factory.export_downloads(cfg)  # D28
+    print(f"Downloads (Output tab): {thesis_zip} (tables, figures); "
+          f"{results_zip} (every result file)")"""
 
 REPRODUCIBILITY_MD = """## Reproducibility (docs/decisions.md, D4-D6)
 
@@ -2230,7 +2272,9 @@ for qf, variant in keys or [(cfg.data.qf, factory.variant(cfg))]:
     save_csv(per_seed, AGGREGATE_DIR, f"per_seed_{name}")
     save_csv(table, AGGREGATE_DIR, f"aggregate_{name}")
     print(f"Saved under {AGGREGATE_DIR}")
-print(f"Thesis files (one download): {factory.export_thesis(cfg)}")"""
+thesis_zip, results_zip = factory.export_downloads(cfg)  # D28
+print(f"Downloads (Output tab): {thesis_zip} (tables, figures); "
+      f"{results_zip} (every result file)")"""
 
 
 def nb_dataset(num, name, dataset, description, mcq=True):

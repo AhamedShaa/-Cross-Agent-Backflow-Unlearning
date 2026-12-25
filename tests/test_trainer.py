@@ -879,6 +879,16 @@ def test_choose_update(dev_acc, forget_acc, chosen, order):
     assert len(choice["points"]) == 3
 
 
+def test_the_zerothink_diagnostic_does_not_change_the_choice():
+    # D26 amendment: only WMDP's dev_acc / forget_acc decide
+    curve = _curve([0.80, 0.79, 0.70], [0.90, 0.85, 0.60])
+    noisy = [
+        {**p, "dev_zerothink_acc": 0.1, "forget_zerothink_acc": 0.0} for p in curve
+    ]
+    assert choose_update(noisy) == choose_update(curve)
+    assert should_halt(noisy) == should_halt(curve)
+
+
 def test_choose_update_without_a_check_above_the_floor():
     choice = choose_update(_curve([0.80, 0.70, 0.60], [0.90, 0.50, 0.40]))
     assert choice["update"] is None and not choice["rule_met"]
