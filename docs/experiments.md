@@ -676,3 +676,18 @@ dev at every checkpoint.
   [D19](decisions.md#d19-run-8-is-not-selective-evaluate-run-6-on-three-seeds):
   `main` goes back to the answer-only target, and Run 6 (2e-5, update 10),
   the pre-registered rule's pick, gets the full evaluation on three seeds.
+
+## Stopping-rule sensitivity, Runs 5–8 (no new run)
+The pre-registered rule applied to the recorded dev curves at a +3%, +5%
+and +10% dev limit (`scripts/stopping_analysis.py`; the defence is
+[decisions.md, D22](decisions.md#d22-the-training-length-and-the-stopping-rule-the-defence)).
+- Table: [figures/stopping_sensitivity.csv](figures/stopping_sensitivity.csv).
+  At +5%, Run 6 at update 10 (0.0120 / 0.0074), as chosen.
+- Figure: [figures/tradeoff.png](figures/tradeoff.png) (also PDF). It shows
+  forget vs dev damage at every checkpoint: on the full answers every run
+  lies on the equal-damage line, and the forget box letter stays ≥ 98.4%
+  sure up to dev perplexity ×1.22 (Run 7, update 20).
+- At every limit, the chosen checkpoint leaves the forget box letter the top
+  letter at ≥ 0.990 confidence: the verdict (not selective) does not depend
+  on the 5%. The +10% picks are bounded by the recorded curves (every run
+  halted at +5%).

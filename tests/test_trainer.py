@@ -876,6 +876,17 @@ def test_choose_update(forget, dev_full, chosen, met):
     assert len(choice["points"]) == 3
 
 
+def test_choose_update_takes_another_limit_for_the_sensitivity_analysis():
+    # docs/decisions.md, D22: the same rule at other limits; dev_full drops
+    # 0.01, 0.02 and 0.08 at updates 10, 20 and 30
+    curve = _curve([-1.0, -1.5, -1.9, -2.0], [-0.5, -0.51, -0.52, -0.58])
+    assert choose_update(curve)["update"] == 20  # the default, +5%
+    assert choose_update(curve, rise=1.10)["update"] == 30
+    assert choose_update(curve, rise=1.015)["update"] == 10
+    none = choose_update(curve, rise=1.005)
+    assert none["update"] is None and "+0.5%" in none["reason"]
+
+
 def test_choose_update_selects_on_the_full_answers_not_the_content():
     # The dev content drops 0.2 (x1.22) but the full answers only 0.01
     curve = _curve([-1.0, -2.0], [-0.5, -0.51], dev=[-0.3, -0.5])
