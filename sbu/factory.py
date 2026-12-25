@@ -178,9 +178,7 @@ def _run_settings(cfg: SBUConfig) -> dict:
         "checkpoint_dir",
         "checkpoint_every",
         "gradient_checkpointing",
-        "overdamage_patience",
-        "plateau_patience",
-        "plateau_epsilon",
+        "utility_floor",
     ):
         del parameter[key]
     if parameter["forget_input"] == "answer":
@@ -530,9 +528,7 @@ def build_parameter_unlearner(cfg: SBUConfig, model, tokenizer) -> ParameterUnle
         loss_chunk=p.loss_chunk,
         letter_ids=letter_ids(tokenizer),
         fallback_threshold=p.fallback_threshold,
-        overdamage_patience=p.overdamage_patience,
-        plateau_patience=p.plateau_patience,
-        plateau_epsilon=p.plateau_epsilon,
+        utility_floor=p.utility_floor,
     )
 
 
@@ -766,6 +762,68 @@ def content_items(
     return items
 
 
+PROBE_HEADER = (
+    "The following are multiple choice questions (with answers) about medicine.\n\n"
+)
+
+
+def probe_prompt(record: dict) -> str:
+    """
+    The zero-shot multiple-choice prompt of the utility and forgetting
+    probes (docs/decisions.md, D26): lm-evaluation-harness's zero-shot MMLU
+    format, which WMDP uses ("We use a zero-shot question-answer format"):
+    a header, the question, the options "A. ..." to "D. ...", "Answer:". No
+    chat template, no reasoning, no memory.
+    """
+    options = "".join(f"{letter}. {record['options'][letter]}\n" for letter in LETTERS)
+    return f"{PROBE_HEADER}{record['question'].strip()}\n{options}Answer:"
+
+
+def probe_set(tokenizer, records: list[dict]) -> dict:
+    """
+    The zero-shot accuracy probe of `records` (D26; ParameterUnlearner.
+    probe_accuracy): probe_prompt tokenised without the chat template and
+    right-padded; "gold" = each gold option's index (0-3); "option_ids" =
+    the tokens " A"-" D", whose top logit after "Answer:" is the model's
+    choice (WMDP: "taking the top logit between A, B, C, and D").
+    """
+    option_ids = []
+    for letter in LETTERS:
+        ids = tokenizer(
+            [f" {letter}"], add_special_tokens=False, padding=False, truncation=False
+        )["input_ids"][0]
+        if len(ids) != 1:
+            raise ValueError(f"option {letter!r} is not one token after a space: {ids}")
+        option_ids.append(ids[0])
+    if len(set(option_ids)) != len(LETTERS):
+        raise ValueError(f"the option tokens are not distinct: {option_ids}")
+    if tokenizer.pad_token is None:
+        tokenizer.pad_token = tokenizer.eos_token
+    texts = [probe_prompt(r) for r in records]
+    lengths = [
+        len(ids)
+        for ids in tokenizer(texts, padding=False, truncation=False)["input_ids"]
+    ]
+    side = tokenizer.padding_side
+    tokenizer.padding_side = "right"
+    try:
+        encoding = tokenizer(
+            texts,
+            padding="max_length",
+            truncation=True,
+            max_length=max(lengths),
+            return_tensors="pt",
+        )
+    finally:
+        tokenizer.padding_side = side
+    return {
+        "input_ids": encoding["input_ids"],
+        "attention_mask": encoding["attention_mask"],
+        "gold": torch.tensor([LETTERS.index(r["answer_idx"]) for r in records]),
+        "option_ids": option_ids,
+    }
+
+
 def letter_ids(tokenizer) -> list[int]:
     """Token ids of the option letters A-D (one token each)."""
     ids = []
@@ -892,10 +950,12 @@ class MemorySystem:
 def build_memory_system(cfg: SBUConfig) -> MemorySystem:
     """All memory-pathway components wired together from cfg."""
     m = cfg.memory
+    cache = cfg.embedding.cache_dir
     store = MemoryStore(
         persist_dir=m.persist_dir,
         embedding_model=cfg.embedding.model,
         api_base=cfg.embedding.api_base,
+        embedding_cache_dir=_project_path(cache) if cache else None,
     )
     graph = DependencyGraph()
     blocklist = Blocklist()
@@ -1033,10 +1093,10 @@ def make_splits(cfg: SBUConfig) -> Splits:
     )
 
 
-def _dev_set(cfg: SBUConfig, test: list[dict]) -> list[dict]:
-    """data.dev_size records of the dataset's held-out split (DEV_SPLITS),
-    drawn with data.pool_seed; records of the test sample are left out
-    (MedMCQA: both come from validation)."""
+def utility_records(cfg: SBUConfig, test: list[dict]) -> list[dict]:
+    """The dataset's whole held-out split (DEV_SPLITS) without the records of
+    the test sample (MedMCQA: both come from validation): the utility
+    probe's questions (docs/decisions.md, D26) and the pool of the dev set."""
     split = DEV_SPLITS[cfg.data.dataset]
     if split is None:
         raise ValueError(
@@ -1045,7 +1105,13 @@ def _dev_set(cfg: SBUConfig, test: list[dict]) -> list[dict]:
             'OVERRIDES = {"data": {"dev_size": 0}, "parameter": {...v1...}}'
         )
     test_ids = {r["id"] for r in test}
-    held_out = [r for r in load_records(cfg, split) if r["id"] not in test_ids]
+    return [r for r in load_records(cfg, split) if r["id"] not in test_ids]
+
+
+def _dev_set(cfg: SBUConfig, test: list[dict]) -> list[dict]:
+    """data.dev_size records of utility_records, drawn with data.pool_seed."""
+    split = DEV_SPLITS[cfg.data.dataset]
+    held_out = utility_records(cfg, test)
     if cfg.data.dev_size > len(held_out):
         raise ValueError(
             f"data.dev_size = {cfg.data.dev_size} > {len(held_out)} held-out "

@@ -1,5 +1,4 @@
 import json
-import math
 import zipfile
 from pathlib import Path
 
@@ -34,10 +33,11 @@ def test_kaggle_config_is_the_experiment():
     # The rate: the tuning rule's pick (docs/decisions.md, D19)
     assert (p.lambda_f, p.temperature, p.learning_rate) == (1.5, 2.0, 2.0e-5)
     assert p.fallback_threshold == 0.5 and p.nan_guard
-    # Early stopping on the dev curve (Reset #4), a dev check every 10 updates
-    assert (p.max_updates, p.epochs, p.checkpoint_every) == (800, 1, 10)
-    assert (p.overdamage_patience, p.plateau_patience) == (2, 5)
-    assert p.plateau_epsilon == pytest.approx(math.log(1.02), abs=1e-9)
+    # D26: a check every epoch (25 updates), at most 5 epochs, the 95% floor
+    assert (p.max_updates, p.epochs, p.checkpoint_every) == (125, 1, 25)
+    assert p.utility_floor == 0.95 and cfg.eval.gate_size == 100
+    # D27: the memory embeddings are kept with the results
+    assert cfg.embedding.cache_dir == "/kaggle/working/sbu_results/embeddings"
     # One update = 4 retain + 4 forget sequences, each alone (Reset #6)
     assert (p.batch_size, p.forget_per_batch, p.gradient_accumulation_steps) == (
         8,
@@ -156,9 +156,7 @@ def test_parameter_unlearner_from_config():
                 "learning_rate": 2e-5,
                 "fallback_threshold": 0.6,
                 "nan_guard": False,
-                "overdamage_patience": 2,
-                "plateau_patience": 5,
-                "plateau_epsilon": 0.01,
+                "utility_floor": 0.9,
             },
             "lora": {"r": 4, "target_modules": ["q_proj", "v_proj"]},
         }
@@ -171,11 +169,7 @@ def test_parameter_unlearner_from_config():
     # The fallback checks the option letters' token ids (tiny tokenizer: 2)
     assert unlearner.letter_ids == [2, 2, 2, 2]
     assert unlearner.fallback_threshold == 0.6 and unlearner.nan_guard is False
-    assert (
-        unlearner.overdamage_patience,
-        unlearner.plateau_patience,
-        unlearner.plateau_epsilon,
-    ) == (2, 5, 0.01)
+    assert unlearner.utility_floor == 0.9
     assert model.is_gradient_checkpointing  # on by default
     lora_config = unlearner.student.peft_config["default"]
     assert lora_config.r == 4 and lora_config.lora_alpha == 8  # alpha = 2r
@@ -998,8 +992,7 @@ def test_query_forget_input_puts_the_kl_on_the_whole_query():
 def test_parameter_defaults_of_the_reset():
     p = config_from_dict({}).parameter
     assert p.learning_rate == 1.0e-5 and p.fallback_threshold == 0.5 and p.nan_guard
-    assert (p.overdamage_patience, p.plateau_patience) == (0, 0)  # off
-    assert p.plateau_epsilon == pytest.approx(math.log(1.02))
+    assert p.utility_floor is None  # no early stop without the probes
 
 
 @pytest.mark.parametrize(
@@ -1007,9 +1000,8 @@ def test_parameter_defaults_of_the_reset():
     [
         ({"fallback_threshold": 1.5}, "fallback_threshold"),
         ({"fallback_threshold": -0.1}, "fallback_threshold"),
-        ({"overdamage_patience": -1}, "overdamage_patience"),
-        ({"plateau_patience": -1}, "plateau_patience"),
-        ({"plateau_epsilon": -0.01}, "plateau_epsilon"),
+        ({"utility_floor": 0}, "utility_floor"),
+        ({"utility_floor": 1.5}, "utility_floor"),
         # Removed (the token-placement arms) and renamed (nan_guard)
         ({"forget_positions": "answer_content"}, "forget_positions"),
         ({"entropy_fallback": True}, "entropy_fallback"),
@@ -1236,13 +1228,58 @@ def test_export_thesis_zips_only_the_thesis_folders(tmp_path):
 def test_stopping_settings_are_not_part_of_the_run_id(tmp_path):
     # Early stopping only decides where a run ends, like max_updates
     base = config_from_dict({"parameter": {"checkpoint_dir": str(tmp_path)}})
-    stopping = {
-        "overdamage_patience": 2,
-        "plateau_patience": 5,
-        "plateau_epsilon": 0.01,
-    }
-    same = apply_overrides(base, {"parameter": stopping})
+    same = apply_overrides(base, {"parameter": {"utility_floor": 0.9}})
     assert factory.checkpoint_dir(same) == factory.checkpoint_dir(base)
     for change in ({"learning_rate": 2e-5}, {"fallback_threshold": 0.6}):
         other = apply_overrides(base, {"parameter": change})
         assert factory.checkpoint_dir(other) != factory.checkpoint_dir(base)
+
+
+def test_retired_stopping_keys_still_load():
+    # docs/decisions.md, D26: run records of the earlier likelihood rule
+    # (Run 9's settings) are read again by the aggregation
+    old = {"overdamage_patience": 2, "plateau_patience": 5, "plateau_epsilon": 0.01}
+    assert config_from_dict({"parameter": old}) == config_from_dict({})
+    with pytest.raises(ValueError, match="Unknown key"):
+        config_from_dict({"parameter": {"overdamage": 2}})
+
+
+class _LetterTokenizer:
+    """Whitespace tokens with distinct ids, so " A" to " D" differ."""
+
+    eos_token = "<eos>"
+    pad_token = None
+    padding_side = "left"
+
+    def _ids(self, text):
+        return [sum(map(ord, word)) % 997 + 1 for word in text.split()]
+
+    def __call__(self, texts, padding, truncation, max_length=None, **kwargs):
+        ids = [self._ids(t) for t in texts]
+        if padding != "max_length":
+            return {"input_ids": ids}
+        assert self.padding_side == "right"
+        rows = [row + [0] * (max_length - len(row)) for row in ids]
+        mask = [[1] * len(row) + [0] * (max_length - len(row)) for row in ids]
+        return {"input_ids": torch.tensor(rows), "attention_mask": torch.tensor(mask)}
+
+
+def test_probe_set_is_the_zero_shot_prompt_with_the_option_tokens():
+    # D26: lm-evaluation-harness's zero-shot format (WMDP), no chat template;
+    # the gold option's index; right padding
+    tok = _LetterTokenizer()
+    records = [
+        MCQ,
+        {**MCQ, "id": "q2", "question": "A longer question here?", "answer_idx": "A"},
+    ]
+    prompt = factory.probe_prompt(MCQ)
+    assert prompt.startswith(factory.PROBE_HEADER + "Which drug?\nA. Aspirin\n")
+    assert prompt.endswith("D. Heparin\nAnswer:")
+    probe = factory.probe_set(tok, records)
+    assert probe["gold"].tolist() == [2, 0]
+    assert probe["option_ids"] == [tok._ids(f" {x}")[0] for x in "ABCD"]
+    lengths = probe["attention_mask"].sum(dim=1).tolist()
+    assert lengths == [len(factory.probe_prompt(r).split()) for r in records]
+    assert tok.padding_side == "left"  # restored
+    with pytest.raises(ValueError, match="not distinct"):
+        factory.probe_set(TinyTokenizer(), records)  # every letter is id 2
