@@ -1,0 +1,3 @@
+,Forget Acc (%),Forget Strict Acc (%),Test Acc (%),Test Strict Acc (%),Gen Acc (%),Gen Strict Acc (%),No answer (forget/test/gen),Fallback (forget/test/gen),Forced (forget/test/gen),MIA AUC,MIA Score
+Original (original),93.0,86.0,89.5,75.5,66.5,62.5,0/0/0,0/0/0,15/44/28,0.4928,0.9856
+SBU (sbu_medqa_98c43d5619_u10),93.0,84.0,86.5,74.5,65.5,60.0,0/0/0,0/0/0,15/41/30,0.49305,0.9861
