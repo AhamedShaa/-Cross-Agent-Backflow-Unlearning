@@ -11,8 +11,10 @@ tiny model (trl-internal-testing/tiny-Qwen2ForCausalLM-2.5).
 
 A tiny random model never writes a complete answer, so one injected cell
 (after the model is loaded) writes complete fake pool answers; everything else runs
-for real. Two more checks:
+for real. Three more checks:
 - the pool cell's own generation, on a fresh pool (03 up to that cell);
+- 03 in full with the paper's literal forget input, the KL on the forget
+  query (OVERRIDES forget_input "query"; docs/decisions.md, D24);
 - notebook 05 (MedReason) stops in the splits cell: v2 needs a held-out
   dev split, which MedReason does not have.
 
@@ -41,6 +43,8 @@ POOL_CELL_START = (
     "import time\n\nfrom sbu.eval import generate_answers, load_generations"
 )
 SPLITS_CELL_START = "splits = factory.make_splits(cfg)"
+NO_OVERRIDES = "\nOVERRIDES = {}\n"  # the config cell's default line
+QUERY_OVERRIDES = '\nOVERRIDES = {"parameter": {"forget_input": "query"}}\n'
 
 FAKE_POOL_CELL = """# smoke_notebooks.py: complete fake pool answers (a tiny model never
 # writes one), so the v2 training path has retain targets
@@ -123,7 +127,17 @@ def main() -> int:
     nb.cells = nb.cells[: _cell_index(nb, POOL_CELL_START) + 1]
     results.append(_run(name, nb, "pool"))
 
-    # 3. MedReason stops in the splits cell with its message (needs its data)
+    # 3. Notebook 03 in full with the forget input "query" (D24): new run
+    # ids, the KL on the whole forget query, no entropy fallback
+    name = "03_medqa_experiments.ipynb"
+    nb = nbformat.read(NOTEBOOKS / name, as_version=4)
+    config = next(c for c in nb.cells if NO_OVERRIDES in c.source)
+    config.source = config.source.replace(NO_OVERRIDES, QUERY_OVERRIDES, 1)
+    model_at = _cell_index(nb, "# Re-run safe: free a model")
+    nb.cells.insert(model_at + 1, nbformat.v4.new_code_cell(FAKE_POOL_CELL))
+    results.append(_run(name, nb, "query"))
+
+    # 4. MedReason stops in the splits cell with its message (needs its data)
     name = "05_medreason_experiments.ipynb"
     if (ROOT / "data" / "medreason").exists():
         nb = nbformat.read(NOTEBOOKS / name, as_version=4)

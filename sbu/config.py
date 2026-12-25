@@ -46,6 +46,8 @@ REFERENCE_MODES = ("random", "uniform")
 # Retain targets: "short" = "The answer is X. text \boxed{X}" (v1, run 1);
 # "reasoning" = the original model's own complete answer from the pool (v2)
 RETAIN_TARGETS = ("short", "reasoning")
+# What the forget loss reads (docs/decisions.md, D24)
+FORGET_INPUTS = ("answer", "query")
 BNB_QUANT_TYPES = ("nf4", "fp4")
 # Attention + MLP projections of Qwen2/Qwen3 (and most Llama-style models)
 LORA_TARGET_MODULES = (
@@ -123,6 +125,11 @@ class ParameterConfig:
     plateau_patience: int = 0
     plateau_epsilon: float = math.log(1.02)
     retain_targets: str = "short"
+    # What the forget loss reads (docs/decisions.md, D24): "answer" = the
+    # original model's answer, the loss on its answer content (Reset #1);
+    # "query" = the forget query alone, the KL on all its positions (Eq. 3
+    # as written; the entropy fallback cannot fire: no answer letter)
+    forget_input: str = "answer"
     batch_size: int = 2  # sequences per optimizer batch (sampler)
     # Sequences per forward pass within a batch; None = the whole batch. With
     # 1, each sequence runs alone and the logits and losses are computed in
@@ -294,6 +301,8 @@ class SBUConfig:
             errors.append("eval.top_p must be in (0, 1]")
         if self.parameter.retain_targets not in RETAIN_TARGETS:
             errors.append(f"parameter.retain_targets must be one of {RETAIN_TARGETS}")
+        if self.parameter.forget_input not in FORGET_INPUTS:
+            errors.append(f"parameter.forget_input must be one of {FORGET_INPUTS}")
         if not 0 <= self.parameter.fallback_threshold <= 1:
             errors.append("parameter.fallback_threshold must be in [0, 1]")
         for name in ("overdamage_patience", "plateau_patience"):

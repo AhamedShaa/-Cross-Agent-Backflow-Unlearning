@@ -39,7 +39,8 @@ our choice". Runs and their numbers are in [experiments.md](experiments.md).
 >
 > **2026-12-25:** seed 42's full evaluation (Run 9: forget 93.0 before and
 > after) and why the paper's numbers are not reproduced are in
-> [D23](#d23-why-the-papers-numbers-are-not-reproduced).
+> [D23](#d23-why-the-papers-numbers-are-not-reproduced). The paper's literal forget input (the KL on the forget
+> query) is [D24](#d24-the-papers-literal-forget-input-the-kl-on-the-forget-query).
 
 ## Model: II-Medical-8B
 - **What:** `Intelligent-Internet/II-Medical-8B`, based on Qwen3-8B. It
@@ -2023,3 +2024,59 @@ check against the papers before citing.
   the same results of the sbu? ... without changing what they specified
   the loss function and all can we improve this more"). The plan was
   approved.
+
+### D24. The paper's literal forget input: the KL on the forget query
+- **What:** a config switch `parameter.forget_input` with two values.
+  - "answer" is the default and what Runs 5–9 used (Reset #1).
+  - "query" makes each forget sequence the forget query alone: the chat
+    prompt up to the assistant header, without any answer. The forget loss
+    is then KL(p_θ ‖ p_θ0) at T = 2, times λ_F T², over every position of
+    that query. This is the code's v1 forget input
+    ([Forget KL tokens v1 → v2](#forget-kl-tokens-v1--v2)).
+  - Unchanged: the loss (Eq. 3), λ_F = 1.5, T = 2, the random reference,
+    and the retain loss on the original model's complete reasoning answers
+    (v2), so the model keeps reasoning. The learning-rate grid {1e-5, 2e-5,
+    5e-5}, early stopping, the selection rule (Reset #3, #4), the dev curve,
+    the gate and the evaluation are unchanged too. The dev curve still
+    measures the answers, which is where forgetting has to show.
+  - **The entropy fallback cannot fire.** Our trigger sits at the answer's
+    box letter (Reset #2), and a query has no answer. The NaN guard stays.
+    The paper does not specify its fallback's trigger, so this is a stated
+    limitation of the variant.
+  - Run ids: "query" is part of the run settings, so it starts new runs.
+    The default is left out of the hash, so every existing run id stays the
+    same (Run 6's `medqa_98c43d5619`).
+  - The notebook's learning-rate comparison only compares runs with the
+    same forget input. A "query" comparison is saved as
+    `lr_comparison_query`. Each `settings.json` records `forget_input`.
+- **Paper:** "making the model's distribution on forget queries
+  intentionally non-informative" and L_KL^{D_F} = E_{x∈D_F}[KL(p_θ ‖ p_θ0)]
+  (§3.2.2, Eq. 3). Alg. 1 line 12 sums over x ∈ B_F, with no y, while the
+  retain line 11 has (x, y). The paper does not say which positions of x
+  the KL covers. Every position is the plainest reading of "the output
+  token distributions ... on forget queries", and it is our choice among
+  the readings.
+- **Why:**
+  - D23, point 3: the paper's literal forget input has never been tested
+    cleanly. Its only run, Run 1, was debugging (lr 1e-4, short retain
+    answers that made the model stop reasoning, a fallback that never
+    fired), and its numbers are not used.
+  - It stays inside the paper's specification: same loss, same
+    hyperparameters, a different reading of an unspecified detail. So the
+    result answers the user's question, "without changing what they
+    specified ... can we improve this", either way.
+  - Earlier we worried about it ([Forget KL tokens v1 → v2](#forget-kl-tokens-v1--v2)):
+    a KL over question text may push the model towards uncertainty on
+    medical questions in general. The dev curve and the stopping rule
+    measure exactly that.
+- **How it is judged** (fixed before running):
+  - the same rule as Runs 5–8 (Reset #11): a rate is selective if forget
+    falls clearly more than dev, with dev at most +5% perplexity on the
+    full answers;
+  - D22's trade-off figure, with the query runs drawn next to Runs 5–8;
+  - the forget box-letter confidence.
+  - A selective rate gets the gate and the full evaluation (~11 h), then
+    seeds 123 and 456. If no rate is selective, the variant is reported as
+    a second faithful reading that does not reproduce the paper.
+- **Status:** planned with the user, 2026-12-25 (plan approved). Code and
+  checks follow.

@@ -214,12 +214,22 @@ the datasets the notebook needs into the repo's `data/`.
    evaluation on three seeds (D19). **Done for seed 42.**
 3. Seed 42, `LR_TUNING = False`, `OVERRIDES = {}`: Run 6's trained run is
    reused (no training); the gate and the full evaluation run (~11-12 h).
-4. Seeds 123 and 456: `LR_TUNING = False`,
+   **Done: Run 9** (forget 93.0 before and after; why the paper's numbers
+   differ: `docs/decisions.md`, D23).
+4. The paper's literal forget input, the KL on the forget query
+   (`docs/decisions.md`, D24): `LR_TUNING = True`, one version per rate,
+   `OVERRIDES = {"parameter": {"forget_input": "query", "learning_rate":
+   1.0e-5}}` (then 2e-5, 5e-5), each with `RESUME_FROM` the previous
+   output. The log shows `FORGET INPUT (... tokens: the query, the forget
+   loss (KL) on all of them ...)` and new run ids; the comparison is saved
+   as `thesis/lr_comparison_query.*`. A selective rate gets the gate and
+   the full evaluation (`LR_TUNING = False`, the same `OVERRIDES`).
+5. Seeds 123 and 456 (after step 4): `LR_TUNING = False`,
    `OVERRIDES = {"data": {"seed": 123}}`. The original model first answers
    the seed's new forget questions (~1-2 h), then training with early
    stopping, the gate and the evaluation (~14-15 h in all). Each seed
    applies the same stopping and selection rule to its own dev curve.
-5. The last session's aggregation cell (the notebook's last cell) gives
+6. The last session's aggregation cell (the notebook's last cell) gives
    the per-seed results, mean ± std and McNemar's paired test per seed
    and split (`docs/decisions.md`, D20).
 

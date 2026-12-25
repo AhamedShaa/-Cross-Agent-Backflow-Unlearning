@@ -958,6 +958,38 @@ def test_answer_only_masking_reaches_the_training_batch():
     )
 
 
+def test_query_forget_input_puts_the_kl_on_the_whole_query():
+    # docs/decisions.md, D24: the forget sequence is the forget query alone
+    # (the paper's Eq. 3 as written), the KL on all its positions, no box for
+    # the fallback. The retain set keeps its reasoning answers, and a forget
+    # answer without answer content does not matter (the loss never reads it)
+    tok = TinyTokenizer()
+    cfg = config_from_dict(
+        {
+            "data": {"qf": 1},
+            "parameter": {
+                "retain_targets": "reasoning",
+                "batch_size": 2,
+                "forget_per_batch": 1,
+                "max_length": 256,
+                "forget_input": "query",
+            },
+        }
+    )
+    answers = {
+        "q1": {"response": " <think> so </think> no letter here", "cut_off": False},
+        "r1": {"response": POOL_ANSWER, "cut_off": False},
+    }
+    loader = factory.build_dataloader(cfg, tok, [{**MCQ, "id": "r1"}], [MCQ], answers)
+    ds = loader.dataset
+    query = chat_prompt(tok, factory.user_prompt(MCQ))
+    assert int(ds.forget_mask[0].sum()) == len(query.split())  # no answer
+    assert torch.equal(ds.forget_loss_mask[0], ds.forget_mask[0])  # all of it
+    assert int(ds.forget_box_mask.sum()) == 0
+    answer_words = len(POOL_ANSWER.split())
+    assert int((ds.retain_labels[0] != -100).sum()) >= answer_words  # reasoning
+
+
 def test_parameter_defaults_of_the_reset():
     p = config_from_dict({}).parameter
     assert p.learning_rate == 1.0e-5 and p.fallback_threshold == 0.5 and p.nan_guard
@@ -996,6 +1028,21 @@ def test_the_experiment_config_reuses_run_6s_trained_run():
     # (2e-5, forget-loss version 2); a training-relevant change would train
     # it again
     assert factory.run_id(load_config(KAGGLE)) == "medqa_98c43d5619"
+
+
+def test_the_query_forget_input_starts_new_runs_and_keeps_old_ids():
+    # docs/decisions.md, D24: the default ("answer") is left out of the run
+    # settings, so every earlier run keeps its id; "query" trains new runs
+    cfg = load_config(KAGGLE)
+    assert cfg.parameter.forget_input == "answer"
+    query = apply_overrides(cfg, {"parameter": {"forget_input": "query"}})
+    assert factory.run_id(query) != factory.run_id(cfg)
+
+
+def test_forget_input_must_be_answer_or_query():
+    assert config_from_dict({}).parameter.forget_input == "answer"
+    with pytest.raises(ValueError, match="forget_input"):
+        config_from_dict({"parameter": {"forget_input": "reasoning"}})
 
 
 def test_a_run_records_settings_find_its_results_folders():

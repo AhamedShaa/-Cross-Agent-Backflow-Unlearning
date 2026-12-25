@@ -39,6 +39,10 @@ parameter:
   plateau_patience: 5
   plateau_epsilon: 0.0198026273  # ln 1.02
   retain_targets: "reasoning"  # complete pool answers (v1: "short")
+  # "answer": the forget loss on the original model's answer (below);
+  # "query": the KL on the forget query alone, the paper's Eq. 3 as written
+  # (docs/decisions.md, D24; per run: OVERRIDES)
+  forget_input: "answer"
   # The forget loss covers the answer content only (Reset #1): the \boxed{}
   # letter, the chosen option's text and "(X)" after </think>. At the box
   # letter, the entropy over A-D replaces the KL when the top option's

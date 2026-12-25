@@ -178,6 +178,10 @@ def _run_settings(cfg: SBUConfig) -> dict:
         "plateau_epsilon",
     ):
         del parameter[key]
+    if parameter["forget_input"] == "answer":
+        # The default, from before the switch existed (D24): left out so
+        # every earlier run keeps its id
+        del parameter["forget_input"]
     return {
         "model": cfg.model.name,
         "max_length": cfg.model.max_length,
@@ -664,7 +668,9 @@ def build_dataloader(
     fallback. retain_targets "reasoning" trains the retain set on its
     complete answers (complete_answer; the others are left out), "short" on
     target_answer (v1). Without answers (v1, notebooks 05 and 08): forget =
-    the prompt, retain = target_answer. With parameter.max_updates, one
+    the prompt, retain = target_answer. parameter.forget_input "query"
+    (docs/decisions.md, D24) uses that prompt-only forget input with any
+    retain target: the KL on the forget query, the paper's Eq. 3 as written. With parameter.max_updates, one
     epoch is exactly max_updates x gradient_accumulation_steps batches.
     """
     if cfg.parameter.retain_targets == "reasoning":
@@ -676,8 +682,8 @@ def build_dataloader(
         retain_items = [
             {"prompt": user_prompt(r), "answer": target_answer(r)} for r in retain
         ]
-    if answers is None:
-        # v1: the chat prompt only, the KL on all its positions
+    if answers is None or cfg.parameter.forget_input == "query":
+        # v1 / D24: the chat prompt only, the KL on all its positions
         forget_items = [{"prompt": user_prompt(r)} for r in forget]
     else:
         forget_items = content_items(forget, answers)

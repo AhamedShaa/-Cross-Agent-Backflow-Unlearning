@@ -688,6 +688,8 @@ LR_TUNING = True
 # the file (typos raise), applied last, and saved with the results. E.g.
 # OVERRIDES = {"data": {"seed": 123}}
 # OVERRIDES = {"eval": {"max_new_tokens": 4096, "batch_size": 4}}
+# The paper's literal forget input, the KL on the forget query (D24), per rate:
+# OVERRIDES = {"parameter": {"forget_input": "query", "learning_rate": 1.0e-5}}
 OVERRIDES = {}
 
 cfg = load_config(CONFIG_PATH)
@@ -1011,8 +1013,9 @@ def show_training_inputs(dataset):
 
     forget_ids = real_ids(forget_item)
     covered = forget_item["loss_mask"][forget_item["attention_mask"] == 1].bool()
-    if covered.all():  # v1: the KL covers the whole prompt
-        print(f"FORGET INPUT ({len(forget_ids)} tokens; must end at the assistant header)")
+    if covered.all():  # v1 / forget_input "query" (D24): the KL covers the whole prompt
+        print(f"FORGET INPUT ({len(forget_ids)} tokens: the query, the forget loss (KL) "
+              "on all of them; must end at the assistant header)")
         print(tokenizer.decode(forget_ids, skip_special_tokens=False))
     else:  # v2: prompt + the original model's answer; the forget loss covers
         # the answer content only (box letter, option text, "(X)"), not the
@@ -1461,6 +1464,7 @@ if cfg.parameter.max_updates:
         "chosen_update": choice["update"], "rule_met": choice["rule_met"],
         "reason": choice["reason"], **halt, "smoke_test": SMOKE_TEST,
         "forget_loss_version": FORGET_LOSS_VERSION,
+        "forget_input": cfg.parameter.forget_input,
     })
 
     # Dev curve: drops from update 0 (forget should rise clearly above dev)
@@ -1515,6 +1519,8 @@ if cfg.parameter.max_updates:
         if info.get("forget_loss_version") != FORGET_LOSS_VERSION:
             left_out.append(folder.name)  # an older forget loss: invalid (D13)
             continue
+        if info.get("forget_input", "answer") != cfg.parameter.forget_input:
+            continue  # the other forget input is compared on its own (D24)
         run_curve = pd.read_csv(folder / "dev_curve.csv")
         forget_drop = run_curve["forget"].iloc[0] - run_curve["forget"]
         dev_drop = run_curve["dev_full"].iloc[0] - run_curve["dev_full"]
@@ -1548,8 +1554,11 @@ if cfg.parameter.max_updates:
               f"{FORGET_LOSS_VERSION}; docs/decisions.md, D13): {', '.join(left_out)}")
     comparison = pd.DataFrame(comparison).set_index("learning_rate").sort_index()
     display(comparison)
-    save_csv(comparison, THESIS, "lr_comparison")
-    save_figure(fig, THESIS, "lr_comparison")
+    # One comparison per forget input (D24): "answer" keeps the old name
+    name = "lr_comparison" + (
+        "" if cfg.parameter.forget_input == "answer" else f"_{cfg.parameter.forget_input}")
+    save_csv(comparison, THESIS, name)
+    save_figure(fig, THESIS, name)
     plt.show()
     print(f"Saved under {TRAINING_DIR} and {THESIS}")
     print(f"Thesis files (one download): {factory.export_thesis(cfg)}")
