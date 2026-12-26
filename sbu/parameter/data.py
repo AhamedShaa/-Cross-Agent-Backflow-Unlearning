@@ -28,10 +28,19 @@ Paper reference: Section 3.2.2
    with a factor flag."
 """
 
+import logging
 import math
 
 import torch
 from torch.utils.data import DataLoader, Dataset, Sampler
+
+logger = logging.getLogger(__name__)
+
+# What happens to a text longer than max_length (docs/decisions.md, D29):
+# "cut" loses its start silently (left truncation), "raise" stops with the
+# count and the longest (training texts), "warn" cuts and logs them (the
+# dev curve's diagnostic texts)
+LONG_TEXTS = ("cut", "raise", "warn")
 
 
 def format_qa_text(question: str, answer: str) -> str:
@@ -138,6 +147,7 @@ def prepare_data(
     retain: list[dict],
     forget: list[dict],
     max_length: int = 512,
+    long_texts: str = "cut",
 ) -> UnlearningDataset:
     """
     Tokenize retain and forget samples (chat template) into an
@@ -157,6 +167,8 @@ def prepare_data(
                     (encode_answers).
         max_length: max tokens. Longer samples lose their START (left
                     truncation), so a retain answer is never cut off.
+        long_texts: "cut" (that), "raise" or "warn" (LONG_TEXTS; D29),
+                    for the retain and the forget samples.
 
     Returns:
         UnlearningDataset ready for DataLoader
@@ -173,6 +185,7 @@ def prepare_data(
         # len(full) - len(prompt) tokens.
         full_texts = [chat_example(tokenizer, r["prompt"], r["answer"]) for r in retain]
         prompt_texts = [chat_prompt(tokenizer, r["prompt"]) for r in retain]
+        _long_texts(tokenizer, full_texts, max_length, long_texts, "retain")
         retain_enc = tokenizer(
             full_texts,
             padding="max_length",
@@ -193,10 +206,44 @@ def prepare_data(
     finally:
         tokenizer.padding_side, tokenizer.truncation_side = sides
 
-    return UnlearningDataset(retain_enc, encode_answers(tokenizer, forget, max_length))
+    forget_enc = encode_answers(tokenizer, forget, max_length, long_texts, "forget")
+    return UnlearningDataset(retain_enc, forget_enc)
 
 
-def encode_answers(tokenizer, items: list[dict], max_length: int = 512) -> dict:
+def _long_texts(
+    tokenizer, texts: list[str], max_length: int, mode: str, what: str
+) -> None:
+    """Texts longer than max_length lose their start (left truncation):
+    silently ("cut"), not at all ("raise"), or logged ("warn"); D29."""
+    if mode not in LONG_TEXTS:
+        raise ValueError(f"long_texts must be one of {LONG_TEXTS}, not {mode!r}")
+    if mode == "cut":
+        return
+    lengths = [
+        len(ids)
+        for ids in tokenizer(texts, padding=False, truncation=False)["input_ids"]
+    ]
+    over = [n for n in lengths if n > max_length]
+    if not over:
+        return
+    message = (
+        f"{len(over)} of {len(texts)} {what} texts are longer than max_length "
+        f"{max_length} tokens (longest {max(over)})"
+    )
+    if mode == "raise":
+        raise ValueError(
+            f"{message}: raise parameter.max_length (docs/decisions.md, D29)"
+        )
+    logger.warning("%s: their start is cut (docs/decisions.md, D29)", message)
+
+
+def encode_answers(
+    tokenizer,
+    items: list[dict],
+    max_length: int = 512,
+    long_texts: str = "cut",
+    what: str = "forget",
+) -> dict:
     """
     The forget encoding: chat prompt (user turn + assistant header), plus
     the answer when every item has one ({"prompt", "answer"}), with no end
@@ -211,7 +258,9 @@ def encode_answers(tokenizer, items: list[dict], max_length: int = 512) -> dict:
     {"prompt", "kl_text"} (the query after retrieved memories): the KL
     covers the positions from kl_text's first token on, not the memories;
     {"text"} (a stored memory): the text as it is, without the chat
-    template, the KL on all of it.
+    template, the KL on all of it. long_texts: what happens to a text
+    longer than max_length (LONG_TEXTS; D29); `what` names the texts in
+    that message.
     """
     if any("answer" in i for i in items) and not all("answer" in i for i in items):
         raise ValueError("give an answer for every forget sample or for none")
@@ -229,6 +278,7 @@ def encode_answers(tokenizer, items: list[dict], max_length: int = 512) -> dict:
             texts = [
                 p + i.get("answer", "") for p, i in zip(prompts, items, strict=True)
             ]
+        _long_texts(tokenizer, texts, max_length, long_texts, what)
         encoding = tokenizer(
             texts,
             padding="max_length",

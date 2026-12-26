@@ -6,6 +6,7 @@ import torch
 from sbu.parameter.data import (
     MixedBatchSampler,
     create_dataloader,
+    encode_answers,
     prepare_data,
     split_batch,
 )
@@ -257,3 +258,27 @@ def test_fixed_number_of_batches_cycles_the_retain_set():
     again = MixedBatchSampler(5, 3, 8, 4, num_batches=6)
     again.set_epoch(0)
     assert list(again) == batches  # reproducible, so a run resumes mid-way
+
+
+def test_a_text_over_the_limit_raises_warns_or_is_cut(caplog):
+    # docs/decisions.md, D29: training texts raise, the dev curve's warn
+    tok = TinyTokenizer()
+    # "<user> what is x <assistant> the answer is y <end>": 10 tokens
+    retain = [{"prompt": "what is x", "answer": ANSWER}]
+    forget = [{"prompt": "forget me"}]
+    assert len(prepare_data(tok, retain, forget, max_length=10, long_texts="raise"))
+    match = r"1 of 1 retain texts are longer than max_length 9 tokens \(longest 10\)"
+    with pytest.raises(ValueError, match=match):
+        prepare_data(tok, retain, forget, max_length=9, long_texts="raise")
+    assert len(prepare_data(tok, retain, forget, max_length=9))  # default: cut
+    with pytest.raises(ValueError, match="long_texts must be one of"):
+        prepare_data(tok, retain, forget, max_length=9, long_texts="drop")
+    # "<user> forget me <assistant> a b c": 7 tokens
+    item = [{"prompt": "forget me", "answer": " a b c"}]
+    assert encode_answers(tok, item, 7, "raise")["input_ids"].shape[1] == 7
+    with pytest.raises(ValueError, match="1 of 1 forget texts"):
+        encode_answers(tok, item, 6, "raise")
+    with caplog.at_level("WARNING", logger="sbu.parameter.data"):
+        encoding = encode_answers(tok, item, 6, "warn", "dev curve dev")
+    assert encoding["input_ids"].shape[1] == 6  # cut, as before
+    assert "1 of 1 dev curve dev texts are longer than max_length 6" in caplog.text

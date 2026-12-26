@@ -18,7 +18,10 @@ for real. Three more checks:
   memories + the stored memory text; memories without the memory pathway
   (w/o Mem);
 - notebook 05 (MedReason) stops in the splits cell: v2 needs a held-out
-  dev split, which MedReason does not have.
+  dev split, which MedReason does not have;
+- a session whose time is up (SBU_STOP_AT in the past): 03 stops with
+  SessionTimeUp, and the config cell's handler writes both download zips
+  first (docs/decisions.md, D29).
 
 Executed copies are saved next to the output for inspection. Exit code 1
 if any check fails.
@@ -157,6 +160,34 @@ def main() -> int:
         results.append(_run(name, nb, "splits", expect_error=expected))
     else:
         print(f"SKIP {name}: data/medreason not downloaded")
+
+    # 5. A session whose time is up (D29): the first generation stops 03
+    # with SessionTimeUp; that cell must also show the handler's Downloads
+    # line, and both zips must exist
+    name = "03_medqa_experiments.ipynb"
+    nb = nbformat.read(NOTEBOOKS / name, as_version=4)
+    os.environ["SBU_STOP_AT"] = "0"  # the kernel inherits it: time is up
+    try:
+        stopped = _run(name, nb, "timeup", expect_error="SessionTimeUp")
+    finally:
+        os.environ.pop("SBU_STOP_AT", None)
+    errored = [
+        c
+        for c in nb.cells
+        if any(o.get("ename") == "SessionTimeUp" for o in c.get("outputs", []))
+    ]
+    shown = any(
+        "Downloads (Output tab)" in o.get("text", "")
+        for c in errored
+        for o in c.outputs
+    )
+    zips = all((OUT / z).exists() for z in ("thesis_export.zip", "results_export.zip"))
+    ok = stopped and shown and zips
+    print(
+        f"{'PASS' if ok else 'FAIL'} timeup: handler wrote the downloads "
+        f"(Downloads line in the stopped cell: {shown}, both zips: {zips})"
+    )
+    results.append(ok)
 
     print(f"\n{sum(results)}/{len(results)} checks passed; executed copies in {OUT}")
     return 0 if all(results) else 1

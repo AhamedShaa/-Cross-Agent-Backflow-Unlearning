@@ -229,11 +229,14 @@ the datasets the notebook needs into the repo's `data/`.
    tuning, one version per rate and reading, each with `RESUME_FROM` the
    previous output: `LR_TUNING = True`,
    `OVERRIDES = {"memory": {"in_prompt": True}, "parameter":
-   {"forget_input": "query", "learning_rate": 1.0e-5}}` (then 2e-5, 5e-5;
-   then `"record"`); each trains up to 5 epochs (~6 h; D26). The first
-   session builds the two memory states
-   (~20–30 min, saved as `retrieval_full.json` / `retrieval_clean.json`).
-   The tuning sessions skip the Original and Mem-Only evaluations. The
+   {"forget_input": "query", "learning_rate": 1.0e-5, "max_length":
+   6912}}` (then 2e-5, 5e-5; then `"record"`); each trains up to
+   5 epochs (~6–7 h; D26). Every memory session carries the same
+   `max_length`: the training limit with memories (D29). Before training
+   the log shows the memory test's peak per GPU. v8 built the two memory
+   states (saved as `retrieval_full.json` / `retrieval_clean.json`), so
+   later sessions restore them. The
+   tuning sessions skip the Original and Mem-Only evaluations. The
    comparisons are `thesis/lr_comparison_query_mem.*` and
    `thesis/lr_comparison_record_mem.*`.
 5. The chosen reading and rate, `LR_TUNING = False` with the same

@@ -764,3 +764,24 @@ c − b equals the change in correct answers on every split.
   are in D23.
 - **Next:** the paper's literal forget input, the KL on the forget query
   (D24). Seeds 123 and 456 wait for its result.
+
+## v8 session (2026-12-26): no result
+- **Settings:** reading A with the agent's memories (D24, D25), learning
+  rate 1e-5, `LR_TUNING = True`; `OVERRIDES = {"memory": {"in_prompt":
+  True}, "parameter": {"forget_input": "query", "learning_rate": 1e-05}}`.
+- **What happened:** 11.55 h, no training.
+  - The pool cell looked for its answers in a new folder (a bug, D29 (a))
+    and regenerated 580 of them until the session limit.
+  - Those answers sit in an unused folder; the 800 answers of Runs 5–9 are
+    complete.
+- **What it showed:**
+  - the memory store and the D25 retrieval check work on Kaggle. Full:
+    100 of 100 forget questions retrieve their own memory, 315 prompts
+    hold a forget memory. Clean: 0 and 0;
+  - the embedding cache saved 2,000 vectors (D27);
+  - checking the run found the training limit with memories (D29 (b));
+  - what each set's memories hold, full and clean: the table in D30.
+- **Files:** `kaggle_downloads/v8_a_mem_lr1e-5/` (outside git): the log,
+  the notebook, both zips, `retrieval_clean.json` and `retrieval_full.json`.
+  Not archived: no result.
+- **Next:** v9, the same settings with the fix and the raised limit.

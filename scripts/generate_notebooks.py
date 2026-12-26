@@ -740,7 +740,22 @@ print(f"Overrides: {OVERRIDES or 'none'}")
 print(f"LoRA:      {vars(cfg.lora)}")
 print(f"Training:  {vars(cfg.parameter)}")
 print(f"Reference: {cfg.reference.mode}")
-print(f"Eval:      {vars(cfg.eval)}")"""
+print(f"Eval:      {vars(cfg.eval)}")
+
+# docs/decisions.md, D29: when a later cell stops on the session time limit
+# (SessionTimeUp), first write both download zips, so the Output tab has
+# everything done so far; then the error shows as usual and the run stops
+from sbu.session import SessionTimeUp
+
+
+def downloads_on_time_up(shell, etype, value, tb, tb_offset=None):
+    thesis_zip, results_zip = factory.export_downloads(cfg)
+    print(f"Downloads (Output tab): {thesis_zip} (tables, figures); "
+          f"{results_zip} (every result file)")
+    shell.showtraceback((etype, value, tb), tb_offset=tb_offset)
+
+
+get_ipython().set_custom_exc((SessionTimeUp,), downloads_on_time_up)"""
 
 SPLITS_CELL = """splits = factory.make_splits(cfg)
 # Cross-dataset generalisation: another dataset's labelled split, never trained on
@@ -1537,9 +1552,11 @@ if answers is not None:
               f"held-out split), forget {len(splits.forget)}; WMDP's format decides, "
               "ZeroThink is recorded beside it")
 
-if SMOKE_TEST and answers is not None:
+if (SMOKE_TEST or cfg.memory.in_prompt) and answers is not None:
     # Memory test: one forward + backward on the longest retain and the
-    # longest forget sequence (no update), peak memory per GPU
+    # longest forget sequence (no update), peak memory per GPU. With
+    # memories the texts are longer (D29): an out-of-memory stops here, in
+    # minutes, not hours into training
     test = param_unlearner.memory_test(dataloader.dataset)
     print(f"Memory test: retain {test['retain_tokens']} tokens, forget "
           f"{test['forget_tokens']} tokens (training max_length "

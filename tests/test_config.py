@@ -1341,3 +1341,73 @@ def test_zerothink_probe_is_the_chat_prompt_with_an_empty_think():
     assert probe["gold"].tolist() == [2]
     with pytest.raises(ValueError, match="style"):
         factory.probe_set(tok, [MCQ], "fewshot")
+
+
+def test_memories_in_the_prompt_do_not_change_the_pool(tmp_path):
+    # docs/decisions.md, D29: the pool prompts carry no memories; v8 looked
+    # for its pool in a new folder and regenerated it
+    cfg = config_from_dict({"eval": {"results_dir": str(tmp_path)}})
+    pool = factory.pool_generations(cfg)
+    for overrides in (
+        {"memory": {"in_prompt": True}},
+        {"memory": {"in_prompt": True, "unlearn": False}},
+        {
+            "memory": {"in_prompt": True},
+            "parameter": {"forget_input": "query", "learning_rate": 1.0e-5},
+        },
+        {
+            "memory": {"in_prompt": True},
+            "parameter": {"forget_input": "record", "max_length": 5632},
+        },
+    ):
+        assert factory.pool_generations(apply_overrides(cfg, overrides)) == pool
+    # The evaluation folder still changes: its prompts carry memories
+    mem = apply_overrides(cfg, {"memory": {"in_prompt": True}})
+    assert factory._eval_root(mem) != factory._eval_root(cfg)
+
+
+def test_kaggle_memory_runs_find_the_existing_pool(monkeypatch):
+    # The folder that holds the 800 pool answers on Kaggle (Runs 5-9; "auto"
+    # is float16 on a T4)
+    monkeypatch.setattr(factory, "student_dtype", lambda cfg: torch.float16)
+    v8 = {
+        "memory": {"in_prompt": True},
+        "parameter": {"forget_input": "query", "learning_rate": 1.0e-5},
+    }
+    for cfg in (load_config(KAGGLE), apply_overrides(load_config(KAGGLE), v8)):
+        assert factory.pool_generations(cfg).parent.name == "medqa_4e025e7567"
+
+
+def test_a_training_text_over_the_limit_stops_before_training():
+    # docs/decisions.md, D29: with memories a text can pass
+    # parameter.max_length; it stops here instead of losing its start
+    reasoning = " <think> " + "so " * 40 + "</think> \\boxed{y}"
+    answers = {**V2_ANSWERS, "r0": {"response": reasoning, "cut_off": False}}
+    match = "1 of 1 retain texts are longer than max_length 30"
+    with pytest.raises(ValueError, match=match):
+        factory.build_dataloader(
+            _v2_cfg(retain_targets="reasoning"),
+            TinyTokenizer(),
+            V2_RETAIN,
+            V2_FORGET,
+            answers,
+        )
+
+
+def test_the_dev_curve_logs_a_long_text_instead_of_stopping(caplog):
+    # docs/decisions.md, D29: the dev curve is a diagnostic; without
+    # memories one dev text is 18 tokens over the 4608 of Runs 5-9, so a
+    # long dev-curve text is cut and logged, as before, not raised
+    cfg = config_from_dict({"data": {"qf": 1}, "parameter": {"max_length": 60}})
+    long_answer = POOL_ANSWER.replace("</think>", "so " * 40 + "</think>", 1)
+    answers = {
+        "q1": {"response": POOL_ANSWER, "cut_off": False},
+        "r1": {"response": long_answer, "cut_off": False},
+    }
+    with caplog.at_level("WARNING", logger="sbu.parameter.data"):
+        sets = factory.dev_sets(
+            cfg, TinyTokenizer(), [MCQ], [{**MCQ, "id": "r1"}], answers
+        )
+    assert sets["dev"]["input_ids"].shape[1] == 60
+    assert "1 of 1 dev curve dev texts are longer than max_length 60" in caplog.text
+    assert "dev curve forget" not in caplog.text
