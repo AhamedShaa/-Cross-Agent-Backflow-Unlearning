@@ -2191,6 +2191,8 @@ check against the papers before citing.
      gain the memory settings (top_k, weights, oversampling, embedding
      model, store size), and the run settings also gain `memory.unlearn`.
      So memory runs never mix with earlier runs.
+     Not the pool folder: the pool answers carry no memories (a bug in
+     v8, fixed in D29).
 - **Cost, seed 42:**
   - the first session builds two stores and ~2,400 retrievals (~20–30
     min, saved);
@@ -2334,7 +2336,7 @@ check against the papers before citing.
 ### D27. Memory embeddings cached
 - **What:** each text's embedding vector (memories and retrieval queries) is
   saved once, keyed by a hash of the text, in
-  `<results root>/embeddings/<model>.npz`. Every later session builds the
+  `<results root>/embeddings/<model>.jsonl`. Every later session builds the
   same in-memory store from the saved vectors in seconds, with no API calls,
   and replays the memory pathway on it.
 - **Why** (the user's decision, 2026-12-25, "Cache embeddings"):
@@ -2401,3 +2403,213 @@ check against the papers before citing.
   Tests and lint pass; the smoke test passes 7/7. Its `results_export.zip`
   holds every stage's metrics, meta, MIA, answers, the run records and the
   retrieval files, with no embedding vectors.
+
+## Decisions of 2026-12-26: v8's lost session, readings A and B
+
+### D29. The pool folder with memories, the training limit with memories, downloads on a time-out
+- **What happened in v8** (2026-12-26; the log, the notebook, both zips
+  and the two retrieval files from v8's Kaggle output are in
+  `kaggle_downloads/v8_a_mem_lr1e-5/`, outside git):
+  - settings: `LR_TUNING = True`, `OVERRIDES = {"memory": {"in_prompt":
+    True}, "parameter": {"forget_input": "query", "learning_rate": 1e-05}}`
+    (reading A with memories, D24/D25);
+  - these worked:
+    - the restore (850 pool answers, 200 test, 200 gen);
+    - the memory store (2,000 new embedding vectors, saved, D27);
+    - the D25 retrieval check on 1,200 questions. Full: 100 of 100 forget
+      questions retrieve their own memory, 315 prompts hold a forget
+      memory. Clean: 0 and 0;
+  - then the pool cell looked for its answers in `pool/medqa_62c34de76e`.
+    It found 100 of the 800 it needs (Run 1's archived forget answers) and
+    generated 580 more, ~144 s per question per GPU on both GPUs;
+  - at 680/800 the session limit stopped it (41,572 s = 11.55 h,
+    `SessionTimeUp`). No training ran. Cost: 11.55 h of the week's GPU
+    quota.
+- **(a) Cause and fix: the pool folder** (a bug, mine, in D25):
+  - D25 adds the memory settings to `_eval_settings` when `memory.in_prompt`
+    is on. That is right for the evaluation folder, whose prompts carry
+    memories;
+  - but `pool_generations` names its folder from the same settings, so the
+    pool folder changed too. Recomputed from the code: `4e025e7567` without
+    memories, `62c34de76e` with them;
+  - the pool answers never carry memories: the pool cell asks
+    `factory.user_prompt(r)`, and D25 keeps the no-memory pool answers as
+    the retain targets and the gate's reference;
+  - **fix:** `pool_generations` leaves the memory settings out. With
+    memories on it is `pool/medqa_4e025e7567` again;
+  - that folder holds all 800 needed answers (100 forget, 100 dev, 600
+    retain; Run 9's v6 log: "800/800 needed answered"). The prompt code
+    (`user_prompt`, `chat_prompt`, the prompt in `generate_answers`,
+    `GENERATION_VERSION`) is unchanged since Run 9's commit `a1895a9`, so
+    every answer is reused;
+  - the 680 answers in `pool/medqa_62c34de76e` are not used; they stay in
+    the output;
+  - **why the checks missed it:** the smoke test's tiny model regenerated
+    its memory-mode pool in seconds, and no test compared the pool folder
+    with and without memories. A unit test does now.
+- **(b) The training limit with memories** (the user's decision,
+  2026-12-26: "Raise the limit"):
+  - **Found while checking v8:** the 5 retrieved memories make a training
+    text longer. One memory text is 181 tokens on average (95th percentile
+    323, max 673; II-Medical-8B tokenizer, the 2,000 memories);
+  - **counted exactly** (2026-12-26) from v8's retrieval files, in both
+    memory states, with the II-Medical-8B tokenizer and the texts as the
+    code builds them. It replaces the first estimate, made with random
+    memories:
+
+    | Texts | Clean: longest | Clean: over 4,608 | Full (w/o Mem): longest | Full: over 4,608 |
+    |---|---|---|---|---|
+    | retain (510 complete answers) | 6,463 | 76 | 6,463 | 76 |
+    | forget, reading A: the query (100) | 2,640 | 0 | 2,641 | 0 |
+    | dev curve: forget answers (100) | 6,190 | 26 | 6,098 | 24 |
+    | dev curve: dev answers (100) | 6,778 | 35 | 6,778 | 34 |
+
+    Without memories the longest retain text is 4,319;
+  - until now such a text lost its start without a warning (left
+    truncation): the chat header and part of the memories;
+  - **paper:** top-5 memories (§4.1); nothing on long training texts. Our
+    choice;
+  - **options:**
+    - raise the limit (chosen): every text stays as the agent sees it, with
+      5 memories;
+    - drop a long text's lowest-ranked memories until it fits;
+    - leave the long texts out;
+  - **value: 6,912.** The longest text in the table (6,778, a dev-curve
+    dev answer), rounded up to a multiple of 256. It covers retain, forget
+    and the dev curve in both memory states, so with memories no text is
+    cut;
+  - **set by `OVERRIDES`** (`"parameter": {"max_length": N}`) in every
+    memory session. kaggle.yaml keeps 4608: `max_length` is in the run id,
+    so Runs 5–9 and the no-memory seeds keep theirs;
+  - **safety:**
+    - `factory.build_dataloader` raises if any training text (retain or
+      forget) is longer than the limit, with the count and the longest,
+      instead of cutting it silently. Without memories none is (retain max
+      4,319, forget 4,460 tokens), so earlier runs are unaffected;
+    - the dev curve's texts (`factory.dev_sets`, a diagnostic since D26)
+      are cut as before, but now logged with the count and the longest
+      (`data.LONG_TEXTS`: "cut", "raise", "warn");
+    - with memories, `memory_test` runs before training: one forward and
+      backward on the longest retain and the longest forget text, with the
+      peak per GPU. An out-of-memory then stops the session in minutes, not
+      after hours. Expected peak ~11–12 of 15.6 GB at the longest retain
+      text (6,463 tokens): an estimate, scaled from D11's ~10 GB at 4.4k;
+  - **cost:** retain texts 49% longer on average (3,240 vs 2,175 tokens,
+    counted), so ~140 s per update instead of ~93 s (an estimate, scaled by
+    the retain length).
+  - **Found while checking: one cut dev text in Runs 5–9.**
+    - Without memories one of the 100 dev-curve dev texts is longer than
+      4608: dev question `6eb9df50…`, a cut-off answer, 4,626 tokens;
+    - so in Runs 5–9 it lost its first 18 tokens at every dev check,
+      without a warning: the chat header and the question's first words
+      ("A 45-year-old woman presents to her primary care physician
+      complaining of"). The answer was intact;
+    - in Runs 5–9 the dev likelihood was the stopping measure (Reset #4).
+      This is 1 text of 100, cut the same way at every check; its effect
+      was not measured;
+    - that is why the dev curve warns instead of raising: a raise would
+      stop the no-memory seeds 123/456, which keep Run 6's settings;
+    - with memories the new limit covers the dev curve's texts too, so
+      nothing is cut there.
+- **(c) Downloads on a time-out** (a gap in D28):
+  - the zips were written only after certain cells. v8's last export was at
+    231 s, so its zips lack the 680 answers, the retrieval files and the
+    context table (they are in v8's Kaggle output);
+  - **fix:** one handler in the config cell. When any cell stops with
+    `SessionTimeUp`, it writes both zips and prints the Downloads line, then
+    shows the error as before.
+- **Status:** (a) and (c) are bugs, fixed; (b) decided by the user,
+  2026-12-26 (plan approved), the value 6,912 set from the exact count.
+  Code done 2026-12-26:
+  - `factory.pool_generations` without the memory settings;
+  - `data.prepare_data` / `encode_answers` `long_texts`;
+    `factory.build_dataloader` raises, `factory.dev_sets` warns;
+  - the SBU cell runs `memory_test` with memories too;
+  - the config cell's `SessionTimeUp` handler.
+
+  Tests:
+  - the pool folder with memories is Kaggle's `medqa_4e025e7567`;
+  - long texts raise, warn or are cut.
+
+  The smoke test has a time-up check: the stopped cell shows the
+  handler's Downloads line.
+
+### D30. Readings A and B without the fallback; two views of "forgotten"
+- **The user's questions** (2026-12-26):
+  - in readings A and B the entropy fallback cannot fire (D24), so what is
+    it for?
+  - does the design reach unlearning's goal, "the model behaves as if it
+    never saw the data"? Does it mirror the paper?
+- **Paper facts:**
+  - Eq. 3 (§3.2.2) has no entropy term: L = L_CE(retain) + λ_F T²
+    L_KL(forget);
+  - §3.2.2 aligns to a high-entropy prior "rather than forcing the output
+    towards a perfectly uniform distribution, which can risk
+    over-unlearning and damaging model capabilities";
+  - "entropy fallback" appears only in the sensitivity analysis (§4.3):
+    "critical for preserving general capabilities, improving test accuracy
+    from 78% to 90% and reducing forget accuracy from 80% to 68%"
+    (MedMCQA). It is never defined: no trigger, no positions, no weight;
+  - our trigger (Reset #2) is our reading: the answer's box letter. A query
+    (A) or a stored memory text (B) has no box letter, so it never fires
+    there.
+- **Decision** (the user, 2026-12-26: "Run v9 as planned"):
+  - A and B run Eq. 3 exactly as written, without a fallback: D24's
+    stated limitation, now confirmed. Not chosen:
+    - an answer slot after the query (`\boxed{`), which would be our
+      construction;
+    - a fallback over the whole vocabulary at every position: the
+      uniform-output push the paper warns against;
+  - the thesis reports two views of "forgotten", both from saved results
+    (no GPU):
+    1. **the paper's:** forget accuracy falls (lower is better), test and
+       gen stay, MIA AUC ≈ 0.5 ("ideal", §4.1);
+    2. **the never-seen view:** a model that never saw the forget
+       questions scores on them about what it scores on unseen test
+       questions of the same distribution. So forget accuracy is set next
+       to test accuracy and MIA.
+- **Literature** (fetched 2026-12-26, verbatim):
+  - TOFU (Maini et al., 2024, arXiv 2401.06121): "tune models so that
+    they truly behave as if they were never trained on the forget data at
+    all" (abstract); "The ultimate goal of machine unlearning in this
+    application is to obtain a model that is indistinguishable from one
+    trained exclusively on the retain set" (§2.2.3);
+  - Liu et al. (2024, arXiv 2402.08787, cited by SBU): "'exact'
+    unlearning, which involves retraining the model from scratch after
+    removing specific training data points, is often considered the gold
+    standard" (§1.1).
+- **Why both views:**
+  - SBU's own aim is suppression: on forget queries the model should be
+    "maximally uncertain rather than confidently wrong" (§3.2.2), and its
+    agent "does not reveal the target information" (§3.1, property i);
+  - the never-seen view is the field's definition (TOFU, Liu et al.). In
+    our setting the weights show no measurable trace of the forget records
+    beyond general medical knowledge: Original forget 93.0 vs test 89.5,
+    MIA AUC 0.4928 (Run 9);
+  - the trace is measurable in the memory (the table below): with the
+    full store every forget question retrieves its own question and
+    correct answer at rank 1; after deletion none does (§3.1, property
+    ii). So "never seen" is shown on the memory pathway, and the parameter
+    pathway is judged by the paper's view.
+- **What the agent's memories hold** (v8's retrieval files, top 5 per
+  question; "gold text" = a retrieved memory contains the correct option's
+  text; full = before deletion, clean = after):
+
+  | Set | Full: own memory at rank 1 | Full: gold text | Full: holds a forget memory | Clean: own memory | Clean: gold text | Clean: holds a forget memory |
+  |---|---|---|---|---|---|---|
+  | forget (100) | 100 | 100 | 100 | 0 | 9 | 0 |
+  | retain (600) | 600 | 600 | 113 | 600 | 600 | 0 |
+  | dev (100) | 0 | 2 | 16 | 0 | 1 | 0 |
+  | test (200) | 0 | 6 | 33 | 0 | 6 | 0 |
+  | gen (200) | 0 | 1 | 53 | 0 | 0 | 0 |
+
+  - forget: 9 of 100 clean prompts still hold the correct answer's text,
+    through another record with the same answer. None holds a forget
+    record;
+  - test, dev and gen are not in the memory, which holds the first 2,000
+    MedQA train records. So memory is not expected to change their
+    accuracy much (the correct answer's text is in 6 of 200 test prompts);
+    the evaluation measures it.
+- **Status:** decided by the user, 2026-12-26. No code change: readings A
+  and B run as coded (D24, D25). The never-seen comparison is analysis of
+  the saved results, written with the thesis.

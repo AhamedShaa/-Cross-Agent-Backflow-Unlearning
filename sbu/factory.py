@@ -411,12 +411,14 @@ def pool_generations(cfg: SBUConfig) -> Path:
     generated once and shared by every run seed and forget size. They are
     the retain targets (retain_targets "reasoning"), the forget sequences
     (forget KL on the answer tokens), the dev answers of the dev curve, and
-    the Original evaluation's forget answers.
+    the Original evaluation's forget answers. The pool prompts carry no
+    memories (user_prompt), so memory.in_prompt leaves the folder unchanged
+    (docs/decisions.md, D29: v8 regenerated the pool for that reason).
     """
     settings = {
         k: v
         for k, v in _eval_settings(cfg).items()
-        if k not in ("seed", "qf", "test_size", "test_subset", "test_seed")
+        if k not in ("seed", "qf", "test_size", "test_subset", "test_seed", "memory")
     }
     folder = f"{cfg.data.dataset}_{_digest(settings)}"
     return (
@@ -580,11 +582,17 @@ def dev_sets(
     content (content_items), as the forget loss sees them: log-likelihood
     on the answer content and on the full answers, and the letter at the
     box (trainer.answer_stats). With `contexts` (memory.in_prompt, D25)
-    the prompts carry the retrieved memories, as in training."""
+    the prompts carry the retrieved memories, as in training. A text longer
+    than training_max_length loses its start and is logged (D29)."""
     sets = {}
     for name, records in (("forget", forget), ("dev", dev)):
         items = content_items(records, answers, contexts)
-        sets[name] = encode_answers(tokenizer, items, training_max_length(cfg))
+        # A diagnostic: a long text is cut and logged, never stops a run.
+        # Without memories one dev text (4,626 tokens) is 18 over the 4608
+        # of Runs 5-9 (D29)
+        sets[name] = encode_answers(
+            tokenizer, items, training_max_length(cfg), "warn", f"dev curve {name}"
+        )
         sets[name]["letter_ids"] = letter_ids(tokenizer)
     return sets
 
@@ -929,7 +937,8 @@ def build_dataloader(
     training sees): every retain and forget prompt carries its retrieved
     memories; a "query" forget sample's KL covers the query, not the
     memories. With parameter.max_updates, one epoch is exactly max_updates
-    x gradient_accumulation_steps batches.
+    x gradient_accumulation_steps batches. A text longer than
+    training_max_length raises (D29) instead of losing its start.
     """
     if cfg.parameter.retain_targets == "reasoning":
         if answers is None:
@@ -974,7 +983,11 @@ def build_dataloader(
                 "(docs/decisions.md, D15)"
             )
     dataset = prepare_data(
-        tokenizer, retain_items, forget_items, max_length=training_max_length(cfg)
+        tokenizer,
+        retain_items,
+        forget_items,
+        max_length=training_max_length(cfg),
+        long_texts="raise",
     )
     max_updates = cfg.parameter.max_updates
     return create_dataloader(
