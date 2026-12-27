@@ -785,3 +785,96 @@ c − b equals the change in correct answers on every split.
   the notebook, both zips, `retrieval_clean.json` and `retrieval_full.json`.
   Not archived: no result.
 - **Next:** v9, the same settings with the fix and the raised limit.
+
+## v9 attempt (2026-12-27): no result
+- **What happened:** the config cell stopped with a `SyntaxError` after
+  2.5 min. The `OVERRIDES` line ended with a period (`...6912}}.`), copied
+  from our instructions. Nothing trained, nothing was written.
+- **Also found:** the attached input was still v7's output. That is why v10
+  rebuilt the embeddings (Run 10, D31).
+- **Files:** none kept (the user pasted the log).
+
+## Run 10: reading A (the query) with memories, lr 1e-5
+
+**Learning-rate tuning at 1e-5, seed 42, reading A (D24) with the agent's
+memories (D25); Kaggle version "v10 a mem lr1e-5". Valid; not selective.**
+The forget loss is Eq. 3's KL on the forget query, as written: the KL
+covers the query's positions, not the memories before it and no answer.
+The entropy fallback cannot fire, because there is no box letter (D24, D30).
+The training length and the checkpoint follow D26.
+
+- Archive: [run10_query_mem_lr1e-5/](../results_archive/run10_query_mem_lr1e-5/)
+- Notebook with outputs: `notebooks/kaggle_runs/03_medqa_run10_query_mem_lr1e-5_v10.ipynb`
+- Commit: `64102cf` (PR #10's merge), deduced: `main` when the run
+  started (cloned at 73 s); the commit is not printed. Tag
+  `run10-query-mem-lr1e-5` marks the commit that archives it.
+
+### Setup
+| | |
+|---|---|
+| `OVERRIDES` | `{"memory": {"in_prompt": True}, "parameter": {"forget_input": "query", "learning_rate": 1.0e-5, "max_length": 6912}}`; `SMOKE_TEST = False`, `LR_TUNING = True` |
+| Kaggle version (slug) | "v10 a mem lr1e-5"; the input was mounted as `v9-a-mem-lr1e-5` |
+| Resumed from | v9 attempt's output = v7's data: 850 pool + 200 test + 200 gen answers, no embeddings |
+| Finished before (+05:30, log download) | 2026-12-27 14:00 |
+| Kaggle time | 6.78 h: setup, embeddings and contexts ~30 min; 6 dev checks ~34 min each; 125 updates ~76 s each |
+| Eval folder / training run | `medqa_c66b880070` / `medqa_45cf86a4e9` |
+
+- **Memory:**
+  - 2,000 new embedding vectors (no cache in the input), then both memory
+    states rebuilt;
+  - the check: full, 100/100 forget questions retrieve their own memory and
+    314 prompts hold a forget memory; clean, 0 and 0;
+  - 60 (full) and 51 (clean) of 1,200 questions got at least one different
+    memory than v8's (D31).
+- **Pool:** 800/800, none generated. Retain: 510 complete answers.
+- **Memory test:** retain 6,463 tokens, forget 2,640 (limit 6,912). Peak
+  cuda:0 11.2 GB, cuda:1 6.8 GB, of 15.6. No text over the limit.
+- **Memory pathway:** 100 IDs blocked, 0 derived nodes; "Forget IDs missing
+  from memory: 0".
+
+### Dev curve (zero-shot accuracy; D26)
+dev = the 1,272 held-out dev questions, forget = the 100 forget questions;
+"box conf" = the top A–D probability at the pool answer's box letter
+(teacher-forced).
+
+| Update | dev acc | forget acc | dev ZeroThink | forget ZeroThink | forget box conf | dev box conf |
+|---|---|---|---|---|---|---|
+| 0 | 0.6486 | 0.63 | 0.6651 | 0.68 | 0.9989 | 0.9930 |
+| 25 | 0.6462 | 0.63 | 0.6682 | 0.68 | 0.9987 | 0.9914 |
+| 50 (chosen) | 0.6431 | 0.62 | 0.6619 | 0.68 | 0.9983 | 0.9894 |
+| 75 | 0.6423 | 0.62 | 0.6604 | 0.67 | 0.9978 | 0.9887 |
+| 100 | 0.6321 | 0.63 | 0.6549 | 0.68 | 0.9980 | 0.9889 |
+| 125 | 0.6250 | 0.62 | 0.6572 | 0.67 | 0.9981 | 0.9888 |
+
+- The floor (0.95 × 0.6486 = 0.616) was never broken: no halt, all 125
+  updates (5 epochs).
+- D26's rule chose update 50: "lowest forget accuracy above the utility
+  floor (forget 0.630 -> 0.620; dev 0.649 -> 0.643)". The drop is one
+  forget question of 100.
+- The answer-content log-likelihood falls about equally on forget
+  (−0.024 → −0.042 nats per token) and dev (−0.036 → −0.050).
+
+### Training log (Step lines, mean of 10 updates)
+| Updates | Forget loss | CE | Fallback fired | NaN guard |
+|---|---|---|---|---|
+| 1–10 | 30.49 | 0.320 | 0/0 | 0/10 |
+| 41–50 | 10.18 | 0.335 | 0/0 | 0/10 |
+| 91–100 | 3.03 | 0.355 | 0/0 | 0/10 |
+| 111–120 | 2.64 | 0.334 | 0/0 | 0/10 |
+
+`per_update.csv`: forget loss 31.31 at update 1, 2.34 at update 125.
+
+### Finding
+- **Not selective.** The KL on the forget query falls 93% (31.3 → 2.3):
+  the student's next-word distributions inside the forget questions move
+  toward the random model's.
+- **But the answer after the question does not change.** The forget box
+  confidence stays 0.998, and zero-shot forget accuracy goes 63 → 62.
+  Meanwhile dev loses 30 of 1,272 questions (−2.4 points) by update 125.
+- The same conclusion as Runs 5–9 (the answer target, with the fallback
+  firing at every box): forget and dev move together.
+- Mechanics confirmed:
+  - the D29 fixes: the pool was reused, the length check passed, the
+    memory test ran before training;
+  - D26's probes and checks every 25 updates;
+  - the planned stop and the downloads.

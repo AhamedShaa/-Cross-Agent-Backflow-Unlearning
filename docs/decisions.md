@@ -2096,6 +2096,8 @@ check against the papers before citing.
   is coded and checked: tests, lint, and the smoke test's query check.
   "record" and the memory context follow with D25 (the user's decision,
   2026-12-25: "Both A and B").
+  2026-12-27: "query" with memories at 1e-5 is not selective (Run 10).
+  The user confirmed "record" as written, without the fallback (D31).
 
 ### D25. Mirror SBU's agent: memory in training and in evaluation
 - **The user's decisions, 2026-12-25:**
@@ -2613,3 +2615,88 @@ check against the papers before citing.
 - **Status:** decided by the user, 2026-12-26. No code change: readings A
   and B run as coded (D24, D25). The never-seen comparison is analysis of
   the saved results, written with the thesis.
+
+## Decisions of 2026-12-27: Run 10, the memory text, notebook views
+
+### D31. The memory text and the saved retrieval contexts
+- **What a memory holds** (not specified by the paper; our choice):
+  - each of the 2,000 memories is `format_qa_text(question, answer)`:
+    "Question: <the question stem>\nAnswer: <the correct option's text>";
+  - for example, a record with options A rev, B gag, C env, D tat and
+    `answer_idx` C is stored with "Answer: env". No options, no letter;
+  - **paper:** episodic memories are "episodic dialogue traces" (§3.1.1);
+    "Full implementation details are provided in the supplementary
+    material", which we do not have. The store "stores 2000 entries and
+    retrieves top-5" (§4.1). The text of a memory is not specified;
+  - **why:** a memory holds the fact. A letter only means something next to
+    its options, and the right option's position differs between questions
+    and exams; the option's text stays correct in any order.
+- **Consequence for reading B** (D24), stated:
+  - B's text holds the answer as text: 5.9 of 179 tokens on average (4.1%;
+    median 5, max 18; II-Medical-8B tokenizer, the 100 forget memories);
+  - there is no letter, so the entropy fallback cannot fire in B (D24, D30);
+  - the user asked (2026-12-27) whether storing the options and the letter
+    would let the fallback fire. Only with our rule extended to that
+    letter, a memory rebuild, and Run 10 redone. Also, in Runs 5–9 the
+    fallback fired at every forget box, yet the box letter stayed ≥ 98.4%
+    (experiments.md, Runs 5–7): firing did not make forgetting work;
+  - **the user's decision:** keep the memory text; run B as written.
+- **The saved contexts are the record:**
+  - v10 restored v7's data (no embedding cache), so it rebuilt the 2,000
+    embeddings and both memory states (Run 10);
+  - compared with v8's files:
+    - 60 of 1,200 questions (full) and 51 (clean) got at least one
+      different memory;
+    - of the replaced memories, most sat at rank 5 (full 34 of 65, clean
+      26 of 58), then rank 4 (13 and 16);
+    - 17 (full) and 16 (clean) questions have a different first memory;
+    - the cause is not identified: the embedding API's numbers or the
+      approximate vector index;
+  - so every later memory session resumes from Run 10's output chain. It
+    restores the embedding cache (D27) and `retrieval_{full,clean}.json`
+    (checked against their meta, D25), so the contexts stay the same. The
+    log checks: "Embedding cache: 0 new vectors" and 314 prompts with a
+    forget memory (full). Run 10's files are archived
+    (`results_archive/run10_query_mem_lr1e-5/`).
+- **Recounted on Run 10's contexts** (the ones in use):
+  - D30's table: two cells differ. Retain prompts holding a forget memory
+    111 (v8 113), dev 17 (v8 16); every other cell is equal (the same
+    script reproduces v8's table exactly);
+  - exact lengths: the same longest texts (retain 6,463; forget query
+    2,640 clean / 2,641 full; dev curve forget 6,190 / 6,098, dev 6,778).
+    Over 4,608: retain 76 clean / 75 full, dev curve dev 34 / 34. The limit
+    6,912 (D29) still covers every text.
+- **Status:** decided by the user, 2026-12-27 ("Run B as written now"). No
+  code change.
+
+### D32. The notebook shows every step
+- **What** (the user's decision, 2026-12-27: "we need to see in the
+  notebook how would be memory saved. what model sees and every step
+  should be seen via eyes"):
+  - the memory cell prints one memory exactly as stored (id, text,
+    metadata), next to its MedQA record (options, letter);
+  - the context cell shows the first forget question's 5 memories, full
+    and clean (rank, id, own or forget memory, the text's start);
+  - before training (`show_training_inputs`), one retain and one forget
+    sample are shown whole, with the tokens each loss acts on marked
+    (`data.loss_view`): CE (the retain answer), KL (forget), and the box
+    letter where the fallback is checked, with each mark's token count.
+    Then the evaluation prompt of that forget question after unlearning
+    (SBU's memories: clean; w/o Mem: full) and a fallback note (checked at
+    letter X, or no letter: it cannot fire);
+  - the view is displayed in the notebook and saved as
+    `thesis/results/what_the_model_sees.html` (in `thesis_export.zip`).
+- **How the marks are made:** from the masks the trainer uses. Retain:
+  `labels != -100` (each marked token is the one CE predicts). Forget:
+  `loss_mask[t]` and `box_mask[t]` mark the prediction of token t + 1
+  (`data._content_masks`). A KL on a text's last position trains the
+  prediction of the token after the text (readings A and B, v1): the
+  view shows it as `[the next token after the text]`. So a mark's token
+  count equals its mask count (v10 printed "KL on the 102 query
+  tokens").
+- **Why:** to check by eye, in the thesis notebook itself, what the model
+  reads and what each loss trains, for every reading.
+- **No effect on results:** no setting, run id or evaluation folder
+  changes.
+- **Status:** coded and checked 2026-12-27 (tests, the smoke test's views
+  check).

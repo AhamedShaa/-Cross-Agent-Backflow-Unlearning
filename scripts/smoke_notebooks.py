@@ -21,7 +21,11 @@ for real. Three more checks:
   dev split, which MedReason does not have;
 - a session whose time is up (SBU_STOP_AT in the past): 03 stops with
   SessionTimeUp, and the config cell's handler writes both download zips
-  first (docs/decisions.md, D29).
+  first (docs/decisions.md, D29);
+- every full run prints the views of every step (D32): one stored memory,
+  the forget question's memories (with memories in the prompts), the
+  training texts with the loss tokens marked, the evaluation prompt, the
+  fallback note, and the saved what_the_model_sees.html.
 
 Executed copies are saved next to the output for inspection. Exit code 1
 if any check fails.
@@ -55,6 +59,22 @@ VARIANTS = {
     "mem_query": '{"memory": {"in_prompt": True}, "parameter": {"forget_input": "query"}}',
     "mem_record": '{"memory": {"in_prompt": True}, "parameter": {"forget_input": "record"}}',
     "mem_womem": '{"memory": {"in_prompt": True, "unlearn": False}}',
+}
+
+# What every full run prints (docs/decisions.md, D32); with memories in the
+# prompts also MEMORY_VIEW; FALLBACK_VIEW[the forget input has a box letter]
+VIEWS = (
+    "One memory as stored",
+    "Forget sample",
+    "Retain sample",
+    "Marked: CE",
+    "Evaluation prompt of",
+    "what_the_model_sees.html",
+)
+MEMORY_VIEW = "The first forget question's memories"
+FALLBACK_VIEW = {
+    True: "Entropy fallback: checked at the box letter",
+    False: "so it cannot fire",
 }
 
 FAKE_POOL_CELL = """# smoke_notebooks.py: complete fake pool answers (a tiny model never
@@ -117,6 +137,20 @@ def _run(name: str, nb, label: str, expect_error: str | None = None) -> bool:
     return ok
 
 
+def _views(nb, label: str, memory: bool, letter: bool) -> bool:
+    """The views of every step (D32) in an executed notebook's output."""
+    text = "".join(
+        o.get("text", "")
+        for c in nb.cells
+        if c.cell_type == "code"
+        for o in c.get("outputs", [])
+    )
+    wanted = [*VIEWS, FALLBACK_VIEW[letter], *([MEMORY_VIEW] if memory else [])]
+    missing = [w for w in wanted if w not in text]
+    print(f"{'PASS' if not missing else 'FAIL'} views {label}: missing {missing}")
+    return not missing
+
+
 def main() -> int:
     os.environ["SBU_CONFIG"] = "local_smoke"
     os.environ.pop("SBU_STOP_AT", None)
@@ -129,6 +163,7 @@ def main() -> int:
         model_at = _cell_index(nb, "# Re-run safe: free a model")
         nb.cells.insert(model_at + 1, nbformat.v4.new_code_cell(FAKE_POOL_CELL))
         results.append(_run(name, nb, "full"))
+        results.append(_views(nb, f"full {name}", memory=False, letter=True))
 
     # 2. The pool cell's own generation (fresh results folder), 03 up to it
     shutil.rmtree(OUT / "results", ignore_errors=True)
@@ -150,6 +185,11 @@ def main() -> int:
         model_at = _cell_index(nb, "# Re-run safe: free a model")
         nb.cells.insert(model_at + 1, nbformat.v4.new_code_cell(FAKE_POOL_CELL))
         results.append(_run(name, nb, label))
+        memory, letter = (
+            '"in_prompt": True' in overrides,
+            "forget_input" not in overrides,
+        )
+        results.append(_views(nb, label, memory, letter))
 
     # 4. MedReason stops in the splits cell with its message (needs its data)
     name = "05_medreason_experiments.ipynb"

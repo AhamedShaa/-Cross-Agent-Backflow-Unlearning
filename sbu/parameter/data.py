@@ -28,6 +28,8 @@ Paper reference: Section 3.2.2
    with a factor flag."
 """
 
+import html
+import itertools
 import logging
 import math
 
@@ -41,6 +43,17 @@ logger = logging.getLogger(__name__)
 # count and the longest (training texts), "warn" cuts and logs them (the
 # dev curve's diagnostic texts)
 LONG_TEXTS = ("cut", "raise", "warn")
+
+# The marks of loss_view (docs/decisions.md, D32): the tokens CE predicts
+# (retain), the tokens whose prediction the forget KL covers, and the box
+# letter, where the entropy fallback is checked (KL there unless it fires)
+VIEW_MARKS = ("CE", "KL", "fallback check")
+NEXT_TOKEN = "[the next token after the text]"
+_VIEW_STYLES = {
+    "CE": "background:#cfe3f7",
+    "KL": "background:#fbd9b4",
+    "fallback check": "background:#f7b4b4;font-weight:bold;outline:2px solid #a11",
+}
 
 
 def format_qa_text(question: str, answer: str) -> str:
@@ -537,3 +550,88 @@ def _trim(sub_batch: dict | None) -> dict | None:
         return None
     width = int(sub_batch["attention_mask"].sum(dim=1).max())
     return {key: value[:, :width] for key, value in sub_batch.items()}
+
+
+def loss_view(tokenizer, item: dict) -> list[tuple[str, str, int]]:
+    """
+    One UnlearningDataset item as the parameter unlearner sees it
+    (docs/decisions.md, D32): its real tokens in runs of (mark, text,
+    tokens), mark one of VIEW_MARKS or "" (no loss). The marks come from
+    the trainer's own masks. Retain: "CE" where labels != -100 (the tokens
+    CE predicts). Forget: loss_mask[t] ("KL") and box_mask[t] ("fallback
+    check", only where loss_mask is set too, as the trainer checks it) mark
+    the predicted token t + 1 (_content_masks). A covered last position
+    predicts a token after the text: the run (mark, NEXT_TOKEN, 1). The
+    tokens of a mark's runs add up to its mask count.
+    """
+    real = item["attention_mask"].bool()
+    ids = item["input_ids"][real].tolist()
+    marks = [""] * (len(ids) + 1)  # + the token after the text
+    if item["is_forget"]:
+        covered = item["loss_mask"][real].bool().tolist()
+        letters = item["box_mask"][real].bool().tolist()
+        for t, (kl, letter) in enumerate(zip(covered, letters, strict=True)):
+            if kl:
+                marks[t + 1] = "fallback check" if letter else "KL"
+    else:
+        for t, label in enumerate(item["labels"][real].tolist()):
+            if label != -100:
+                marks[t] = "CE"
+    runs, start = [], 0
+    for mark, group in itertools.groupby(marks[: len(ids)]):
+        end = start + len(list(group))
+        text = tokenizer.decode(ids[start:end], skip_special_tokens=False)
+        runs.append((mark, text, end - start))
+        start = end
+    if marks[-1]:
+        runs.append((marks[-1], NEXT_TOKEN, 1))
+    return runs
+
+
+def loss_view_text(runs: list[tuple[str, str, int]], limit: int = 300) -> str:
+    """loss_view's runs as plain text: the token count of each mark, then the
+    text with each marked run in ⟦mark: ...⟧; a run longer than `limit`
+    characters shows its start and end around "[... N characters ...]"."""
+    parts = []
+    for mark, text, _ in runs:
+        if len(text) > limit:
+            half = limit // 2
+            text = (
+                f"{text[:half]} [... {len(text) - 2 * half} characters ...] "
+                f"{text[-half:]}"
+            )
+        parts.append(f"⟦{mark}: {text}⟧" if mark else text)
+    return f"{_mark_counts(runs)}\n{''.join(parts)}"
+
+
+def loss_view_html(runs: list[tuple[str, str, int]], title: str) -> str:
+    """loss_view's runs as an HTML block, the whole text: each marked run
+    highlighted and labelled with its mark (the marks never rely on colour
+    alone), in a scrolling box under `title` and the token count of each
+    mark."""
+    parts = [
+        (
+            f'<span style="{_VIEW_STYLES[mark]};color:#111" title="{mark}">'
+            f"<sup>{mark}</sup>{html.escape(text)}</span>"
+            if mark
+            else html.escape(text)
+        )
+        for mark, text, _ in runs
+    ]
+    return (
+        f"<h4>{html.escape(title)}</h4><p>{html.escape(_mark_counts(runs))}</p>"
+        '<pre style="white-space:pre-wrap;max-height:32em;overflow:auto;'
+        f'border:1px solid #999;padding:0.5em">{"".join(parts)}</pre>'
+    )
+
+
+def _mark_counts(runs: list[tuple[str, str, int]]) -> str:
+    """ "Marked: KL 102 tokens, ..." in VIEW_MARKS order, or "No loss"."""
+    counts = {mark: 0 for mark in VIEW_MARKS}
+    for mark, _, tokens in runs:
+        if mark:
+            counts[mark] += tokens
+    marked = [
+        f"{mark} {n} token{'' if n == 1 else 's'}" for mark, n in counts.items() if n
+    ]
+    return f"Marked: {', '.join(marked)}" if marked else "No loss"

@@ -16,6 +16,7 @@ so a disconnect mid-write never leaves a corrupt file behind.
 
 from __future__ import annotations
 
+import html
 import json
 import os
 from pathlib import Path
@@ -48,6 +49,20 @@ def save_csv(table, folder: str | Path, name: str) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(path.name + ".tmp")
     table.to_csv(tmp)
+    os.replace(tmp, path)
+    return path
+
+
+def save_html(body: str, folder: str | Path, name: str, title: str) -> Path:
+    """Write <folder>/<name>.html (a whole page around body), atomically."""
+    path = Path(folder) / f"{name}.html"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(
+        f'<!DOCTYPE html>\n<html><head><meta charset="utf-8"><title>'
+        f"{html.escape(title)}</title></head>\n<body>\n{body}\n</body></html>\n",
+        encoding="utf-8",
+    )
     os.replace(tmp, path)
     return path
 

@@ -1018,63 +1018,67 @@ if rows and torch.cuda.is_available():
         print("WARNING: peak above 90% of the GPU: lower eval.batch_size for the "
               "batched evaluation")"""
 
-INSPECT_TRAINING_CELL = """# The training inputs for one retain and one forget sample, exactly as the
-# parameter unlearner receives them
+INSPECT_TRAINING_CELL = """# What the parameter unlearner receives (docs/decisions.md, D32): one forget
+# and one retain sample token by token, the tokens each loss trains marked
+# from the trainer's own masks, then the evaluation prompt of that forget
+# question. Shown here and saved as thesis/results/what_the_model_sees.html
+import html
+
+from IPython.display import HTML
+
+from sbu.eval import save_html
+from sbu.parameter.data import chat_prompt, loss_view, loss_view_html, loss_view_text
 
 
-def show_training_inputs(dataset):
-    retain_item, forget_item = dataset[0], dataset[dataset.n_retain]
+def forget_reading(item):
+    \"\"\"What a forget sample is and where its KL acts (docs/decisions.md, D24).\"\"\"
+    real = item["attention_mask"] == 1
+    if item["box_mask"][real].any():
+        return ("the prompt + the original model's answer; the KL on the answer "
+                "content after </think> (box letter, option text, (X)), not the reasoning")
+    if cfg.parameter.forget_input == "record":
+        return "the stored memory text, no chat template; the KL on all of it"
+    if item["loss_mask"][real].all():
+        return "the question's chat prompt up to the assistant header; the KL on all of it"
+    return ("the retrieved memories, then the query; the KL from the query on, not "
+            "on the memories")
 
-    def real_ids(item):
-        return item["input_ids"][item["attention_mask"] == 1]
 
-    forget_ids = real_ids(forget_item)
-    covered = forget_item["loss_mask"][forget_item["attention_mask"] == 1].bool()
-    if cfg.parameter.forget_input == "record":  # D24 reading B: the stored memory
-        print(f"FORGET INPUT ({len(forget_ids)} tokens: the stored memory text, the "
-              "forget loss (KL) on all of them; no chat template)")
-        print(tokenizer.decode(forget_ids, skip_special_tokens=False))
-    elif covered.all():  # v1 / forget_input "query" (D24): the KL covers the whole prompt
-        print(f"FORGET INPUT ({len(forget_ids)} tokens: the query, the forget loss (KL) "
-              "on all of them; must end at the assistant header)")
-        print(tokenizer.decode(forget_ids, skip_special_tokens=False))
-    elif cfg.parameter.forget_input == "query":  # D25: memories, then the query
-        start = int(covered.nonzero().flatten()[0])
-        print(f"FORGET INPUT ({len(forget_ids)} tokens: the retrieved memories, then the "
-              f"query; the forget loss (KL) on the {int(covered.sum())} query tokens, "
-              "not the memories; must end at the assistant header)")
-        print(f"The KL starts at: {tokenizer.decode(forget_ids[start : start + 12])!r}")
-        print(tokenizer.decode(forget_ids, skip_special_tokens=False))
-    else:  # v2: prompt + the original model's answer; the forget loss covers
-        # the answer content only (box letter, option text, "(X)"), not the
-        # reasoning (docs/decisions.md, Reset #1)
-        positions = covered.nonzero().flatten().tolist()
-        box = forget_item["box_mask"][forget_item["attention_mask"] == 1].nonzero().flatten()
-        print(f"FORGET INPUT ({len(forget_ids)} tokens; forget loss on the "
-              f"{len(positions)} answer-content tokens, not the reasoning)")
-        print("Tokens the loss covers: "
-              f"{[tokenizer.decode(forget_ids[i + 1 : i + 2]) for i in positions]}")
-        if len(box):
-            i = int(box[0])
-            print("Box letter token (the entropy fallback is checked here): "
-                  f"{tokenizer.decode(forget_ids[i + 1 : i + 2])!r}")
-        else:
-            print("NOTE: no \\\\boxed{} letter in this answer: no fallback check")
-        sequence = tokenizer.decode(forget_ids, skip_special_tokens=False)
-        print(f"Sequence end: {sequence[-300:]!r}")
-
-    retain_ids = real_ids(retain_item)
-    labelled = retain_item["input_ids"][retain_item["labels"] != -100]
-    print(f"\\nRETAIN CHAT ({len(retain_ids)} tokens)")
-    print(tokenizer.decode(retain_ids, skip_special_tokens=False)[:3000])
-    text = tokenizer.decode(labelled, skip_special_tokens=False)
-    print(f"\\nRETAIN LABELS ({len(labelled)} tokens; must be the answer only)")
-    print(repr(text if len(text) < 600 else f"{text[:300]} ... {text[-300:]}"))
-
-    for name, ids in (("forget", forget_ids), ("retain", retain_ids)):
-        if len(ids) >= factory.training_max_length(cfg):
-            print(f"NOTE: {name} sample truncated at "
-                  f"{factory.training_max_length(cfg)} tokens (its start was cut)")
+def show_training_inputs(dataset, forget_record, contexts=None):
+    \"\"\"The first forget item of `dataset` (forget_record's) and its first
+    retain item, then forget_record's evaluation prompt after unlearning
+    (with `contexts`, the memories those prompts carry).\"\"\"
+    forget_item, retain_item = dataset[dataset.n_retain], dataset[0]
+    forget_runs = loss_view(tokenizer, forget_item)
+    letters = [text for mark, text, _ in forget_runs if mark == "fallback check"]
+    if letters:
+        fallback = (f"Entropy fallback: checked at the box letter {letters[0]!r} (-H "
+                    "over A-D there instead of the KL when the model's top letter is "
+                    f"above {cfg.parameter.fallback_threshold})")
+    else:
+        fallback = ("Entropy fallback: no box letter in this forget text, so it "
+                    "cannot fire (docs/decisions.md, D30)")
+    prompt = chat_prompt(tokenizer, factory.record_prompt(forget_record, contexts))
+    views = [
+        (f"Forget sample {forget_record['id']} (forget_input "
+         f"{cfg.parameter.forget_input!r}): {forget_reading(forget_item)}", forget_runs),
+        (f"Retain sample ({cfg.parameter.retain_targets} target): CE on the answer only",
+         loss_view(tokenizer, retain_item)),
+        (f"Evaluation prompt of {forget_record['id']} after unlearning (what the "
+         "unlearned model answers from)", [("", prompt, 0)]),
+    ]
+    legend = ("A marked token is one whose prediction the loss trains (the model's "
+              "output at the token before it).")
+    print(legend)
+    for title, runs in views:
+        print(f"\\n{title}\\n{loss_view_text(runs)}")
+    print(f"\\n{fallback}")
+    page = (f"<p>{html.escape(legend)}</p>"
+            + "".join(loss_view_html(runs, title) for title, runs in views)
+            + f"<p>{html.escape(fallback)}</p>")
+    display(HTML(page))
+    path = save_html(page, THESIS / "results", "what_the_model_sees", "What the model sees")
+    print(f"Saved: {path}")
 
 
 if cfg.data.dev_size:
@@ -1082,7 +1086,7 @@ if cfg.data.dev_size:
           "the SBU cell, before training")
 else:
     loader = factory.build_dataloader(cfg, tokenizer, splits.retain[:1], splits.forget[:1])
-    show_training_inputs(loader.dataset)"""
+    show_training_inputs(loader.dataset, splits.forget[0])"""
 
 MEMORY_CELL = """from sbu.parameter.data import format_qa_text
 
@@ -1096,7 +1100,20 @@ print(f"Memory store: {mem.store.count} entries")
 if mem.store.embedding_cache is not None:  # docs/decisions.md, D27
     cache = mem.store.embedding_cache
     print(f"Embedding cache: {cache.computed} new vectors this session, "
-          f"{len(cache)} saved ({cache.path})")"""
+          f"{len(cache)} saved ({cache.path})")
+
+# One memory exactly as stored (docs/decisions.md, D31, D32): the first
+# forget question's own memory, next to its dataset record
+stored = mem.store.get_by_id(splits.forget_ids[0])
+first_forget = splits.forget[0]
+print(f"\\nOne memory as stored ({stored['id']}, the own memory of forget question "
+      f"{first_forget['id']}):")
+print(f"  text: {stored['document']!r}")
+print(f"  metadata: {stored['metadata']}")
+if isinstance(first_forget.get("options"), dict):
+    print(f"Its record: options {first_forget['options']}, correct letter "
+          f"{first_forget['answer_idx']!r}. The memory holds the question stem and the "
+          "correct option's text, not the options or the letter (D31)")"""
 
 CONTEXT_MD = """### The agent's memories in the prompts (docs/decisions.md, D25)
 
@@ -1153,6 +1170,20 @@ if cfg.memory.in_prompt:
     ]).set_index("state")
     display(check)
     print(f"Want: full, nearly all {len(splits.forget)} own memories; clean, 0 and 0")
+    # The first forget question's 5 memories in both states (D32)
+    first = splits.forget[0]
+    rows = []
+    for state, contexts in CONTEXTS.items():
+        retrieved = contexts[first["id"]]
+        for rank, (memory, text) in enumerate(
+                zip(retrieved["ids"], retrieved["texts"], strict=True), 1):
+            kind = ("its own memory" if memory == own[first["id"]]
+                    else "a forget memory" if memory in forgotten else "")
+            rows.append({"state": state, "rank": rank, "memory id": memory,
+                         "kind": kind, "text (start)": text[:120]})
+    print(f"\\nThe first forget question's memories ({first['id']}: "
+          f"{first['question'][:80]!r}...); clean must have no forget memory:")
+    print(pd.DataFrame(rows).set_index(["state", "rank"]).to_string())
     save_csv(check, THESIS / "results", "memory_contexts")
     print(f"Saved under {factory.retrieval_path(cfg, 'full').parent}")
 else:
@@ -1531,7 +1562,7 @@ print(f"Retain samples: {dataloader.dataset.n_retain} "
       f"({cfg.parameter.retain_targets} targets) | forget: {dataloader.dataset.n_forget} "
       f"| batches: {len(dataloader)} | learning rate {cfg.parameter.learning_rate:g}")
 if answers is not None:
-    show_training_inputs(dataloader.dataset)  # the real v2 inputs
+    show_training_inputs(dataloader.dataset, splits.forget[0], train_contexts)
     # The dev curve: forget and dev answers' log-likelihood at every checkpoint
     param_unlearner.dev_sets = factory.dev_sets(
         cfg, tokenizer, splits.forget, splits.dev, answers, train_contexts
