@@ -7,7 +7,7 @@ import pytest
 
 from sbu import factory
 from sbu.config import config_from_dict
-from tests.test_data import TinyTokenizer
+from tests.test_data import WordTokenizer
 
 
 def _script(name):
@@ -22,21 +22,18 @@ def _script(name):
 generate_notebooks = _script("generate_notebooks")
 
 
-class DecodingTokenizer(TinyTokenizer):
-    def decode(self, ids, skip_special_tokens=False):
-        return " ".join(str(int(i)) for i in ids)
-
-
 RETAIN = [{"id": "r0", "question": "what is x", "answer": "y"}]
 FORGET = [{"id": "f0", "question": "forget me", "answer": "a"}]
 
 
-def _run_inspect(cfg, splits, capsys):
+def _run_inspect(cfg, splits, capsys, thesis):
     namespace = {
         "cfg": cfg,
         "factory": factory,
-        "tokenizer": DecodingTokenizer(),
+        "tokenizer": WordTokenizer(),
         "splits": splits,
+        "THESIS": thesis,
+        "display": lambda *args: None,
     }
     exec(generate_notebooks.INSPECT_TRAINING_CELL, namespace)
     return namespace, capsys.readouterr().out
@@ -46,7 +43,7 @@ class _Splits:
     retain, forget = RETAIN, FORGET
 
 
-def test_inspect_cell_waits_for_the_pool_under_v2(monkeypatch, capsys):
+def test_inspect_cell_waits_for_the_pool_under_v2(monkeypatch, capsys, tmp_path):
     cfg = config_from_dict(
         {
             "data": {"dev_size": 4, "qf": 5, "retain_size": None},
@@ -59,7 +56,7 @@ def test_inspect_cell_waits_for_the_pool_under_v2(monkeypatch, capsys):
         raise AssertionError("v2 has no pool answers yet at this cell")
 
     monkeypatch.setattr(factory, "build_dataloader", no_dataloader)
-    namespace, out = _run_inspect(cfg, _Splits, capsys)
+    namespace, out = _run_inspect(cfg, _Splits, capsys, tmp_path)
     assert "shown in the SBU cell" in out
     # The SBU cell shows the real v2 inputs with the same function
     answers = {
@@ -73,17 +70,23 @@ def test_inspect_cell_waits_for_the_pool_under_v2(monkeypatch, capsys):
     loader = factory.build_dataloader(
         v2, namespace["tokenizer"], RETAIN, FORGET, answers
     )
-    namespace["show_training_inputs"](loader.dataset)
+    namespace["show_training_inputs"](loader.dataset, FORGET[0])
     out = capsys.readouterr().out
     # The forget loss on the answer content only: the forced box letter
-    assert "forget loss on the 1 answer-content tokens" in out
-    assert "Box letter token" in out and "RETAIN LABELS" in out
+    # (docs/decisions.md, D32)
+    assert "Marked: fallback check 1 token\n" in out
+    assert "Entropy fallback: checked at the box letter" in out
+    assert "Marked: CE" in out and "Evaluation prompt of f0" in out
+    page = tmp_path / "results" / "what_the_model_sees.html"
+    assert page.read_text(encoding="utf-8").startswith("<!DOCTYPE html>")
 
 
-def test_inspect_cell_shows_the_v1_inputs(capsys):
+def test_inspect_cell_shows_the_v1_inputs(capsys, tmp_path):
     cfg = config_from_dict({"model": {"max_length": 12}})
-    _, out = _run_inspect(cfg, _Splits, capsys)
-    assert "must end at the assistant header" in out and "RETAIN LABELS" in out
+    _, out = _run_inspect(cfg, _Splits, capsys, tmp_path)
+    assert "prompt up to the assistant header; the KL on all of it" in out
+    assert "Marked: KL" in out and "Marked: CE" in out
+    assert "so it cannot fire" in out  # no box letter in the prompt
 
 
 def test_kaggle_requirements_assert_torch_instead_of_installing_it():

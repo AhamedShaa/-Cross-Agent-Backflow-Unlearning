@@ -1,0 +1,17 @@
+{
+  "run": "medqa_45cf86a4e9",
+  "seed": 42,
+  "learning_rate": 1e-05,
+  "fallback_threshold": 0.5,
+  "lambda_f": 1.5,
+  "temperature": 2.0,
+  "chosen_update": 50,
+  "rule_met": true,
+  "reason": "lowest forget accuracy above the utility floor (forget 0.630 -> 0.620; dev 0.649 -> 0.643)",
+  "halted_at": null,
+  "halt_reason": null,
+  "smoke_test": false,
+  "forget_loss_version": 2,
+  "forget_input": "query",
+  "variant": "query_mem"
+}

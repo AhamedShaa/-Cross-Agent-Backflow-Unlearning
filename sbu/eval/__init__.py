@@ -18,7 +18,7 @@ from .mcq import (
     score_mcq,
 )
 from .mia import compute_mia, per_sample_loss
-from .results import save_csv, save_figure
+from .results import save_csv, save_figure, save_html
 from .sampling import check_splits, letter_shares, order_check, question_lengths
 from .significance import holm, paired_test, paired_tests
 
@@ -47,6 +47,7 @@ __all__ = [
     "question_lengths",
     "save_csv",
     "save_figure",
+    "save_html",
     "score_mcq",
     "strip_think",
 ]

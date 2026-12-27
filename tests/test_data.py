@@ -4,9 +4,13 @@ import pytest
 import torch
 
 from sbu.parameter.data import (
+    NEXT_TOKEN,
     MixedBatchSampler,
     create_dataloader,
     encode_answers,
+    loss_view,
+    loss_view_html,
+    loss_view_text,
     prepare_data,
     split_batch,
 )
@@ -51,7 +55,7 @@ class TinyTokenizer:
             }
         ids, mask = [], []
         for text in texts:
-            toks = [len(w) + 1 for w in text.split()]
+            toks = [self._token(w) for w in text.split()]
             if truncation and len(toks) > max_length:
                 keep_end = self.truncation_side == "left"
                 toks = toks[-max_length:] if keep_end else toks[:max_length]
@@ -69,6 +73,26 @@ class TinyTokenizer:
             "input_ids": torch.tensor(ids),
             "attention_mask": torch.tensor(mask),
         }
+
+    def _token(self, word):
+        return len(word) + 1
+
+
+class WordTokenizer(TinyTokenizer):
+    """TinyTokenizer with a word vocabulary, so ids decode back to words
+    (joined by spaces)."""
+
+    def __init__(self):
+        super().__init__()
+        self.words = ["<pad>"]  # id 0 = pad_id
+
+    def _token(self, word):
+        if word not in self.words:
+            self.words.append(word)
+        return self.words.index(word)
+
+    def decode(self, ids, skip_special_tokens=False):
+        return " ".join(self.words[int(i)] for i in ids)
 
 
 ANSWER = "the answer is y"  # 4 words -> 4 tokens, + "<end>" = 5 labelled
@@ -282,3 +306,86 @@ def test_a_text_over_the_limit_raises_warns_or_is_cut(caplog):
         encoding = encode_answers(tok, item, 6, "warn", "dev curve dev")
     assert encoding["input_ids"].shape[1] == 6  # cut, as before
     assert "1 of 1 dev curve dev texts are longer than max_length 6" in caplog.text
+
+
+# docs/decisions.md, D32: the notebook's view of what each loss trains, from
+# the trainer's own masks
+
+
+def test_loss_view_marks_the_retain_tokens_ce_predicts():
+    tok = WordTokenizer()
+    retain = [{"prompt": "what is x", "answer": ANSWER}]
+    ds = prepare_data(tok, retain, [{"prompt": "forget me"}], max_length=12)
+    assert loss_view(tok, ds[0]) == [
+        ("", "<user> what is x <assistant>", 5),
+        ("CE", "the answer is y <end>", 5),
+    ]
+
+
+def test_loss_view_marks_the_predicted_answer_content():
+    tok = WordTokenizer()
+    answer = " think so </think> box C because cancer"
+    box, cancer = answer.rindex("C"), answer.index("cancer")
+    forget = [
+        {
+            "prompt": "forget me",
+            "answer": answer,
+            "box": (box, box + 1),
+            "spans": [(box, box + 1), (cancer, cancer + 6)],
+        }
+    ]
+    ds = prepare_data(tok, [{"prompt": "q", "answer": ANSWER}], forget, max_length=16)
+    runs = loss_view(tok, ds[1])
+    # The loss at position t trains the prediction of token t + 1: the
+    # marked tokens are the box letter (the fallback check) and the option
+    # text, never the reasoning
+    assert runs == [
+        ("", "<user> forget me <assistant> think so </think> box", 8),
+        ("fallback check", "C", 1),
+        ("", "because", 1),
+        ("KL", "cancer", 1),
+    ]
+    assert sum(n for mark, _, n in runs if mark) == int(ds[1]["loss_mask"].sum())
+
+
+@pytest.mark.parametrize(
+    "item, runs",
+    [
+        # v1: the whole chat prompt
+        (
+            {"prompt": "forget me"},
+            [("", "<user>", 1), ("KL", "forget me <assistant>", 3)],
+        ),
+        # Reading A after its memories: the KL from the query on (kl_text)
+        (
+            {"prompt": "context m1 question q", "kl_text": "question q"},
+            [("", "<user> context m1 question", 4), ("KL", "q <assistant>", 2)],
+        ),
+        # Reading B: the stored memory text, no chat template
+        (
+            {"text": "Question: q Answer: a"},
+            [("", "Question:", 1), ("KL", "q Answer: a", 3)],
+        ),
+    ],
+)
+def test_loss_view_shows_the_prediction_after_a_whole_text(item, runs):
+    # The KL on a whole text covers its last position too: the prediction of
+    # the token after the text
+    tok = WordTokenizer()
+    ds = prepare_data(tok, [{"prompt": "q", "answer": ANSWER}], [item], max_length=12)
+    view = loss_view(tok, ds[1])
+    assert view == runs + [("KL", NEXT_TOKEN, 1)]
+    assert sum(n for mark, _, n in view if mark) == int(ds[1]["loss_mask"].sum())
+
+
+def test_loss_view_text_shortens_long_parts_and_html_keeps_them():
+    runs = [("", "x" * 1000, 1), ("KL", "<b>", 2), ("fallback check", "C", 1)]
+    text = loss_view_text(runs, limit=100)
+    assert text.splitlines()[0] == "Marked: KL 2 tokens, fallback check 1 token"
+    assert "[... 900 characters ...]" in text
+    assert text.endswith("⟦KL: <b>⟧⟦fallback check: C⟧")
+    assert loss_view_text([("", "abc", 0)]) == "No loss\nabc"
+    page = loss_view_html(runs, "A <title>")
+    assert "x" * 1000 in page  # the whole text
+    assert "<sup>KL</sup>&lt;b&gt;" in page and "<b>" not in page
+    assert "A &lt;title&gt;" in page and "<sup>fallback check</sup>C" in page
