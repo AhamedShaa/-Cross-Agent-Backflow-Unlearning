@@ -75,6 +75,20 @@ lora:
     - up_proj
     - down_proj
 
+reencode:                      # kaggle.yaml's settings (D33); the smoke variant
+  enabled: false               # turns it on with 1 epoch
+  epochs: 5
+  warmup_epochs: 1.0
+  learning_rate: 2.0e-4
+  batch_size: 8
+  gradient_accumulation_steps: 4
+  weight_decay: 0.01
+  max_grad_norm: 0.3
+  lora_r: 64
+  lora_alpha: 16
+  lora_dropout: 0.1
+  seed: 42
+
 quantization:
   student_4bit: true
   bnb_quant_type: "nf4"

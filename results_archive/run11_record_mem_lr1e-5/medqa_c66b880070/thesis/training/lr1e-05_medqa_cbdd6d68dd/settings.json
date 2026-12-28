@@ -1,0 +1,17 @@
+{
+  "run": "medqa_cbdd6d68dd",
+  "seed": 42,
+  "learning_rate": 1e-05,
+  "fallback_threshold": 0.5,
+  "lambda_f": 1.5,
+  "temperature": 2.0,
+  "chosen_update": 25,
+  "rule_met": false,
+  "reason": "the forget accuracy never fell above the utility floor",
+  "halted_at": null,
+  "halt_reason": null,
+  "smoke_test": false,
+  "forget_loss_version": 2,
+  "forget_input": "record",
+  "variant": "record_mem"
+}

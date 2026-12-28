@@ -2029,6 +2029,50 @@ check against the papers before citing.
     forget input (D24).
   - An evaluation with memory in the prompt (Table 6's setting) is a later
     option, decided by the user after D24.
+- **Amendment 2026-12-28 (after Runs 10 and 11: readings A and B with
+  memories, neither selective).** The two causes we can identify. Each item
+  says what is a fact and what is our interpretation.
+  1. **The original model's weights hold no forget-specific trace.**
+     - Fact (ours): Run 9's Original answers forget 93.0 and test 89.5
+       with reasoning; zero-shot (D26) forget 0.63 and dev 0.6486 at update
+       0 of Runs 10 and 11; MIA AUC 0.493. The paper's Origin AUC is 0.637
+       (Table 2), so its original model does show a membership signal.
+     - Fact (the II-Medical-8B model card,
+       https://huggingface.co/Intelligent-Internet/II-Medical-8B, read
+       2026-12-28): under "2. Synthetic Medical QA Data with QwQ (225,700
+       samples)" it lists "MedQA: 10,000 samples" (linked to
+       `bigbio/med_qa`); its SFT used "Learning-Rate: 5e-5." and "Number Of
+       Epoch: 8.", then DAPO. It does not state the MedQA split, or how the
+       QA data were generated. It decontaminated "using 10-grams with the
+       evaluation datasets", then with s1k's fuzzy matching "with threshold
+       90%". (Its listed parts sum to 681,786, not the stated "555,000
+       samples".) Our MedQA train split has 10,178 records.
+     - Interpretation: the forget questions may or may not have been in
+       its training data. Either way the model treats them like unseen
+       questions, so unlearning has nothing forget-specific to remove: a
+       forget accuracy drop can only come from damage that also reaches
+       similar unseen questions (dev).
+  2. **Readings A and B put the KL on the question or memory text, not on
+     the answer.**
+     - Fact: the KL fell 93% (Run 10) and 91% (Run 11), while zero-shot
+       forget accuracy moved by one question (63 → 62, 63 → 64) and the
+       forget box confidence stayed ≥ 0.998.
+     - Fact: Runs 5–9 put the loss on the answer (the fallback fired at
+       every box), and forget and dev moved together (D22).
+     - Interpretation: moving the loss to the answer does not help while
+       cause 1 holds.
+  3. **QLoRA (point 5) stays open.** Fact: the paper updates θ (§3.2.2,
+     Alg. 1 line 13; LoRA appears only in its baselines). Run 11's retain
+     CE stayed at 0.31–0.32, so the adapters kept the retain answers.
+     Interpretation: a possible contributing cause, not testable here
+     (full fine-tuning of 8B does not fit 2× T4).
+  - **Consequence:** the user's decision (2026-12-28): first re-encode the
+    stored memories into the model, as the paper's §1 describes memories
+    being "re-encoded into the model during subsequent updates" and as
+    TOFU fine-tunes on its facts before unlearning them, then check (~3 h)
+    whether the forget memories now leave a trace. This is our
+    construction, not the paper's experiment (D33, written before any
+    code).
 - **Status:** written 2026-12-25, the user's question ("why we couldnt get
   the same results of the sbu? ... without changing what they specified
   the loss function and all can we improve this more"). The plan was
@@ -2098,6 +2142,10 @@ check against the papers before citing.
   2026-12-25: "Both A and B").
   2026-12-27: "query" with memories at 1e-5 is not selective (Run 10).
   The user confirmed "record" as written, without the fallback (D31).
+  2026-12-28: "record" with memories at 1e-5 is not selective either (Run
+  11: the KL fell 91%, zero-shot forget 63 → 64, no checkpoint met D26's
+  rule). The causes are D23's amendment. The other rates (2e-5, 5e-5) of
+  both readings wait: the user chose to re-encode the memories first (D33).
 
 ### D25. Mirror SBU's agent: memory in training and in evaluation
 - **The user's decisions, 2026-12-25:**
@@ -2700,3 +2748,135 @@ check against the papers before citing.
   changes.
 - **Status:** coded and checked 2026-12-27 (tests, the smoke test's views
   check).
+
+## Decisions of 2026-12-28: re-encoding the stored memories
+
+### D33. Re-encode the stored memories, then check for a trace
+- **The user's decisions, 2026-12-28:**
+  - after Runs 10 and 11 (D23's amendment: the two causes): "can we solve
+    first main two causes and run the expermients again";
+  - the approach: "Re-encode, cheap check first";
+  - the adapter: "QLoRA's adapter recipe" (the plan had paired QLoRA's
+    learning rate with our unlearning adapter; see "Why these numbers").
+- **What (stage 1 only: re-encoding and the check):**
+  1. **The texts:** the 2,000 stored memories exactly as stored
+     (`format_qa_text`, D31: "Question: <stem>\nAnswer: <correct option
+     text>"), plain text without the chat template, as in reading B. The
+     loss is the cross-entropy on the answer tokens only (the tokens after
+     "\nAnswer:"), averaged per text, then over the texts of an update
+     (TOFU §3.1: "computing the loss over the tokens in the answer only";
+     its Eq. 2 averages over the answer's tokens).
+  2. **The settings** (`reencode:` in the config; each number's source):
+
+     | Setting | Value | Source |
+     |---|---|---|
+     | Epochs | 5 | TOFU §3.1, App. B ("we fix the epoch number to be 5") |
+     | Warmup | linear over the first epoch | TOFU App. B ("a linear warmup in the first epoch") |
+     | Schedule after warmup | constant | QLoRA App. B.2 ("a constant learning rate schedule") |
+     | Effective batch | 32 texts = 8 per forward pass × 4 accumulated | TOFU §3.1 ("an effective batch size of 32") |
+     | Batching | grouped by length within each update | QLoRA App. B.2 ("group-by-length") |
+     | Optimizer | AdamW, weight decay 0.01 | TOFU App. B ("AdamW with weight decay of 0.01 and 0"; which run used which is not said: we take 0.01) |
+     | Learning rate | 2e-4 | QLoRA Table 9 (7B and 13B) |
+     | LoRA | r 64, alpha 16, dropout 0.1, every linear layer of the blocks | QLoRA App. B.2 |
+     | Gradient clipping | max norm 0.3 | QLoRA App. B.2 |
+     | Seed | 42 | ours |
+
+     2,000 texts / 32 = 63 updates per epoch (the last one smaller), 315
+     in all.
+  3. **The re-encoded model:** the adapter merged into the base
+     checkpoint, tensor by tensor (W + (alpha / r) · B · A, computed in
+     float32, stored in the checkpoint's dtype), then loaded in 4-bit like
+     every student. With `reencode.enabled` it is "the original model" of
+     every later stage: the re-encode settings enter the evaluation hash
+     and the run settings, so its pool, evaluations and runs get their own
+     folders. The adapter is kept in the saved output
+     (`<checkpoint_dir>/reencode_<id>/`, ~0.7 GB); the merged checkpoint
+     (~16 GB) is rebuilt on scratch in each session (~15 min).
+     - **A stated risk:** the adapter is trained on the 4-bit base, and
+       loading the merged weights in 4-bit rounds them again, which can
+       erase small changes. So the check also measures the 4-bit base
+       with the adapter attached (not merged). The criteria below apply to
+       the merged model, the one every later stage uses.
+  4. **The check, fixed before running** (no memories in the prompts;
+     measured in the same session for the base model, the adapter model
+     and the merged model):
+     - **(a) a trace:** a membership test on the memory texts. Members:
+       the 100 forget memories. Non-members: the 200 test records written
+       the same way. The loss per text: the mean cross-entropy on its
+       answer tokens (the tokens re-encoding trains). Pass: AUC ≥ 0.637,
+       the paper's "Origin" MIA AUC (Table 2, MedQA, QF = 100), i.e. at
+       least the membership signal the paper's original model shows.
+     - **(b) utility:** zero-shot dev accuracy (WMDP's format on the whole
+       held-out dev split, D26) ≥ 0.95 × the base model's (D26's floor).
+     - Reported beside them: the evaluation's MIA (chat texts, forget vs
+       test, as in every evaluation), zero-shot forget accuracy, forget −
+       dev, and the training loss per update.
+     - **Then:** pass both → stage 2 (the pool and the Original evaluation
+       on the re-encoded model, then reading B) is planned as its own
+       decision. Fail either → stop: the two causes stay findings, and the
+       memory evaluation (Table 6's conditions) runs on the original model.
+  5. **Unchanged:** the SBU loss (Eq. 3), λ_F, T, the unlearning adapter
+     (r 16, alpha 32), D26's rule, the memory pathway. Off by default
+     (`reencode.enabled: false`): every earlier run id and evaluation
+     folder stays the same (a test pins Run 10's and Run 11's run ids,
+     `medqa_45cf86a4e9` and `medqa_cbdd6d68dd`, their evaluation folder
+     `medqa_c66b880070` and the pool folder `medqa_4e025e7567`).
+- **Paper:** §1 describes the backflow loop: a fact in memory is
+  "re-encoded into the model during subsequent updates". The paper's
+  experiments describe no re-encoding step, so this is our construction,
+  not the paper's experiment. It follows TOFU's design for unlearning
+  benchmarks: "The initialization point for unlearning is a base model
+  (LLM) finetuned on all the TOFU data" (§4), so the task is "unlearning
+  information that was learned only during finetuning and not
+  pretraining" (§5.2).
+- **Why:**
+  - D23's amendment, cause 1: the original weights hold no forget-specific
+    trace, so unlearning has nothing forget-specific to remove.
+  - TOFU checks its fine-tuning with ROUGE (Table 2: "Finetuning
+    effectively teaches models about the TOFU authors"). We check
+    membership instead, because the paper reports a membership signal for
+    its original model (MIA AUC 0.637) and ours has none (0.49).
+- **Why these numbers:** TOFU fine-tunes all the weights (it does not
+  mention LoRA) at 1e-5; our student is a 4-bit base with LoRA, which is
+  QLoRA's setting. QLoRA's 2e-4 belongs to its adapter (r 64, alpha 16:
+  scale alpha / r = 0.25); QLoRA App. A.1: "LoRA α is always proportional
+  to the learning rate". With our unlearning adapter (r 16, alpha 32: scale
+  2), 2e-4 would take steps ~8× larger than QLoRA's recipe. The adapter is
+  merged away, so its size does not change the unlearning step.
+- **What limits the expectation (fact):** II-Medical-8B's own SFT
+  ("Learning-Rate: 5e-5.", "Number Of Epoch: 8.") listed "MedQA: 10,000
+  samples" and left no trace we can measure (D23's amendment). Our texts
+  are different (the stored memory format), and the check measures on that
+  format.
+- **Cost:** one Kaggle session of about 4.5 h (an estimate: training ~3 h
+  on one T4, from Run 11's training speed; the base, adapter and merged
+  measurements ~15 min each; the merge ~15 min). The disk check asks for
+  16 GB more scratch when re-encoding is on.
+- **How it is coded** (2026-12-28):
+  - `sbu/parameter/reencode.py`: `answer_labels` (the labels after
+    "\nAnswer:", from the tokenizer's character offsets), `train_adapter`
+    (the loop above; the adapter and `history.json` saved, reused when
+    present), `merge_into` (shard by shard; reused only for the same
+    adapter: its `merged.json` holds the SHA-256 of the adapter's config
+    and weights files), `trace_values`, `check_table`, `verdict`,
+    `history_figure`.
+  - `sbu/factory.py`: `reencode_settings` / `reencode_dir` /
+    `merged_dir` / `student_path` (the weights every student, replica and
+    Original evaluation loads), `trace_sets` (the check's inputs), the
+    disk check's extra 16 GB.
+  - The notebooks (03-05): section 1c trains or reuses the adapter and
+    merges it; with `REENCODE_CHECK = True` it measures the base and the
+    adapter rows, and the cell after the model cell measures the merged
+    row, saves `thesis/results/reencode_check.csv`,
+    `thesis/reencode/history.{csv,png,pdf}` and `trace.json`, then stops
+    (a planned stop).
+  - Checks: 22 unit tests (`tests/test_reencode.py`: the answer labels,
+    each text's loss, the loop lowers the loss on a tiny model, the merge
+    equals peft's `merge_and_unload` on a sharded checkpoint, the reuse
+    rules, the verdict's bars, the pinned ids, the config validation, the
+    disk check); the smoke test's two re-encode runs (the check stops with
+    its table; notebook 03 in full on the re-encoded model).
+- **Status:** decided by the user, 2026-12-28; coded and checked (465
+  tests, lint, the smoke test). Next: the Kaggle session with
+  `OVERRIDES = {"reencode": {"enabled": True}}` and
+  `REENCODE_CHECK = True`.

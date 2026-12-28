@@ -1,0 +1,4 @@
+learning_rate,run,chosen_update,rule_met,forget_drop,dev_full_drop,halted_at,halt_reason,last_update
+1e-05,medqa_324d317a55,20.0,True,0.011572975797191399,0.0369186458637113,40,over-damage,40
+2e-05,medqa_98c43d5619,10.0,True,0.011952390535880899,0.04066387791249121,30,over-damage,30
+5e-05,medqa_855be20827,,False,,,20,over-damage,20

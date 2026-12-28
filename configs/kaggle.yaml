@@ -102,6 +102,24 @@ lora:
     - up_proj
     - down_proj
 
+# Re-encoding the stored memories before unlearning (docs/decisions.md, D33;
+# our construction): its own LoRA adapter, merged into the base. Off: every
+# earlier run id and evaluation folder is unchanged. A session turns it on
+# with OVERRIDES = {"reencode": {"enabled": True}}.
+reencode:
+  enabled: false
+  epochs: 5                    # TOFU §3.1, App. B
+  warmup_epochs: 1.0           # TOFU App. B: linear warmup over the first epoch
+  learning_rate: 2.0e-4        # QLoRA Table 9 (7B, 13B); constant after the warmup
+  batch_size: 8                # 8 x 4 = TOFU's effective batch 32
+  gradient_accumulation_steps: 4
+  weight_decay: 0.01           # TOFU App. B
+  max_grad_norm: 0.3           # QLoRA App. B.2
+  lora_r: 64                   # QLoRA App. B.2 (<= 13B): r 64, alpha 16, dropout 0.1
+  lora_alpha: 16
+  lora_dropout: 0.1
+  seed: 42
+
 quantization:
   student_4bit: true
   bnb_quant_type: "nf4"

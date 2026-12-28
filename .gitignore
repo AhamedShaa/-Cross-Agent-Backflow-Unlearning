@@ -13,6 +13,8 @@ vast_backup/
 !results_archive/**
 # Analysis figures and tables ARE committed (scripts/stopping_analysis.py)
 !docs/figures/**
+# The thesis folder IS committed (scripts/thesis_assets.py)
+!thesis_assets/**
 # Local copies of the papers: never committed (docs/paper_facts.md)
 papers/
 
