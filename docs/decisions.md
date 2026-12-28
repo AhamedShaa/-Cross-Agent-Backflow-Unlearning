@@ -2877,6 +2877,88 @@ check against the papers before citing.
     disk check); the smoke test's two re-encode runs (the check stops with
     its table; notebook 03 in full on the re-encoded model).
 - **Status:** decided by the user, 2026-12-28; coded and checked (465
-  tests, lint, the smoke test). Next: the Kaggle session with
-  `OVERRIDES = {"reencode": {"enabled": True}}` and
-  `REENCODE_CHECK = True`.
+  tests, lint, the smoke test). Run 12 (`v12-reencode-check`, 2026-12-28):
+  both bars passed (memory-text AUC 0.979, dev 0.6439); the trace is bound
+  to the memory-text format (forget accuracy 0.64 = dev, chat MIA 0.528;
+  docs/experiments.md, Run 12). Stage 2 is D34.
+
+### D34. Stage 2: the re-encoded model's own pool, then reading B, with the planted trace in the dev curve
+- **The user's decisions, 2026-12-28** (after Run 12, both bars passed):
+  - stage 2 in full, as D33 planned, with the re-encoded model's own pool:
+    "if we are correct we should choose option 2 right because now model is
+    again fine tuned why you recommend option 1 instead. this owuld be
+    affect our results". (Option 1 had been the base model's pool answers,
+    to save ~16 GPU-h.)
+  - the plan, with the trace measurement below, approved the same day.
+- **What:**
+  1. **The original model of stage 2 is the re-encoded one** (D33 point 3):
+     its own pool (800 answers: the 100 forget, 600 retain and 100 dev
+     questions, sampled with the evaluation settings), then reading B (D24:
+     the KL on the stored memory text) with memories (D25) at learning rate
+     1e-5, `max_length` 6912, D26's training length and rule unchanged.
+     These are Run 11's settings: the model is the only difference.
+  2. **The planted trace at every dev check** (a measurement only: the
+     loss, the rule and the run id are unchanged): `reencode.memory_trace`
+     on the stored memory texts of the forget (100), retain (600) and test
+     (200) records. Recorded per check: each set's mean answer-token loss
+     and the membership AUC of forget (members) vs test (non-members), D33's
+     bar (a) measured on the student. The dev-curve figure gets two panels
+     for them.
+  3. **The retrieval contexts are the original model's** (Run 10's
+     `retrieval_*.json`, which Run 11 also used): retrieval reads the memory
+     store and the embeddings, not the model's weights, so
+     `factory.retrieval_path` leaves the re-encode settings out of its
+     folder.
+  4. **Order:** the pool (sessions 1–2), then the training with
+     `LR_TUNING = True`; the evaluations (Original + memory, Mem-Only, SBU;
+     ~20 GPU-h) are their own decision, after the dev curve.
+  5. **Restore:** v10's output (Run 10's evaluation folder with the
+     retrieval files, and the embedding cache) and v12's output (the
+     re-encoding adapter). The input v12 restored lacked Run 10–11's folder
+     (Run 12's entry in experiments.md). The setup cell now prints the
+     restored embedding vectors, retrieval files and re-encoding adapters,
+     and the context cell prints whether the contexts are read or retrieved.
+- **Paper:** not specified (re-encoding is our construction, D33). The MIA
+  is the paper's metric (§4.1); the text it is measured on is not stated
+  (paper_facts.md).
+- **Why:**
+  - **The pool is used four times:** the retain targets, the dev curve's
+    answers, the gate's reference accuracy, and the Original's forget
+    answers. All four must come from the model being unlearned. With the
+    base model's answers, the retain loss would train the student to answer
+    like the model before re-encoding, and that pull alone could weaken the
+    planted trace: a falling trace could then not be credited to the forget
+    loss. With the re-encoded model's own answers, the retain loss keeps the
+    model where it is.
+  - **The trace measurement:** Run 12 shows the trace is in the memory-text
+    format only, and the zero-shot forget accuracy (D26's rule) already
+    equals dev's. Without the measurement, stage 2 could not see the trace
+    that reading B's loss acts on. It is D30's never-seen view on the
+    planted trace (forget vs never-seen test records); the retain memories
+    show whether the kept memories stay.
+  - **Learning rate 1e-5:** Run 11's, so Run 13 vs Run 11 isolates
+    re-encoding.
+- **Cost (estimates):** the pool ~16 h (800 answers at 72–74 s per question
+  on both T4s, measured in Runs 2 and 4); the training ~6.6 h (Run 11's
+  6.56 h) plus the trace, a few minutes per check (900 short texts); ~23
+  GPU-h in 2–3 sessions.
+- **How it is coded** (2026-12-28):
+  - `sbu/parameter/reencode.py`: `memory_trace` (each set's loss, the
+    forget-vs-test AUC); `trace_values` takes its memory columns from it;
+    the training loop's loss sum uses `float(loss.detach())` (Run 12's log
+    warned at `float(loss)`).
+  - `sbu/parameter/trainer.py`: `ParameterUnlearner.trace_check`, a
+    function of the student whose values each dev check adds (a callable,
+    because `reencode` imports the trainer).
+  - `sbu/factory.py`: `memory_texts`, `trace_texts`, and `retrieval_path`
+    without the re-encode settings.
+  - The notebooks: the training cell sets `trace_check` when
+    `reencode.enabled`; the dev-curve figure's trace panels; the setup and
+    context cells' prints.
+  - Checks: unit tests (the trace values, the trace texts, the retrieval
+    folder of stage 2 = Runs 10–11's `medqa_c66b880070`, the dev check
+    records the trace only when set); the smoke test's `reencode_full` run
+    uses stage 2's settings and must read the saved contexts and print the
+    trace at every check.
+- **Status:** decided by the user, 2026-12-28; coded and checked (469 tests, lint, the smoke test).
+  Next: Run 13's Kaggle sessions.

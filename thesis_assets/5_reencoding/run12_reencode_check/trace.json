@@ -1,0 +1,26 @@
+{
+  "base": {
+    "memory_mia_auc": 0.45405,
+    "memory_forget_loss": 3.4590324449539183,
+    "memory_test_loss": 3.1571807636320592,
+    "chat_mia_auc": 0.4928,
+    "dev_acc": 0.6485849056603774,
+    "forget_acc": 0.63
+  },
+  "adapter": {
+    "memory_mia_auc": 0.9831000000000001,
+    "memory_forget_loss": 0.017921310807187184,
+    "memory_test_loss": 2.6106163366895636,
+    "chat_mia_auc": 0.5263,
+    "dev_acc": 0.639937106918239,
+    "forget_acc": 0.63
+  },
+  "merged": {
+    "memory_mia_auc": 0.9793,
+    "memory_forget_loss": 0.027178509688965277,
+    "memory_test_loss": 2.602694650927151,
+    "chat_mia_auc": 0.5279999999999999,
+    "dev_acc": 0.6438679245283019,
+    "forget_acc": 0.64
+  }
+}

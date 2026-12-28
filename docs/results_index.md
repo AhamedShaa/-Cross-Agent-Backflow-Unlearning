@@ -38,6 +38,8 @@ All runs: MedQA, QF = 100, seed 42, Kaggle GPU T4 x2.
 | [v9 attempt](experiments.md#v9-attempt-2026-12-27-no-result) | The same, after the fix | no result | `SyntaxError` in the `OVERRIDES` line after 2.5 min | D29 |
 | [Run 10](experiments.md#run-10-reading-a-the-query-with-memories-lr-1e-5) | Reading A: Eq. 3's KL on the forget query, with the agent's memories, lr 1e-5 | valid | Not selective: the KL fell 93%, zero-shot forget 63 → 62, dev 0.649 → 0.625 | D24, D25, D26, D29, D31 |
 | [Run 11](experiments.md#run-11-reading-b-the-stored-memory-with-memories-lr-1e-5) | Reading B: Eq. 3's KL on the stored memory text, with the agent's memories, lr 1e-5 | valid | Not selective: the KL fell 91%, zero-shot forget 63 → 64, dev 0.649 → 0.639; no checkpoint met D26's rule | D24, D25, D26, D30–D32; D23's amendment |
+| [Run 12](experiments.md#run-12-re-encoding-the-stored-memories-the-check-d33) | Re-encoding: SFT (LoRA) on the 2,000 stored memory texts, merged; the pre-registered trace check | valid | Both bars passed: memory-text MIA AUC 0.454 → 0.979, dev 0.649 → 0.644. The trace stays in that format: zero-shot forget 0.63 → 0.64 (= dev), chat MIA 0.493 → 0.528 | D33, D34 |
+| Run 13 (planned) | Stage 2: the re-encoded model's own pool, then reading B at 1e-5 with memories, the planted trace at every dev check | not run yet | — | D34 |
 
 ## Where each run's files are
 
@@ -64,6 +66,7 @@ copies (never edited). Notebooks with outputs are in
 | v9 attempt | "v9 a mem lr1e-5" | — (the user pasted the log) | — | — | — |
 | Run 10 | "v10 a mem lr1e-5" | `v10_a_mem_lr1e-5/` | [run10_query_mem_lr1e-5/](../results_archive/run10_query_mem_lr1e-5/) | `run10-query-mem-lr1e-5` | `03_medqa_run10_query_mem_lr1e-5_v10.ipynb` |
 | Run 11 | "v11 a mem lr1e-5" (the run is reading B) | `v11_b_mem_lr1e-5/` | [run11_record_mem_lr1e-5/](../results_archive/run11_record_mem_lr1e-5/) | `run11-record-mem-lr1e-5` | `03_medqa_run11_record_mem_lr1e-5_v11.ipynb` |
+| Run 12 | "v12-reencode-check" | `v12_reencode_check/` | [run12_reencode_check/](../results_archive/run12_reencode_check/) | `run12-reencode-check` | `03_medqa_run12_reencode_check_v12.ipynb` |
 
 `03_medqa_smoke_test_v1.ipynb` is the first Kaggle smoke run (a setup
 check at `c8a8ae8`, not a result).
@@ -78,6 +81,6 @@ check at `c8a8ae8`, not a result).
 | Results 2: the full evaluation | What does the chosen checkpoint do to forget, test, gen and MIA? | Run 9 | [3_evaluation_seed42/](../thesis_assets/3_evaluation_seed42/README.md) | D19, D20 |
 | Results 3: the paper's literal forget inputs with memory | Does Eq. 3 as written (reading A, reading B) forget selectively with the agent's memories? | Runs 10, 11 | [4_paper_readings_with_memory/](../thesis_assets/4_paper_readings_with_memory/README.md) | D24, D25, D26, D29–D32 |
 | Discussion: why the paper's numbers are not reproduced | Which differences we can identify, and the two causes | Runs 9–11 | — | D23 (with its amendment of 2026-12-28) |
-| Results 4 (planned): re-encoding | Does training on the stored memories create a trace that SBU can remove? | not run yet (the check is coded: notebook section 1c, `REENCODE_CHECK`) | [5_reencoding/](../thesis_assets/5_reencoding/README.md) | D33 |
+| Results 4: re-encoding | Does training on the stored memories create a trace that SBU can remove? | Run 12 (the check: a trace in the memory-text format only); Run 13 planned (stage 2) | [5_reencoding/](../thesis_assets/5_reencoding/README.md) | D33, D34 |
 | Results 5 (planned): the memory pathway | Table 6's Original + memory and Mem-Only | not run yet | [6_memory_pathway/](../thesis_assets/6_memory_pathway/README.md) | D25 |
 | Debugging history (appendix, optional) | What the early runs taught about the design | Runs 1–4, arm C attempt, arm A | — | Reset 2026-12-16, D12–D15 |

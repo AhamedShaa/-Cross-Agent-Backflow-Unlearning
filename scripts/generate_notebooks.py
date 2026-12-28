@@ -558,12 +558,20 @@ if IN_KAGGLE:
             print(f"Copying {source}/{folder} to /kaggle/working...", flush=True)
             shutil.copytree(f"{source}/{folder}", f"/kaggle/working/{folder}",
                             dirs_exist_ok=True)
-    # What was restored: the pool and the original model's shared answers
+    # What was restored: the pool and the original model's shared answers,
+    # the embedding cache and the retrieval contexts (memory sessions, D31),
+    # the re-encoding adapters (D33)
     restored = "/kaggle/working/sbu_results"
     for path in sorted(glob.glob(f"{restored}/pool/*/pool_generations.jsonl")
                        + glob.glob(f"{restored}/shared/*/*_generations.jsonl")):
         with open(path, encoding="utf-8") as f:
             print(f"Restored {sum(1 for _ in f)} answers: {path}", flush=True)
+    for path in sorted(glob.glob(f"{restored}/embeddings/*.jsonl")):
+        with open(path, encoding="utf-8") as f:
+            print(f"Restored {sum(1 for _ in f)} embedding vectors: {path}", flush=True)
+    for path in sorted(glob.glob(f"{restored}/*/retrieval_*.json")
+                       + glob.glob("/kaggle/working/sbu_checkpoints/reencode_*/")):
+        print(f"Restored: {path}", flush=True)
 
 if IN_KAGGLE:
     repo = f"{SCRATCH}/sbu-project"
@@ -1266,6 +1274,12 @@ if cfg.memory.in_prompt:
         clean.unlearner.unlearn(splits.forget_ids)
         return clean.retriever
 
+    # Retrieval reads the memory store, not the weights: a re-encoded model
+    # reads the original model's saved contexts (D34)
+    for state in ("full", "clean"):
+        path = factory.retrieval_path(cfg, state)
+        print(f"Retrieval contexts ({state}): "
+              + ("read from" if path.exists() else "retrieved now into") + f" {path}")
     CONTEXTS = {
         "full": factory.memory_contexts(
             lambda: mem.retriever, questions, factory.retrieval_path(cfg, "full"),
@@ -1301,7 +1315,6 @@ if cfg.memory.in_prompt:
           f"{first['question'][:80]!r}...); clean must have no forget memory:")
     print(pd.DataFrame(rows).set_index(["state", "rank"]).to_string())
     save_csv(check, THESIS / "results", "memory_contexts")
-    print(f"Saved under {factory.retrieval_path(cfg, 'full').parent}")
 else:
     print("memory.in_prompt is false: the prompts carry no memories")"""
 
@@ -1698,6 +1711,17 @@ if answers is not None:
         print(f"Probes (zero-shot, D26): dev {len(utility)} questions (the whole "
               f"held-out split), forget {len(splits.forget)}; WMDP's format decides, "
               "ZeroThink is recorded beside it")
+    if cfg.reencode.enabled:
+        # The planted trace at every check (D34, a measurement only): the
+        # answer-token loss of the forget, retain and test memory texts, and
+        # the membership AUC of forget vs test (D33's check, on the student;
+        # reencode is imported in section 1c)
+        texts = factory.trace_texts(splits)
+        param_unlearner.trace_check = lambda student: reencode.memory_trace(
+            student, tokenizer, texts, cfg.eval.batch_size)
+        print("Trace (D34): memory texts of "
+              + ", ".join(f"{name} {len(group)}" for name, group in texts.items())
+              + " at every check")
 
 if (SMOKE_TEST or cfg.memory.in_prompt) and answers is not None:
     # Memory test: one forward + backward on the longest retain and the
@@ -1776,8 +1800,14 @@ if cfg.parameter.max_updates:
     })
 
     # Dev curve: the rule's zero-shot accuracies (D26), and the answers'
-    # log-likelihood drops from update 0 as a diagnostic
-    fig, (ax_acc, ax_ll) = plt.subplots(1, 2, figsize=(13, 4))
+    # log-likelihood drops from update 0 as a diagnostic; with re-encoding
+    # also the planted trace on the memory texts (D34), one y-axis per panel
+    traced = "memory_mia_auc" in curve[0]
+    if traced:
+        fig, ((ax_acc, ax_ll), (ax_auc, ax_mem)) = plt.subplots(
+            2, 2, figsize=(13, 8), layout="constrained")
+    else:
+        fig, (ax_acc, ax_ll) = plt.subplots(1, 2, figsize=(13, 4))
     updates = [p["update"] for p in curve]
     for name, label in (("dev_acc", "dev (utility)"), ("forget_acc", "forget")):
         (line,) = ax_acc.plot(updates, [p[name] for p in curve], marker="o", label=label)
@@ -1794,7 +1824,22 @@ if cfg.parameter.max_updates:
                         ("dev_full", "dev (full answers)")):
         ax_ll.plot(updates, [curve[0][name] - p[name] for p in curve], marker="o",
                    label=label)
-    for axis in (ax_acc, ax_ll):
+    panels = [ax_acc, ax_ll]
+    if traced:
+        ax_auc.plot(updates, [p["memory_mia_auc"] for p in curve], marker="o",
+                    label="forget vs test memories")
+        ax_auc.axhline(0.5, color="grey", linestyle=":", label="chance (never seen)")
+        ax_auc.axhline(reencode.PAPER_ORIGIN_MIA_AUC, color="red", linestyle=":",
+                       label=f"the paper's Origin ({reencode.PAPER_ORIGIN_MIA_AUC})")
+        ax_auc.set_ylabel("membership AUC on the memory texts")
+        ax_auc.set_title("The planted trace: membership (D34)")
+        for name in ("forget", "retain", "test"):
+            ax_mem.plot(updates, [p[f"memory_{name}_loss"] for p in curve], marker="o",
+                        label=f"{name} memories")
+        ax_mem.set_ylabel("answer-token loss on the memory texts")
+        ax_mem.set_title("The planted trace: the memories' loss (D34)")
+        panels += [ax_auc, ax_mem]
+    for axis in panels:
         if choice["update"] is not None:
             axis.axvline(choice["update"], color="grey", linestyle="--", label="chosen")
         if halt["halted_at"] is not None:

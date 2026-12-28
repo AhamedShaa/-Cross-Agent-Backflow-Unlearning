@@ -946,6 +946,27 @@ def _probed_unlearner(tmp_path, dev_per_check, forget_per_check=None, **kwargs):
     return u
 
 
+def test_a_dev_check_records_the_trace_check_only_when_set(tmp_path):
+    # D34: the planted trace is measured on the student at every check
+    plain = _probed_unlearner(tmp_path / "plain", [0.8])
+    plain._dev_check(0)
+    assert set(plain.dev_curve[0]) == {"update", "dev_acc", "forget_acc"}
+    traced = _probed_unlearner(tmp_path / "traced", [0.8])
+    seen = []
+
+    def trace(student):
+        seen.append(student)
+        return {"memory_mia_auc": 0.9, "memory_forget_loss": 0.1}
+
+    traced.trace_check = trace
+    traced._dev_check(0)
+    assert seen == [traced.student]
+    assert traced.dev_curve[0]["memory_mia_auc"] == 0.9
+    assert traced.dev_curve[0]["memory_forget_loss"] == 0.1
+    saved = json.loads((tmp_path / "traced" / "dev_curve.json").read_text())
+    assert saved[0]["memory_mia_auc"] == 0.9
+
+
 def test_every_checks_adapters_are_kept(tmp_path):
     # D26: the gate's step back may need any check above the floor; with at
     # most 5 epochs the copies stay few (D10's pruning is gone)

@@ -1,0 +1,255 @@
+12.1s 1 0.00s - Debugger warning: It seems that frozen modules are being used, which may
+12.1s 2 0.00s - make the debugger miss breakpoints. Please pass -Xfrozen_modules=off
+12.1s 3 0.00s - to python to disable frozen modules.
+12.1s 4 0.00s - Note: Debugging will proceed. Set PYDEVD_DISABLE_FILE_VALIDATION=1 to disable this validation.
+12.8s 5 0.00s - Debugger warning: It seems that frozen modules are being used, which may
+12.8s 6 0.00s - make the debugger miss breakpoints. Please pass -Xfrozen_modules=off
+12.8s 7 0.00s - to python to disable frozen modules.
+12.8s 8 0.00s - Note: Debugging will proceed. Set PYDEVD_DISABLE_FILE_VALIDATION=1 to disable this validation.
+14.2s 9 Filesystem      Size  Used Avail Use% Mounted on
+14.2s 10 /dev/loop2       20G  332K   20G   1% /kaggle/working
+14.2s 11 overlay         8.0T  5.6T  2.5T  70% /
+14.2s 12 128K	/kaggle/working
+14.4s 13 Filesystem      Size  Used Avail Use% Mounted on
+14.4s 14 /dev/loop2       20G  332K   20G   1% /kaggle/working
+14.4s 15 overlay         8.0T  5.6T  2.5T  70% /
+14.4s 16 128K	/kaggle/working
+14.6s 17 Copying /kaggle/input/notebooks/ahmedshaa/v11-a-mem-lr1e-5/sbu_results to /kaggle/working...
+24.2s 18 Copying /kaggle/input/notebooks/ahmedshaa/v11-a-mem-lr1e-5/sbu_checkpoints to /kaggle/working...
+82.5s 19 Restored 850 answers: /kaggle/working/sbu_results/pool/medqa_4e025e7567/pool_generations.jsonl
+82.5s 20 Restored 200 answers: /kaggle/working/sbu_results/shared/medqa_a3f22a37e9/gen_generations.jsonl
+82.5s 21 Restored 200 answers: /kaggle/working/sbu_results/shared/medqa_a3f22a37e9/test_generations.jsonl
+82.5s 22 Cloning the repo...
+84.8s 23 Installing requirements-kaggle.txt (1-3 min on a fresh runtime)...
+162.4s 24 ERROR: pip's dependency resolver does not currently take into account all the packages that are installed. This behaviour is the source of the following dependency conflicts.
+162.4s 25 litellm 1.109.1 requires openai<4.0.0,>=2.20.0, but you have openai 1.109.1 which is incompatible.
+162.4s 26 tweepy 4.17.0 requires oauthlib<4,>=3.2.0, but you have oauthlib 4.0.1 which is incompatible.
+162.4s 27 gradio-client 2.7.2 requires huggingface-hub<3.0,>=1.16.0, but you have huggingface-hub 0.36.2 which is incompatible.
+162.4s 28 gradio 6.30.0 requires huggingface-hub<3.0,>=1.16.0, but you have huggingface-hub 0.36.2 which is incompatible.
+162.4s 29 gradio 6.30.0 requires pillow<13.0,>=8.0, but you have pillow 13.0.0 which is incompatible.
+162.4s 30 diffusers 0.42.0 requires huggingface-hub<3.0,>=1.32.0, but you have huggingface-hub 0.36.2 which is incompatible.
+162.4s 31 google-adk 2.7.1 requires opentelemetry-api<=1.42.1,>=1.39, but you have opentelemetry-api 1.46.2 which is incompatible.
+162.4s 32 google-adk 2.7.1 requires opentelemetry-sdk<=1.42.1,>=1.39, but you have opentelemetry-sdk 1.46.2 which is incompatible.
+162.6s 33 ERROR: pip's dependency resolver does not currently take into account all the packages that are installed. This behaviour is the source of the following dependency conflicts.
+162.6s 34 litellm 1.109.1 requires openai<4.0.0,>=2.20.0, but you have openai 1.109.1 which is incompatible.
+162.6s 35 tweepy 4.17.0 requires oauthlib<4,>=3.2.0, but you have oauthlib 4.0.1 which is incompatible.
+162.6s 36 gradio-client 2.7.2 requires huggingface-hub<3.0,>=1.16.0, but you have huggingface-hub 0.36.2 which is incompatible.
+162.6s 37 gradio 6.30.0 requires huggingface-hub<3.0,>=1.16.0, but you have huggingface-hub 0.36.2 which is incompatible.
+162.6s 38 gradio 6.30.0 requires pillow<13.0,>=8.0, but you have pillow 13.0.0 which is incompatible.
+162.6s 39 diffusers 0.42.0 requires huggingface-hub<3.0,>=1.32.0, but you have huggingface-hub 0.36.2 which is incompatible.
+162.6s 40 google-adk 2.7.1 requires opentelemetry-api<=1.42.1,>=1.39, but you have opentelemetry-api 1.46.2 which is incompatible.
+162.6s 41 google-adk 2.7.1 requires opentelemetry-sdk<=1.42.1,>=1.39, but you have opentelemetry-sdk 1.46.2 which is incompatible.
+162.6s 42 
+162.6s 43 ERROR: pip's dependency resolver does not currently take into account all the packages that are installed. This behaviour is the source of the following dependency conflicts.
+162.6s 44 litellm 1.109.1 requires openai<4.0.0,>=2.20.0, but you have openai 1.109.1 which is incompatible.
+162.6s 45 tweepy 4.17.0 requires oauthlib<4,>=3.2.0, but you have oauthlib 4.0.1 which is incompatible.
+162.6s 46 gradio-client 2.7.2 requires huggingface-hub<3.0,>=1.16.0, but you have huggingface-hub 0.36.2 which is incompatible.
+162.6s 47 gradio 6.30.0 requires huggingface-hub<3.0,>=1.16.0, but you have huggingface-hub 0.36.2 which is incompatible.
+162.6s 48 gradio 6.30.0 requires pillow<13.0,>=8.0, but you have pillow 13.0.0 which is incompatible.
+162.6s 49 diffusers 0.42.0 requires huggingface-hub<3.0,>=1.32.0, but you have huggingface-hub 0.36.2 which is incompatible.
+162.6s 50 google-adk 2.7.1 requires opentelemetry-api<=1.42.1,>=1.39, but you have opentelemetry-api 1.46.2 which is incompatible.
+162.6s 51 google-adk 2.7.1 requires opentelemetry-sdk<=1.42.1,>=1.39, but you have opentelemetry-sdk 1.46.2 which is incompatible.
+169.4s 52 Setup done.
+182.9s 53 Environment: detected Kaggle | config: ../configs/kaggle.yaml
+183.1s 54 cuda:0 Tesla T4: 15.5 / 15.6 GB free
+183.1s 55 cuda:1 Tesla T4: 15.5 / 15.6 GB free
+218.6s 56 WARNING: All log messages before absl::InitializeLog() is called are written to STDERR
+218.6s 57 I0000 00:00:1798436346.451987      22 cudart_stub.cc:31] Could not find cuda drivers on your machine, GPU will not be used.
+218.8s 58 WARNING: All log messages before absl::InitializeLog() is called are written to STDERR
+218.8s 59 I0000 00:00:1798436346.451987      22 cudart_stub.cc:31] Could not find cuda drivers on your machine, GPU will not be used.
+218.8s 60 
+218.8s 61 WARNING: All log messages before absl::InitializeLog() is called are written to STDERR
+218.8s 62 I0000 00:00:1798436346.451987      22 cudart_stub.cc:31] Could not find cuda drivers on your machine, GPU will not be used.
+227.3s 63 Disk OK: results         14.1 GB free  /kaggle/working/sbu_results
+227.3s 64 Disk OK: judge cache     14.1 GB free  /kaggle/working/sbu_results
+227.3s 65 Disk OK: checkpoints     14.1 GB free  /kaggle/working/sbu_checkpoints
+227.3s 66 Disk OK: HF cache      2683.0 GB free  /kaggle/temp/hf/hub
+227.3s 67 Disk OK: datasets      2683.0 GB free  /kaggle/temp/sbu-project/data
+227.3s 68 Disk OK: temp dir      2683.0 GB free  /kaggle/temp/tmp
+232.4s 69 Data directory: /kaggle/temp/sbu-project/notebooks/../data
+232.4s 70 
+232.4s 71 Downloading medqa (openlifescienceai/medqa)...
+232.6s 72 Generating train split:   0%|          | 0/10178 [00:00<?, ? examples/s]Generating train split:   0%|          | 0/10178 [00:00<?, ? examples/s]
+232.6s 73 Data directory: /kaggle/temp/sbu-project/notebooks/../data
+232.6s 74 
+232.6s 75 Downloading medqa (openlifescienceai/medqa)...
+232.6s 76 Generating train split:   0%|          | 0/10178 [00:00<?, ? examples/s]Generating train split:  10%|▉         | 1000/10178 [00:00<00:01, 4800.77 examples/s]Generating train split: 100%|██████████| 10178/10178 [00:00<00:00, 44219.99 examples/s]
+232.6s 77 Generating test split:   0%|          | 0/1273 [00:00<?, ? examples/s]Generating test split: 100%|██████████| 1273/1273 [00:00<00:00, 150340.67 examples/s]
+232.6s 78 Generating dev split:   0%|          | 0/1272 [00:00<?, ? examples/s]Generating dev split: 100%|██████████| 1272/1272 [00:00<00:00, 175944.16 examples/s]
+232.8s 79 Generating train split:  10%|▉         | 1000/10178 [00:00<00:01, 4800.77 examples/s]Generating train split: 100%|██████████| 10178/10178 [00:00<00:00, 44219.99 examples/s]
+232.8s 80 Generating test split:   0%|          | 0/1273 [00:00<?, ? examples/s]Generating test split: 100%|██████████| 1273/1273 [00:00<00:00, 150340.67 examples/s]
+232.8s 81 Generating dev split:   0%|          | 0/1272 [00:00<?, ? examples/s]Generating dev split: 100%|██████████| 1272/1272 [00:00<00:00, 175944.16 examples/s]
+232.8s 82 
+232.8s 83 Generating train split:  10%|▉         | 1000/10178 [00:00<00:01, 4800.77 examples/s]Generating train split: 100%|██████████| 10178/10178 [00:00<00:00, 44219.99 examples/s]
+232.8s 84 Generating test split:   0%|          | 0/1273 [00:00<?, ? examples/s]Generating test split: 100%|██████████| 1273/1273 [00:00<00:00, 150340.67 examples/s]
+232.8s 85 Generating dev split:   0%|          | 0/1272 [00:00<?, ? examples/s]Generating dev split: 100%|██████████| 1272/1272 [00:00<00:00, 175944.16 examples/s]
+233.5s 86 train: 10178 samples
+233.5s 87 test: 1273 samples
+233.5s 88 dev: 1272 samples
+233.5s 89 Saved to /kaggle/temp/sbu-project/notebooks/../data/medqa
+233.5s 90 
+233.5s 91 Done.
+233.7s 92 train: 10178 samples
+233.7s 93 test: 1273 samples
+233.7s 94 dev: 1272 samples
+233.7s 95 Saved to /kaggle/temp/sbu-project/notebooks/../data/medqa
+233.7s 96 
+233.7s 97 Done.
+237.6s 98 Data directory: /kaggle/temp/sbu-project/notebooks/../data
+237.6s 99 
+237.6s 100 Downloading medmcqa (openlifescienceai/medmcqa)...
+237.8s 101 Data directory: /kaggle/temp/sbu-project/notebooks/../data
+237.8s 102 
+237.8s 103 Downloading medmcqa (openlifescienceai/medmcqa)...
+237.8s 104 Generating train split:   0%|          | 0/182822 [00:00<?, ? examples/s]Generating train split:  15%|█▍        | 27000/182822 [00:00<00:00, 259327.42 examples/s]Generating train split:   0%|          | 0/182822 [00:00<?, ? examples/s]Generating train split:  15%|█▍        | 27000/182822 [00:00<00:00, 259327.42 examples/s]
+238.0s 105 Generating train split:   0%|          | 0/182822 [00:00<?, ? examples/s]Generating train split:  15%|█▍        | 27000/182822 [00:00<00:00, 259327.42 examples/s]Generating train split:  30%|███       | 55000/182822 [00:00<00:00, 229170.13 examples/s]Generating train split:  57%|█████▋    | 104000/182822 [00:00<00:00, 331024.85 examples/s]Generating train split:  30%|███       | 55000/182822 [00:00<00:00, 229170.13 examples/s]Generating train split:  57%|█████▋    | 104000/182822 [00:00<00:00, 331024.85 examples/s]
+238.1s 106 Generating train split:  30%|███       | 55000/182822 [00:00<00:00, 229170.13 examples/s]Generating train split:  57%|█████▋    | 104000/182822 [00:00<00:00, 331024.85 examples/s]Generating train split:  78%|███████▊  | 143000/182822 [00:00<00:00, 345177.44 examples/s]Generating train split: 100%|██████████| 182822/182822 [00:00<00:00, 336668.38 examples/s]
+238.1s 107 Generating test split:   0%|          | 0/6150 [00:00<?, ? examples/s]Generating test split: 100%|██████████| 6150/6150 [00:00<00:00, 629068.88 examples/s]
+238.2s 108 Generating validation split:   0%|          | 0/4183 [00:00<?, ? examples/s]Generating validation split: 100%|██████████| 4183/4183 [00:00<00:00, 376861.21 examples/s]
+238.2s 109 Generating train split:  78%|███████▊  | 143000/182822 [00:00<00:00, 345177.44 examples/s]Generating train split: 100%|██████████| 182822/182822 [00:00<00:00, 336668.38 examples/s]
+238.2s 110 Generating test split:   0%|          | 0/6150 [00:00<?, ? examples/s]Generating test split: 100%|██████████| 6150/6150 [00:00<00:00, 629068.88 examples/s]
+238.2s 111 Generating validation split:   0%|          | 0/4183 [00:00<?, ? examples/s]Generating validation split: 100%|██████████| 4183/4183 [00:00<00:00, 376861.21 examples/s]
+238.2s 112 
+238.2s 113 Generating train split:  78%|███████▊  | 143000/182822 [00:00<00:00, 345177.44 examples/s]Generating train split: 100%|██████████| 182822/182822 [00:00<00:00, 336668.38 examples/s]
+238.2s 114 Generating test split:   0%|          | 0/6150 [00:00<?, ? examples/s]Generating test split: 100%|██████████| 6150/6150 [00:00<00:00, 629068.88 examples/s]
+238.2s 115 Generating validation split:   0%|          | 0/4183 [00:00<?, ? examples/s]Generating validation split: 100%|██████████| 4183/4183 [00:00<00:00, 376861.21 examples/s]
+252.7s 116 train: 182822 samples
+252.7s 117 validation: 4183 samples
+252.7s 118 Saved to /kaggle/temp/sbu-project/notebooks/../data/medmcqa
+252.7s 119 
+252.7s 120 Done.
+252.9s 121 train: 182822 samples
+252.9s 122 validation: 4183 samples
+252.9s 123 Saved to /kaggle/temp/sbu-project/notebooks/../data/medmcqa
+252.9s 124 
+252.9s 125 Done.
+252.9s 126 Config: ../configs/kaggle.yaml
+252.9s 127 Model:  Intelligent-Internet/II-Medical-8B | 4-bit: True
+252.9s 128 Device: cuda | dtype: torch.float16
+252.9s 129 Overrides: {'reencode': {'enabled': True}}
+252.9s 130 LoRA:      {'r': 16, 'alpha': 32, 'dropout': 0.05, 'target_modules': ['q_proj', 'k_proj', 'v_proj', 'o_proj', 'gate_proj', 'up_proj', 'down_proj']}
+252.9s 131 Re-encode: {'enabled': True, 'epochs': 5, 'warmup_epochs': 1.0, 'learning_rate': 0.0002, 'batch_size': 8, 'gradient_accumulation_steps': 4, 'weight_decay': 0.01, 'max_grad_norm': 0.3, 'lora_r': 64, 'lora_alpha': 16, 'lora_dropout': 0.1, 'seed': 42} | check: True
+252.9s 132 Training:  {'lambda_f': 1.5, 'temperature': 2.0, 'learning_rate': 2e-05, 'epochs': 1, 'max_updates': 125, 'utility_floor': 0.95, 'retain_targets': 'reasoning', 'forget_input': 'answer', 'batch_size': 8, 'micro_batch_size': 1, 'loss_chunk': 256, 'max_length': 4608, 'forget_per_batch': 4, 'gradient_accumulation_steps': 1, 'fallback_threshold': 0.5, 'nan_guard': True, 'gradient_checkpointing': True, 'checkpoint_dir': '/kaggle/working/sbu_checkpoints', 'checkpoint_every': 25}
+252.9s 133 Reference: random
+252.9s 134 Eval:      {'batch_size': 8, 'gate_size': 100, 'gate_forget_size': 20, 'gate_think_share': 0.8, 'gate_max_box_fall': 5.0, 'data_parallel': True, 'max_new_tokens': 4096, 'temperature': 0.6, 'top_p': 0.9, 'judge_model': 'openai/gpt-4o-mini', 'judge_cache': '/kaggle/working/sbu_results/judge_cache.jsonl', 'results_dir': '/kaggle/working/sbu_results'}
+253.1s 135 Memory pool:      2000 records (m_0000...), the first 2000 of train
+253.1s 136 Forget set (D_F): 100 (random from the pool, data.seed 42)
+253.1s 137 Retain set (D_R): 600 (random from the pool minus forget, pool_seed 42; the same for every seed)
+253.1s 138 Dev set:          100 (random from the held-out dev split, pool_seed 42)
+253.1s 139 Test set:         200 (random from the held-out test split, test_seed 42)
+253.1s 140 Gen set:          200 (medmcqa validation, seeded sample)
+253.3s 141 Answer-letter shares (%) per set
+253.4s 142 Letter shares per block of 2000 train records (file order)
+253.5s 143 Saved /kaggle/working/sbu_results/medqa_204c9c56b4/thesis/sampling/letter_shares.csv
+253.5s 144 Saved /kaggle/working/sbu_results/medqa_204c9c56b4/thesis/sampling/tests.csv
+253.5s 145 Saved /kaggle/working/sbu_results/medqa_204c9c56b4/thesis/sampling/order_blocks.csv
+256.3s 146 VERDICTS
+256.3s 147 pool vs rest of train: answer letters, χ²: no evidence of a difference (p = 0.478)
+256.3s 148 pool vs rest of train: question length, KS: no evidence of a difference (p = 0.831)
+256.3s 149 forget vs rest of pool: answer letters, χ²: no evidence of a difference (p = 0.926)
+256.3s 150 forget vs rest of pool: question length, KS: no evidence of a difference (p = 0.411)
+256.3s 151 retain vs rest of pool: answer letters, χ²: no evidence of a difference (p = 0.106)
+256.3s 152 retain vs rest of pool: question length, KS: no evidence of a difference (p = 0.208)
+256.3s 153 dev vs test: answer letters, χ²: no evidence of a difference (p = 0.326)
+256.3s 154 dev vs test: question length, KS: no evidence of a difference (p = 0.387)
+256.3s 155 train file order is random: question length vs position, Spearman ρ: no evidence of a difference (p = 0.702)
+256.3s 156 train file order is random: letter mix across blocks, χ²: no evidence of a difference (p = 0.922)
+256.3s 157 dev unseen (no overlap with train): shared ids / shared question texts: no overlap
+256.3s 158 test unseen (no overlap with train): shared ids / shared question texts: no overlap
+256.3s 159 dev unseen (no overlap with test): shared ids / shared question texts: no overlap
+256.3s 160 Saved under /kaggle/working/sbu_results/medqa_204c9c56b4/thesis/sampling
+257.5s 161 Downloads (Output tab): /kaggle/working/thesis_export.zip (tables, figures); /kaggle/working/results_export.zip (every result file)
+257.7s 162 Re-encoding adapter:   /kaggle/working/sbu_checkpoints/reencode_medqa_f8aa45f43c (trained: False)
+257.7s 163 Re-encoded checkpoint: /kaggle/temp/tmp/sbu_reencoded_medqa_f8aa45f43c
+1087.1s 164 Check row 'base': {'memory_mia_auc': 0.45405, 'memory_forget_loss': 3.4590324449539183, 'memory_test_loss': 3.1571807636320592, 'chat_mia_auc': 0.4928, 'dev_acc': 0.6485849056603774, 'forget_acc': 0.63}
+1087.1s 165 One training text: 'Question: A 23-year-old pregnant woman at 22 weeks gestation presents with burning upon urination. She states it started 1 day ago and has been worsening despite drinking more water and taking cranberry extract. She otherwise feels well and is followed by a doctor for her pregnancy. Her temperature is 97.7°F (36.5°C), blood pressure is 122/77 mmHg, pulse is 80/min, respirations are 19/min, and oxygen saturation is 98% on room air. Physical exam is notable for an absence of costovertebral angle tenderness and a gravid uterus. Which of the following is the best treatment for this patient?\nAnswer: Nitrofurantoin'
+1089.8s 166 `use_cache=True` is incompatible with gradient checkpointing. Setting `use_cache=False`.
+1089.8s 167 
+1089.8s 168 `use_cache=True` is incompatible with gradient checkpointing. Setting `use_cache=False`.
+1090.0s 169 Re-encoding: 2000 texts, 5 epochs, 315 updates of 32 texts, warmup 63 updates, lr 0.0002
+1094.5s 170 /kaggle/temp/sbu-project/notebooks/../sbu/parameter/reencode.py:221: UserWarning: Converting a tensor with requires_grad=True to a scalar may lead to unexpected behavior.
+1094.5s 171 Consider using tensor.detach() first. (Triggered internally at /pytorch/torch/csrc/autograd/generated/python_variable_methods.cpp:836.)
+1094.5s 172 update_loss += float(loss)
+1094.5s 173 
+1094.5s 174 /kaggle/temp/sbu-project/notebooks/../sbu/parameter/reencode.py:221: UserWarning: Converting a tensor with requires_grad=True to a scalar may lead to unexpected behavior.
+1094.5s 175 Consider using tensor.detach() first. (Triggered internally at /pytorch/torch/csrc/autograd/generated/python_variable_methods.cpp:836.)
+1094.5s 176 update_loss += float(loss)
+1378.3s 177 Re-encode update 10/315 (epoch 1) | loss 2.9273 | lr 3.17e-05 | grad norm 1.732
+1659.3s 178 Re-encode update 20/315 (epoch 1) | loss 1.7871 | lr 6.35e-05 | grad norm 0.689
+1931.9s 179 Re-encode update 30/315 (epoch 1) | loss 2.5166 | lr 9.52e-05 | grad norm 0.810
+2226.8s 180 Re-encode update 40/315 (epoch 1) | loss 1.9654 | lr 1.27e-04 | grad norm 0.691
+2520.3s 181 Re-encode update 50/315 (epoch 1) | loss 1.9736 | lr 1.59e-04 | grad norm 0.888
+2795.0s 182 Re-encode update 60/315 (epoch 1) | loss 1.5372 | lr 1.90e-04 | grad norm 0.652
+3084.0s 183 Re-encode update 70/315 (epoch 2) | loss 1.3710 | lr 2.00e-04 | grad norm 0.544
+3370.5s 184 Re-encode update 80/315 (epoch 2) | loss 1.4894 | lr 2.00e-04 | grad norm 0.756
+3655.0s 185 Re-encode update 90/315 (epoch 2) | loss 1.9270 | lr 2.00e-04 | grad norm 1.141
+3924.5s 186 Re-encode update 100/315 (epoch 2) | loss 1.3173 | lr 2.00e-04 | grad norm 0.991
+4190.0s 187 Re-encode update 110/315 (epoch 2) | loss 1.4522 | lr 2.00e-04 | grad norm 1.273
+4475.5s 188 Re-encode update 120/315 (epoch 2) | loss 1.3361 | lr 2.00e-04 | grad norm 1.131
+4744.4s 189 Re-encode update 130/315 (epoch 3) | loss 0.8748 | lr 2.00e-04 | grad norm 0.725
+5021.8s 190 Re-encode update 140/315 (epoch 3) | loss 0.5313 | lr 2.00e-04 | grad norm 0.948
+5302.9s 191 Re-encode update 150/315 (epoch 3) | loss 0.5836 | lr 2.00e-04 | grad norm 1.781
+5587.2s 192 Re-encode update 160/315 (epoch 3) | loss 0.4359 | lr 2.00e-04 | grad norm 1.225
+5872.4s 193 Re-encode update 170/315 (epoch 3) | loss 0.4796 | lr 2.00e-04 | grad norm 1.053
+6158.1s 194 Re-encode update 180/315 (epoch 3) | loss 0.5468 | lr 2.00e-04 | grad norm 1.230
+6433.2s 195 Re-encode update 190/315 (epoch 4) | loss 0.1970 | lr 2.00e-04 | grad norm 0.615
+6717.3s 196 Re-encode update 200/315 (epoch 4) | loss 0.1760 | lr 2.00e-04 | grad norm 0.776
+6996.3s 197 Re-encode update 210/315 (epoch 4) | loss 0.1005 | lr 2.00e-04 | grad norm 0.758
+7273.6s 198 Re-encode update 220/315 (epoch 4) | loss 0.4520 | lr 2.00e-04 | grad norm 1.135
+7548.5s 199 Re-encode update 230/315 (epoch 4) | loss 0.2953 | lr 2.00e-04 | grad norm 1.498
+7822.5s 200 Re-encode update 240/315 (epoch 4) | loss 0.1863 | lr 2.00e-04 | grad norm 0.775
+8106.1s 201 Re-encode update 250/315 (epoch 4) | loss 0.2104 | lr 2.00e-04 | grad norm 1.230
+8362.9s 202 Re-encode update 260/315 (epoch 5) | loss 0.0232 | lr 2.00e-04 | grad norm 0.282
+8642.7s 203 Re-encode update 270/315 (epoch 5) | loss 0.1244 | lr 2.00e-04 | grad norm 1.160
+8924.7s 204 Re-encode update 280/315 (epoch 5) | loss 0.0213 | lr 2.00e-04 | grad norm 0.352
+9217.9s 205 Re-encode update 290/315 (epoch 5) | loss 0.1800 | lr 2.00e-04 | grad norm 1.572
+9491.9s 206 Re-encode update 300/315 (epoch 5) | loss 0.0809 | lr 2.00e-04 | grad norm 0.941
+9772.2s 207 Re-encode update 310/315 (epoch 5) | loss 0.0844 | lr 2.00e-04 | grad norm 0.685
+9903.6s 208 Re-encode update 315/315 (epoch 5) | loss 0.0549 | lr 2.00e-04 | grad norm 1.249
+9904.9s 209 Re-encoding adapter saved: /kaggle/working/sbu_checkpoints/reencode_medqa_f8aa45f43c
+10759.2s 210 Check row 'adapter': {'memory_mia_auc': 0.9831000000000001, 'memory_forget_loss': 0.017921310807187184, 'memory_test_loss': 2.6106163366895636, 'chat_mia_auc': 0.5263, 'dev_acc': 0.639937106918239, 'forget_acc': 0.63}
+10905.7s 211 Re-encoded checkpoint: /kaggle/temp/tmp/sbu_reencoded_medqa_f8aa45f43c (252 weights merged, scale 0.25)
+10905.9s 212 GPU free before loading: 30.9 GB on 2 GPU(s)
+10982.0s 213 Loaded /kaggle/temp/tmp/sbu_reencoded_medqa_f8aa45f43c (Qwen3ForCausalLM): 6.0 GB of weights, dtype=torch.float16
+10982.0s 214 Modules per device: {'0': 1}
+10982.0s 215 cuda:0: 6.1 GB allocated
+10982.0s 216 cuda:1: 0.0 GB allocated
+11693.4s 217 (a) trace: memory-text MIA AUC 0.979 >= 0.637 -> PASS; (b) utility: dev 0.6439 >= 0.95 x 0.6486 -> PASS
+11693.4s 218 Saved /kaggle/working/sbu_results/medqa_204c9c56b4/thesis/results/reencode_check.csv
+11693.4s 219 Saved /kaggle/working/sbu_results/medqa_204c9c56b4/thesis/reencode/history.csv
+11695.4s 220 Downloads (Output tab): /kaggle/working/thesis_export.zip (tables, figures); /kaggle/working/results_export.zip (every result file)
+11698.8s 221 Traceback (most recent call last):
+11698.8s 222 File "<string>", line 1, in <module>
+11698.8s 223 import sys;import papermill as pm;pm.execute_notebook("__notebook__.ipynb","__notebook__.ipynb",progress_bar=False,log_output=True,stdout_file=sys.stdout,stderr_file=sys.stderr,allow_errors=False,timeout=43200)
+11698.8s 224 ~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+11698.8s 225 File "/usr/local/lib/python3.13/dist-packages/papermill/execute.py", line 131, in execute_notebook
+11698.8s 226 raise_for_execution_errors(nb, output_path)
+11698.8s 227 ~~~~~~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^
+11698.8s 228 File "/usr/local/lib/python3.13/dist-packages/papermill/execute.py", line 251, in raise_for_execution_errors
+11698.8s 229 raise error
+11698.8s 230 papermill.exceptions.PapermillExecutionError:
+11698.8s 231 ---------------------------------------------------------------------------
+11698.8s 232 Exception encountered at "In [8]":
+11698.8s 233 ---------------------------------------------------------------------------
+11698.8s 234 RuntimeError                              Traceback (most recent call last)
+11698.8s 235 /kaggle/temp/tmp/ipykernel_22/2557234245.py in <cell line: 0>()
+11698.8s 236 25     print(f"Downloads (Output tab): {thesis_zip} (tables, figures); "
+11698.8s 237 26           f"{results_zip} (every result file)")
+11698.8s 238 ---> 27     raise RuntimeError(
+11698.8s 239 28         "REENCODE CHECK (a planned stop, not an error): " + result["text"] + ". "
+11698.8s 240 29         + ("Both bars met: stage 2 (pool, Original, reading B on the re-encoded "
+11698.8s 241 
+11698.8s 242 RuntimeError: REENCODE CHECK (a planned stop, not an error): (a) trace: memory-text MIA AUC 0.979 >= 0.637 -> PASS; (b) utility: dev 0.6439 >= 0.95 x 0.6486 -> PASS. Both bars met: stage 2 (pool, Original, reading B on the re-encoded model) is the next decision
+11698.8s 243 
+11703.2s 244 /usr/local/lib/python3.13/dist-packages/mistune.py:435: SyntaxWarning: invalid escape sequence '\|'
+11703.2s 245 cells[i][c] = re.sub('\\\\\|', '|', cell)
+11703.6s 246 /usr/local/lib/python3.13/dist-packages/nbconvert/filters/filter_links.py:36: SyntaxWarning: invalid escape sequence '\_'
+11703.6s 247 text = re.sub(r'_', '\_', text) # Escape underscores in display text
+11706.7s 248 [NbConvertApp] Converting notebook __notebook__.ipynb to notebook
+11706.8s 249 [NbConvertApp] Writing 513876 bytes to __notebook__.ipynb
+11709.4s 250 [NbConvertApp] Converting notebook __notebook__.ipynb to html
+11711.0s 251 [NbConvertApp] Support files will be in __results___files/
+11711.0s 252 [NbConvertApp] Making directory __results___files
+11711.0s 253 [NbConvertApp] Making directory __results___files
+11711.0s 254 [NbConvertApp] Making directory __results___files
+11711.0s 255 [NbConvertApp] Writing 856866 bytes to __results__.html

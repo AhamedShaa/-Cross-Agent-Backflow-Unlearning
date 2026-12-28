@@ -736,10 +736,14 @@ def retrieval_path(cfg: SBUConfig, state: str) -> Path:
     """<eval folder>/retrieval_<state>.json (D25): the memories retrieved
     for every question in one memory state, "full" (before unlearning) or
     "clean" (after the memory pathway). Per run seed: the clean state
-    depends on the forget set."""
+    depends on the forget set. Retrieval reads the memory store, not the
+    model's weights, so the folder is the one without re-encoding (D34): a
+    re-encoded model reads the same contexts as the original model."""
     if state not in ("full", "clean"):
         raise ValueError("state must be 'full' or 'clean'")
-    return _eval_root(cfg) / f"retrieval_{state}.json"
+    settings = {k: v for k, v in _eval_settings(cfg).items() if k != "reencode"}
+    folder = f"{cfg.data.dataset}_{_digest(settings)}"
+    return _project_path(cfg.eval.results_dir) / folder / f"retrieval_{state}.json"
 
 
 def memory_contexts(
@@ -1255,6 +1259,24 @@ def utility_records(cfg: SBUConfig, test: list[dict]) -> list[dict]:
     return [r for r in load_records(cfg, split) if r["id"] not in test_ids]
 
 
+def memory_texts(records: list[dict]) -> list[str]:
+    """The records as the agent stores them (D31: format_qa_text)."""
+    return [format_qa_text(r["question"], r["answer"]) for r in records]
+
+
+def trace_texts(splits: Splits) -> dict[str, list[str]]:
+    """
+    The planted trace's texts for the dev curve (D34; reencode.memory_trace):
+    the forget memories (members), the retain memories (re-encoded too, and
+    to be kept) and the test records written the same way (non-members).
+    """
+    return {
+        "forget": memory_texts(splits.forget),
+        "retain": memory_texts(splits.retain),
+        "test": memory_texts(splits.test),
+    }
+
+
 def trace_sets(cfg: SBUConfig, tokenizer, splits: Splits) -> dict:
     """
     The re-encoding check's inputs (D33; reencode.trace_values): the forget
@@ -1262,9 +1284,6 @@ def trace_sets(cfg: SBUConfig, tokenizer, splits: Splits) -> dict:
     the evaluation's MIA chat texts, and the zero-shot probes of the
     held-out dev split and the forget questions (as the dev curve's).
     """
-
-    def memory_texts(records):
-        return [format_qa_text(r["question"], r["answer"]) for r in records]
 
     def chat_texts(records):
         return [

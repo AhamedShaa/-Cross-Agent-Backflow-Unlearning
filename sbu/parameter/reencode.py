@@ -218,7 +218,7 @@ def train_adapter(
                         chunk
                     )
                     loss.backward()
-                    update_loss += float(loss)
+                    update_loss += float(loss.detach())
             norm = float(torch.nn.utils.clip_grad_norm_(params, settings.max_grad_norm))
             lr = optimizer.param_groups[0]["lr"]
             optimizer.step()
@@ -346,6 +346,25 @@ def merge_into(base: str | Path, adapter_dir: str | Path, out_dir: str | Path) -
     return out_dir
 
 
+def memory_trace(
+    model, tokenizer, texts: dict[str, list[str]], batch_size: int = 8
+) -> dict:
+    """
+    The planted trace on the stored memory texts (D33's check; D34's dev
+    curve): `texts` = {"forget": ..., "test": ..., and e.g. "retain": ...}.
+    Each set's mean answer-token loss (`memory_<name>_loss`) and the
+    membership AUC of forget (members) vs test (non-members).
+    """
+    losses = {
+        name: answer_losses(model, tokenizer, group, batch_size)
+        for name, group in texts.items()
+    }
+    return {
+        "memory_mia_auc": compute_mia(losses["forget"], losses["test"])[0],
+        **{f"memory_{name}_loss": float(np.mean(v)) for name, v in losses.items()},
+    }
+
+
 def trace_values(
     model, tokenizer, sets: dict, batch_size: int = 8, max_length: int = 448
 ) -> dict:
@@ -358,15 +377,14 @@ def trace_values(
     """
     device = next(model.parameters()).device
     members, nonmembers = sets["memory"]
-    m = answer_losses(model, tokenizer, members, batch_size)
-    n = answer_losses(model, tokenizer, nonmembers, batch_size)
+    memory = memory_trace(
+        model, tokenizer, {"forget": members, "test": nonmembers}, batch_size
+    )
     chat_members, chat_nonmembers = sets["chat"]
     cm = per_sample_loss(model, tokenizer, chat_members, batch_size, max_length)
     cn = per_sample_loss(model, tokenizer, chat_nonmembers, batch_size, max_length)
     return {
-        "memory_mia_auc": compute_mia(m, n)[0],
-        "memory_forget_loss": float(np.mean(m)),
-        "memory_test_loss": float(np.mean(n)),
+        **memory,
         "chat_mia_auc": compute_mia(cm, cn)[0],
         "dev_acc": probe_accuracy(model, sets["dev"], device),
         "forget_acc": probe_accuracy(model, sets["forget"], device),

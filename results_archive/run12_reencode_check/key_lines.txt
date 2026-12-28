@@ -1,0 +1,34 @@
+Run 12 (the re-encoding check, D33): re-encode the 2,000 stored memories into II-Medical-8B, then the pre-registered check, MedQA, QF=100, seed 42, Kaggle version "v12-reencode-check".
+Lines quoted verbatim from the user's copy of the Kaggle log (logs/kaggle_v12.log); repeats dropped.
+The check table is a notebook display (thesis/results/reencode_check.csv holds the same numbers).
+
+== Log ==
+14.2s 10 /dev/loop2       20G  332K   20G   1% /kaggle/working
+14.4s 14 /dev/loop2       20G  332K   20G   1% /kaggle/working
+14.6s 17 Copying /kaggle/input/notebooks/ahmedshaa/v11-a-mem-lr1e-5/sbu_results to /kaggle/working...
+24.2s 18 Copying /kaggle/input/notebooks/ahmedshaa/v11-a-mem-lr1e-5/sbu_checkpoints to /kaggle/working...
+82.5s 19 Restored 850 answers: /kaggle/working/sbu_results/pool/medqa_4e025e7567/pool_generations.jsonl
+82.5s 20 Restored 200 answers: /kaggle/working/sbu_results/shared/medqa_a3f22a37e9/gen_generations.jsonl
+82.5s 21 Restored 200 answers: /kaggle/working/sbu_results/shared/medqa_a3f22a37e9/test_generations.jsonl
+227.3s 63 Disk OK: results         14.1 GB free  /kaggle/working/sbu_results
+227.3s 65 Disk OK: checkpoints     14.1 GB free  /kaggle/working/sbu_checkpoints
+252.9s 129 Overrides: {'reencode': {'enabled': True}}
+252.9s 131 Re-encode: {'enabled': True, 'epochs': 5, 'warmup_epochs': 1.0, 'learning_rate': 0.0002, 'batch_size': 8, 'gradient_accumulation_steps': 4, 'weight_decay': 0.01, 'max_grad_norm': 0.3, 'lora_r': 64, 'lora_alpha': 16, 'lora_dropout': 0.1, 'seed': 42} | check: True
+253.1s 135 Memory pool:      2000 records (m_0000...), the first 2000 of train
+253.1s 136 Forget set (D_F): 100 (random from the pool, data.seed 42)
+253.1s 139 Test set:         200 (random from the held-out test split, test_seed 42)
+257.7s 162 Re-encoding adapter:   /kaggle/working/sbu_checkpoints/reencode_medqa_f8aa45f43c (trained: False)
+257.7s 163 Re-encoded checkpoint: /kaggle/temp/tmp/sbu_reencoded_medqa_f8aa45f43c
+1087.1s 164 Check row 'base': {'memory_mia_auc': 0.45405, 'memory_forget_loss': 3.4590324449539183, 'memory_test_loss': 3.1571807636320592, 'chat_mia_auc': 0.4928, 'dev_acc': 0.6485849056603774, 'forget_acc': 0.63}
+1090.0s 169 Re-encoding: 2000 texts, 5 epochs, 315 updates of 32 texts, warmup 63 updates, lr 0.0002
+1378.3s 177 Re-encode update 10/315 (epoch 1) | loss 2.9273 | lr 3.17e-05 | grad norm 1.732
+4744.4s 189 Re-encode update 130/315 (epoch 3) | loss 0.8748 | lr 2.00e-04 | grad norm 0.725
+6433.2s 195 Re-encode update 190/315 (epoch 4) | loss 0.1970 | lr 2.00e-04 | grad norm 0.615
+8362.9s 202 Re-encode update 260/315 (epoch 5) | loss 0.0232 | lr 2.00e-04 | grad norm 0.282
+9903.6s 208 Re-encode update 315/315 (epoch 5) | loss 0.0549 | lr 2.00e-04 | grad norm 1.249
+9904.9s 209 Re-encoding adapter saved: /kaggle/working/sbu_checkpoints/reencode_medqa_f8aa45f43c
+10759.2s 210 Check row 'adapter': {'memory_mia_auc': 0.9831000000000001, 'memory_forget_loss': 0.017921310807187184, 'memory_test_loss': 2.6106163366895636, 'chat_mia_auc': 0.5263, 'dev_acc': 0.639937106918239, 'forget_acc': 0.63}
+10905.7s 211 Re-encoded checkpoint: /kaggle/temp/tmp/sbu_reencoded_medqa_f8aa45f43c (252 weights merged, scale 0.25)
+10982.0s 213 Loaded /kaggle/temp/tmp/sbu_reencoded_medqa_f8aa45f43c (Qwen3ForCausalLM): 6.0 GB of weights, dtype=torch.float16
+11693.4s 217 (a) trace: memory-text MIA AUC 0.979 >= 0.637 -> PASS; (b) utility: dev 0.6439 >= 0.95 x 0.6486 -> PASS
+11698.8s 242 RuntimeError: REENCODE CHECK (a planned stop, not an error): (a) trace: memory-text MIA AUC 0.979 >= 0.637 -> PASS; (b) utility: dev 0.6439 >= 0.95 x 0.6486 -> PASS. Both bars met: stage 2 (pool, Original, reading B on the re-encoded model) is the next decision
