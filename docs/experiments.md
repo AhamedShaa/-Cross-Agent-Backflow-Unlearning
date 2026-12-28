@@ -984,3 +984,99 @@ intact.
 - **Next:** the user's decision (2026-12-28): re-encode the stored memories
   into the model first, with a cheap check of whether that creates a
   trace (D33, written before any code), before more learning rates.
+
+## Run 12: re-encoding the stored memories, the check (D33)
+
+**The re-encoding check, seed 42; Kaggle version "v12-reencode-check".
+Valid; both pre-registered bars passed. The trace is bound to the memory
+text's format.** Our construction, not the paper's experiment (D33): a
+separate LoRA adapter is trained on the 2,000 stored memory texts
+("Question: <stem>\nAnswer: <correct option text>"), with the loss on the
+answer tokens only, then merged into the base checkpoint and loaded in 4-bit.
+The check is measured on the base model, the 4-bit base with the adapter, and
+the merged model. Then a planned stop.
+
+- Archive: [run12_reencode_check/](../results_archive/run12_reencode_check/)
+- Notebook with outputs: `notebooks/kaggle_runs/03_medqa_run12_reencode_check_v12.ipynb`
+- Commit: `f7a7755` (PR #12's merge), `main` when the run started; the log
+  shows section 1c, which exists only from `4f19b04` on. Tag
+  `run12-reencode-check` marks the commit that archives it.
+
+### Setup
+| | |
+|---|---|
+| `OVERRIDES` | `{"reencode": {"enabled": True}}`; `SMOKE_TEST = False`, `REENCODE_CHECK = True` |
+| Re-encode settings | 5 epochs, warmup over the first, lr 2e-4 constant, 32 texts per update (8 × 4), AdamW wd 0.01, clip 0.3, LoRA r 64 / alpha 16 / dropout 0.1, seed 42 (D33's table) |
+| Resumed from | the input mounted as `v11-a-mem-lr1e-5` (see "The restored input") |
+| Finished before (+05:30, log download) | 2026-12-28 15:07 |
+| Kaggle time | 3.25 h (11,711 s): setup and the sampling checks 4.3 min; base row 13.8 min; training 2.45 h (315 updates, 28.0 s each, one T4); adapter row 14.2 min; merge 2.4 min (252 weights, scale 0.25); loading the merged model 1.3 min (6.0 GB); merged row 11.9 min. D33 estimated 4.5 h |
+| Folders | eval `medqa_204c9c56b4`; adapter `sbu_checkpoints/reencode_medqa_f8aa45f43c` (in the saved output); merged checkpoint on scratch |
+
+- **Sanity check:** the base row's zero-shot accuracies equal Run 11's
+  update 0 (dev 0.6486, forget 0.63): the same model and data.
+- **The restored input** (a fact from the log; the cause is not known):
+  after the restore, 14.1 GB were free on `/kaggle/working`, the same as in
+  v10's session (restored from v9's output), while v11's session had 12.5
+  GB free (Run 10's checkpoints added ~1.6 GB). The results zip has no
+  `medqa_c66b880070` folder (Runs 10–11), which v11's zip has. So the input
+  this session restored held neither Run 10/11's results nor their
+  checkpoints. The check does not use them. Stage 2 restores v10's output as
+  well (D34).
+
+### Re-encoding training
+| Epoch | Updates | Mean loss | Last loss |
+|---|---|---|---|
+| 1 (warmup) | 1–63 | 2.086 | 1.921 |
+| 2 | 64–126 | 1.356 | 1.513 |
+| 3 | 127–189 | 0.610 | 0.696 |
+| 4 | 190–252 | 0.201 | 0.077 |
+| 5 | 253–315 | 0.084 | 0.055 |
+
+- The loss drops at each epoch boundary (the figure,
+  `thesis/reencode/history.png`): the model meets the same texts again.
+- Every update's gradient norm (before clipping; mean 1.03, max 6.37) was
+  above 0.3, so every update was clipped to QLoRA's 0.3.
+
+### The check (pre-registered, D33)
+| Model | Memory-text MIA AUC | Forget memory loss | Test memory loss | Chat MIA AUC | Dev acc | Forget acc | Forget − dev |
+|---|---|---|---|---|---|---|---|
+| base | 0.4541 | 3.459 | 3.157 | 0.4928 | 0.6486 | 0.63 | −0.019 |
+| adapter | 0.9831 | 0.018 | 2.611 | 0.5263 | 0.6399 | 0.63 | −0.010 |
+| merged | 0.9793 | 0.027 | 2.603 | 0.5280 | 0.6439 | 0.64 | −0.004 |
+
+- (a) trace: 0.979 ≥ 0.637 → PASS. (b) utility: 0.6439 ≥ 0.95 × 0.6486 =
+  0.616 → PASS. Both bars met.
+- D33's stated risk (re-quantizing the merged weights to 4-bit erases a
+  small change) did not happen: adapter 0.983, merged 0.979.
+
+### Finding
+- **The model memorized the stored memory texts.** The forget memories'
+  answer loss fell 3.46 → 0.03, the unseen test records' only 3.16 → 2.60,
+  so the membership test on the memory texts went from chance (0.45) to
+  0.98.
+- **The trace stays in that format.** In the formats the evaluation uses,
+  nothing moved: zero-shot forget accuracy 0.63 → 0.64 (dev 0.644), and the
+  chat-format MIA 0.49 → 0.53. This matches Allen-Zhu & Li ("Physics of
+  Language Models: Part 3.1", ICML 2024, PMLR 235:1067-1077; abstract):
+  "Without such augmentation,
+  knowledge may be memorized but not extractable, leading to 0% accuracy,
+  regardless of subsequent instruction fine-tuning." Our re-encoding used
+  one fixed text per fact.
+- **The paper's own Origin** answers forget no better than test either
+  (89.33 vs 91.00, Table 2) and has MIA AUC 0.637; the paper does not say on
+  which text its MIA is measured (paper_facts.md). Our re-encoded model now
+  shows a membership signal and no accuracy advantage, but the signal is in
+  the memory-text format only.
+- **What is not standard (to be stated in the thesis):**
+  1. the paper has no re-encoding step (D33);
+  2. TOFU's facts are invented, "learned only during finetuning and not
+     pretraining" (§5.2); ours are real questions the model already answers
+     63% right, so the trace is the memory of one exact text on top of
+     knowledge it had;
+  3. the settings combine TOFU's schedule and QLoRA's adapter recipe; QLoRA
+     used batch 16 with 2e-4 (Table 9), we used TOFU's 32 with the same rate;
+  4. bar (a) applies the paper's MIA value to the memory text, where we
+     trained; on the evaluation's chat texts the re-encoded model has 0.528.
+- **Next:** the user's decision (2026-12-28): stage 2 in full on the
+  re-encoded model, with its own pool, then reading B at 1e-5 with the
+  planted trace measured at every dev check (D34).

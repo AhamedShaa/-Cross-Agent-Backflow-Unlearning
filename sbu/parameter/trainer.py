@@ -53,8 +53,10 @@ Dev curve: every checkpoint (and update 0) records, with probe_sets, the
 zero-shot multiple-choice accuracy of the dev and forget questions
 (probe_accuracy; docs/decisions.md, D26) and, with dev_sets ({name:
 encoding with loss_mask}), the mean per-token log-likelihood of the forget
-and dev answers (a diagnostic), and saves that update's adapters
-(update_NNNN/), so choose_update can pick one without retraining. Early
+and dev answers (a diagnostic), with trace_check the values it returns
+for the student (D34: the planted trace on the memory texts), and saves
+that update's adapters (update_NNNN/), so choose_update can pick one
+without retraining. Early
 stopping (D26): after every dev check, should_halt ends the run at the
 first check below the utility floor; a halted run is never trained
 further, and max_updates is the cap.
@@ -74,6 +76,7 @@ import math
 import shutil
 import tempfile
 from collections import Counter
+from collections.abc import Callable
 from pathlib import Path
 
 import torch
@@ -395,6 +398,9 @@ class ParameterUnlearner:
         # {name: probe_set}: the zero-shot accuracy probes (factory.probe_set;
         # "dev" = the utility, "forget" = the forgetting), set by the caller
         self.probe_sets: dict[str, dict] = {}
+        # A function of the student returning more values for each dev
+        # check (D34: reencode.memory_trace on the memory texts), or None
+        self.trace_check: Callable[[torch.nn.Module], dict] | None = None
         self.dev_curve: list[dict] = []
 
         # Student model (the one we are modifying). A model dispatched with
@@ -800,7 +806,7 @@ class ParameterUnlearner:
 
     def _dev_check(self, update: int) -> None:
         """Record the dev curve at `update` and keep its adapters."""
-        checks = self.dev_sets or self.probe_sets
+        checks = self.dev_sets or self.probe_sets or self.trace_check
         if not checks or any(p["update"] == update for p in self.dev_curve):
             return
         point = {"update": update}
@@ -818,6 +824,8 @@ class ParameterUnlearner:
             ):
                 if key in stats:
                     point[f"{name}_{suffix}"] = stats[key]
+        if self.trace_check is not None:
+            point.update(self.trace_check(self.student))
         self.dev_curve.append(point)
         print(
             "  Dev curve: "

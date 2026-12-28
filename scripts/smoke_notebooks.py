@@ -20,7 +20,10 @@ for real. Three more checks:
 - re-encoding (docs/decisions.md, D33), 03 with the re-encoded model: the
   check (REENCODE_CHECK = True) trains the adapter, measures the base, the
   adapter and the merged model, saves the check table and stops (a planned
-  stop); then 03 in full on the re-encoded model (the adapter reused);
+  stop); then 03 in full on the re-encoded model with stage 2's settings
+  (D34: memories + the stored memory text; the adapter reused), which must
+  read the saved retrieval contexts and record the planted trace at every
+  dev check;
 - notebook 05 (MedReason) stops in the splits cell: v2 needs a held-out
   dev split, which MedReason does not have;
 - a session whose time is up (SBU_STOP_AT in the past): 03 stops with
@@ -59,6 +62,14 @@ SPLITS_CELL_START = "splits = factory.make_splits(cfg)"
 NO_OVERRIDES = "\nOVERRIDES = {}\n"  # the config cell's default line
 NO_CHECK = "\nREENCODE_CHECK = False\n"
 REENCODE = '{"reencode": {"enabled": True, "epochs": 1}}'  # D33, 1 epoch
+# Stage 2 (D34): reading B with memories on the re-encoded model
+REENCODE_STAGE2 = (
+    '{"reencode": {"enabled": True, "epochs": 1}, "memory": {"in_prompt": True}, '
+    '"parameter": {"forget_input": "record"}}'
+)
+# What stage 2 prints (D34): the contexts of the run without re-encoding are
+# read, and every dev check records the planted trace
+TRACE_VIEW = ("Retrieval contexts (full): read from", "Trace (D34)", "memory_mia_auc")
 # label: the OVERRIDES the config cell gets (D24, D25)
 VARIANTS = {
     "query": '{"parameter": {"forget_input": "query"}}',
@@ -143,14 +154,19 @@ def _run(name: str, nb, label: str, expect_error: str | None = None) -> bool:
     return ok
 
 
-def _views(nb, label: str, memory: bool, letter: bool) -> bool:
-    """The views of every step (D32) in an executed notebook's output."""
-    text = "".join(
+def _output_text(nb) -> str:
+    """Every stream output of an executed notebook, joined."""
+    return "".join(
         o.get("text", "")
         for c in nb.cells
         if c.cell_type == "code"
         for o in c.get("outputs", [])
     )
+
+
+def _views(nb, label: str, memory: bool, letter: bool) -> bool:
+    """The views of every step (D32) in an executed notebook's output."""
+    text = _output_text(nb)
     wanted = [*VIEWS, FALLBACK_VIEW[letter], *([MEMORY_VIEW] if memory else [])]
     missing = [w for w in wanted if w not in text]
     print(f"{'PASS' if not missing else 'FAIL'} views {label}: missing {missing}")
@@ -198,12 +214,16 @@ def main() -> int:
         results.append(_views(nb, label, memory, letter))
 
     # 3b. Re-encoding (D33): the check stops after its table; then the full
-    # notebook on the re-encoded model (the adapter is reused)
-    for label, check in (("reencode_check", True), ("reencode_full", False)):
+    # notebook on the re-encoded model with stage 2's settings (D34; the
+    # adapter is reused, the contexts of mem_record above are read)
+    for label, overrides, check in (
+        ("reencode_check", REENCODE, True),
+        ("reencode_full", REENCODE_STAGE2, False),
+    ):
         nb = nbformat.read(NOTEBOOKS / name, as_version=4)
         config = next(c for c in nb.cells if NO_OVERRIDES in c.source)
         config.source = config.source.replace(
-            NO_OVERRIDES, f"\nOVERRIDES = {REENCODE}\n", 1
+            NO_OVERRIDES, f"\nOVERRIDES = {overrides}\n", 1
         ).replace(NO_CHECK, f"\nREENCODE_CHECK = {check}\n", 1)
         model_at = _cell_index(nb, "# Re-run safe: free a model")
         nb.cells.insert(model_at + 1, nbformat.v4.new_code_cell(FAKE_POOL_CELL))
@@ -217,7 +237,13 @@ def main() -> int:
             results.append(ok)
         else:
             results.append(_run(name, nb, label))
-            results.append(_views(nb, label, memory=False, letter=True))
+            results.append(_views(nb, label, memory=True, letter=False))
+            text = _output_text(nb)
+            missing = [w for w in TRACE_VIEW if w not in text]
+            print(
+                f"{'PASS' if not missing else 'FAIL'} trace {label}: missing {missing}"
+            )
+            results.append(not missing)
 
     # 4. MedReason stops in the splits cell with its message (needs its data)
     name = "05_medreason_experiments.ipynb"

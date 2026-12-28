@@ -208,6 +208,57 @@ def test_merge_into_refuses_rslora(tmp_path):
         reencode.merge_into(tmp_path / "base", tmp_path / "adapter", tmp_path / "m")
 
 
+def test_memory_trace_is_each_sets_mean_loss_and_the_forget_vs_test_auc():
+    # D34's dev-curve values; D33's check takes its memory columns from it
+    from sbu.eval.mia import compute_mia
+
+    model, tok = tiny_qwen2().eval(), OffsetTokenizer()
+    texts = {"forget": TEXTS[:3], "retain": TEXTS[3:5], "test": TEXTS[5:]}
+    trace = reencode.memory_trace(model, tok, texts, batch_size=2)
+    losses = {k: reencode.answer_losses(model, tok, v) for k, v in texts.items()}
+    assert list(trace) == [
+        "memory_mia_auc",
+        "memory_forget_loss",
+        "memory_retain_loss",
+        "memory_test_loss",
+    ]
+    assert trace["memory_mia_auc"] == compute_mia(losses["forget"], losses["test"])[0]
+    for name, values in losses.items():
+        assert trace[f"memory_{name}_loss"] == pytest.approx(sum(values) / len(values))
+
+
+def test_trace_texts_are_the_stored_memories_of_forget_retain_and_test():
+    splits = factory.Splits(
+        memory_pool=[],
+        forget=[{"question": "q1", "answer": "a1"}],
+        retain=[{"question": "q2", "answer": "a2"}],
+        test=[{"question": "q3", "answer": "a3"}],
+        forget_ids=["m_0000"],
+    )
+    texts = factory.trace_texts(splits)
+    assert texts == {
+        "forget": [format_qa_text("q1", "a1")],
+        "retain": [format_qa_text("q2", "a2")],
+        "test": [format_qa_text("q3", "a3")],
+    }
+
+
+def test_a_reencoded_model_reads_the_original_models_retrieval_contexts(
+    monkeypatch,
+):
+    # D34: retrieval reads the memory store, not the weights, so stage 2
+    # reads Run 10's saved contexts (the eval folder of Runs 10 and 11)
+    monkeypatch.setattr(factory, "student_dtype", lambda cfg: torch.float16)  # T4
+    run11 = apply_overrides(load_config(KAGGLE), RUN11)
+    stage2 = apply_overrides(run11, {"reencode": {"enabled": True}})
+    for state in ("full", "clean"):
+        path = factory.retrieval_path(stage2, state)
+        assert path == factory.retrieval_path(run11, state)
+        assert path.parent.name == "medqa_c66b880070"
+        assert path.name == f"retrieval_{state}.json"
+    assert factory._eval_root(stage2) != factory._eval_root(run11)
+
+
 def _trace(auc, dev, base_dev=1.0):
     row = {"memory_mia_auc": 0.5, "chat_mia_auc": 0.5, "forget_acc": 0.6}
     return {

@@ -74,11 +74,12 @@ SECTIONS = (
     ),
     Section(
         "5_reencoding",
-        "Re-encoding the stored memories (planned)",
+        "Re-encoding the stored memories",
         "Does training the model on its stored memories give the forget memories a "
         "trace that SBU can then remove?",
-        "none yet",
-        "D33",
+        "Run 12 (the check: a trace in the memory-text format only); Run 13 "
+        "(stage 2) planned",
+        "D33, D34",
     ),
     Section(
         "6_memory_pathway",
@@ -92,6 +93,7 @@ SECTIONS = (
 
 _RUN5 = "results_archive/run5_lr1e-5/medqa_fa473efff7/thesis"
 _MEM = "medqa_c66b880070/thesis"
+_REENCODED = "medqa_204c9c56b4/thesis"  # Run 12's eval folder (re-encoding on)
 
 # (section, run folder, glob relative to the project root). Every glob must
 # match at least one file; two files may not land on the same target.
@@ -167,6 +169,16 @@ ASSETS: tuple[tuple[str, str, str], ...] = (
         "4_paper_readings_with_memory",
         "run11_record_mem_lr1e-5",
         f"results_archive/run11_record_mem_lr1e-5/{_MEM}/results/*",
+    ),
+    (
+        "5_reencoding",
+        "run12_reencode_check",
+        f"results_archive/run12_reencode_check/{_REENCODED}/reencode/*",
+    ),
+    (
+        "5_reencoding",
+        "run12_reencode_check",
+        f"results_archive/run12_reencode_check/{_REENCODED}/results/*",
     ),
 )
 
