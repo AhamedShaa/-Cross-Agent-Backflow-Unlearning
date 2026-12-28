@@ -160,6 +160,31 @@ class LoraSettings:
 
 
 @dataclass
+class ReencodeConfig:
+    """
+    Re-encoding the stored memories into the model before unlearning
+    (docs/decisions.md, D33; our construction, not the paper's experiment):
+    a separate LoRA adapter trained on the memory texts (the answer tokens
+    only), merged into the base checkpoint. Off by default, so every earlier
+    run id and evaluation folder stays the same. TOFU's schedule with
+    QLoRA's adapter recipe.
+    """
+
+    enabled: bool = False
+    epochs: int = 5  # TOFU §3.1, App. B
+    warmup_epochs: float = 1.0  # TOFU App. B: linear warmup in the first epoch
+    learning_rate: float = 2.0e-4  # QLoRA Table 9 (7B, 13B); constant after warmup
+    batch_size: int = 8  # texts per forward pass
+    gradient_accumulation_steps: int = 4  # effective batch 32 (TOFU §3.1)
+    weight_decay: float = 0.01  # TOFU App. B ("0.01 and 0")
+    max_grad_norm: float = 0.3  # QLoRA App. B.2
+    lora_r: int = 64  # QLoRA App. B.2: r 64, alpha 16, dropout 0.1 (<= 13B)
+    lora_alpha: int = 16
+    lora_dropout: float = 0.1
+    seed: int = 42
+
+
+@dataclass
 class QuantizationConfig:
     # student_4bit: load the student's frozen base weights in 4-bit (QLoRA)
     student_4bit: bool = True
@@ -271,6 +296,7 @@ class SBUConfig:
     reference: ReferenceConfig = field(default_factory=ReferenceConfig)
     parameter: ParameterConfig = field(default_factory=ParameterConfig)
     lora: LoraSettings = field(default_factory=LoraSettings)
+    reencode: ReencodeConfig = field(default_factory=ReencodeConfig)
     quantization: QuantizationConfig = field(default_factory=QuantizationConfig)
     memory: MemoryConfig = field(default_factory=MemoryConfig)
     embedding: EmbeddingConfig = field(default_factory=EmbeddingConfig)
@@ -350,6 +376,19 @@ class SBUConfig:
             errors.append("multiagent.leak_threshold must be in [0, 1]")
         if self.multiagent.n_questions < 1:
             errors.append("multiagent.n_questions must be >= 1")
+        r = self.reencode
+        if not 0 <= r.warmup_epochs <= r.epochs:
+            errors.append("reencode.warmup_epochs must be in [0, reencode.epochs]")
+        if r.learning_rate <= 0 or r.max_grad_norm <= 0:
+            errors.append("reencode.learning_rate and max_grad_norm must be > 0")
+        if r.weight_decay < 0:
+            errors.append("reencode.weight_decay must be >= 0")
+        if not 0 <= r.lora_dropout < 1:
+            errors.append("reencode.lora_dropout must be in [0, 1)")
+        if r.enabled and self.parameter.checkpoint_dir is None:
+            errors.append(
+                "reencode.enabled needs parameter.checkpoint_dir (the adapter)"
+            )
         for name in (
             "model.max_length",
             "parameter.epochs",
@@ -361,6 +400,11 @@ class SBUConfig:
             "memory.top_k",
             "lora.r",
             "parameter.loss_chunk",
+            "reencode.epochs",
+            "reencode.batch_size",
+            "reencode.gradient_accumulation_steps",
+            "reencode.lora_r",
+            "reencode.lora_alpha",
         ):
             section, key = name.split(".")
             if getattr(getattr(self, section), key) < 1:

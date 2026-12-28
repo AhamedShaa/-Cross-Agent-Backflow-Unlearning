@@ -35,6 +35,7 @@ from sbu.memory import (
     MemoryWriter,
 )
 from sbu.parameter.data import (
+    chat_example,
     chat_prompt,
     create_dataloader,
     encode_answers,
@@ -43,9 +44,11 @@ from sbu.parameter.data import (
 )
 from sbu.parameter.lora_utils import default_lora_config
 from sbu.parameter.losses import FORGET_LOSS_VERSION
+from sbu.parameter.reencode import MERGED as REENCODE_MERGED
 from sbu.parameter.trainer import ParameterUnlearner
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
+REENCODED_GB = 16.0  # the re-encoded 8B checkpoint on scratch (D33)
 
 # Labelled held-out split per dataset (MedMCQA's test split has no labels;
 # MedReason ships only a train split).
@@ -132,11 +135,69 @@ def no_gqa_attention_without_flash() -> bool:
     return True
 
 
-def load_model_and_tokenizer(cfg: SBUConfig, gpu: int = 0):
-    """Load the pretrained student model and its tokenizer from the config
-    (a 4-bit student without device_map goes on GPU `gpu`)."""
+def reencode_settings(cfg: SBUConfig) -> dict:
+    """Every setting that changes the re-encoding adapter (docs/decisions.md,
+    D33): its training settings, the base model and how it is loaded, the
+    adapted modules, and the memory texts (the dataset's first store_size
+    train records)."""
+    settings = asdict(cfg.reencode)
+    del settings["enabled"]
+    return {
+        **settings,
+        "model": cfg.model.name,
+        "compute_dtype": str(student_dtype(cfg)),
+        "quantization": asdict(cfg.quantization),
+        "target_modules": list(cfg.lora.target_modules),
+        "dataset": cfg.data.dataset,
+        "store_size": cfg.memory.store_size,
+    }
+
+
+def reencode_id(cfg: SBUConfig) -> str:
+    return f"{cfg.data.dataset}_{_digest(reencode_settings(cfg))}"
+
+
+def reencode_dir(cfg: SBUConfig) -> Path:
+    """The re-encoding adapter and its loss history (saved output, ~0.7 GB):
+    <parameter.checkpoint_dir>/reencode_<dataset>_<hash>."""
+    return _project_path(cfg.parameter.checkpoint_dir) / f"reencode_{reencode_id(cfg)}"
+
+
+def merged_dir(cfg: SBUConfig) -> Path:
+    """The re-encoded checkpoint (the base with the adapter merged in, ~16 GB)
+    on the scratch disk (Kaggle: /kaggle/temp): rebuilt from the saved
+    adapter in each session (reencode.merge_into)."""
+    return Path(tempfile.gettempdir()) / f"sbu_reencoded_{reencode_id(cfg)}"
+
+
+def student_path(cfg: SBUConfig) -> str:
+    """
+    The weights of every student, replica and evaluation of the original
+    model: the base model, or with reencode.enabled the re-encoded
+    checkpoint (D33). Raises if that checkpoint is not built yet (the
+    notebook's re-encoding cell builds it).
+    """
+    if not cfg.reencode.enabled:
+        return cfg.model.name
+    path = merged_dir(cfg)
+    if not (path / REENCODE_MERGED).is_file():
+        raise FileNotFoundError(
+            f"The re-encoded checkpoint is not built yet ({path}): run the "
+            "re-encoding cell (section 1c) first"
+        )
+    return str(path)
+
+
+def load_model_and_tokenizer(
+    cfg: SBUConfig, gpu: int = 0, weights: str | Path | None = None
+):
+    """Load the student model and its tokenizer from the config (a 4-bit
+    student without device_map goes on GPU `gpu`). The weights are
+    student_path(cfg), unless `weights` is given (the re-encoding cell loads
+    the base: weights=cfg.model.name); the tokenizer is always the base's."""
     from transformers import AutoModelForCausalLM, AutoTokenizer
 
+    weights = student_path(cfg) if weights is None else str(weights)
     no_gqa_attention_without_flash()
     tokenizer = AutoTokenizer.from_pretrained(
         cfg.model.name, trust_remote_code=cfg.model.trust_remote_code
@@ -155,7 +216,7 @@ def load_model_and_tokenizer(cfg: SBUConfig, gpu: int = 0):
         device_map = device_map or {"": gpu}
 
     model = AutoModelForCausalLM.from_pretrained(
-        cfg.model.name,
+        weights,
         dtype=student_dtype(cfg),
         device_map=device_map,
         quantization_config=quantization_config,
@@ -193,6 +254,7 @@ def _run_settings(cfg: SBUConfig) -> dict:
         memory = {"memory": {**_memory_settings(cfg), "unlearn": cfg.memory.unlearn}}
     return {
         **memory,
+        **_reencoded(cfg),
         "model": cfg.model.name,
         "max_length": cfg.model.max_length,
         "quantization": asdict(cfg.quantization),
@@ -245,11 +307,18 @@ def _memory_settings(cfg: SBUConfig) -> dict:
     }
 
 
+def _reencoded(cfg: SBUConfig) -> dict:
+    """The re-encoding settings, when the original model is the re-encoded
+    one (D33); nothing otherwise, so earlier ids and folders are unchanged."""
+    return {"reencode": reencode_settings(cfg)} if cfg.reencode.enabled else {}
+
+
 def _eval_settings(cfg: SBUConfig) -> dict:
     """Every setting that changes what the ORIGINAL model is evaluated on."""
     memory = {"memory": _memory_settings(cfg)} if cfg.memory.in_prompt else {}
     return {
         **memory,
+        **_reencoded(cfg),
         "model": cfg.model.name,
         "dtype": cfg.model.dtype,
         # What "auto" became on this GPU (T4: float16, 3090: bfloat16), so
@@ -486,9 +555,12 @@ def check_disk_space(
     Before a Kaggle run: the saved output (results, checkpoints and the judge
     cache, under /kaggle/working) needs >= min_output_gb free; the scratch
     disk (the HF model cache ~16 GB, the datasets and the temp dir with the
-    ~16 GB random reference) needs >= min_scratch_gb. Raises RuntimeError
-    with what is short; returns {name: (path, free GB)} for printing.
+    ~16 GB random reference) needs >= min_scratch_gb, and 16 GB more for
+    the re-encoded checkpoint (reencode.enabled, merged_dir). Raises
+    RuntimeError with what is short; returns {name: (path, free GB)}.
     """
+    if cfg.reencode.enabled:
+        min_scratch_gb += REENCODED_GB
     from huggingface_hub import constants
 
     output = {
@@ -505,7 +577,12 @@ def check_disk_space(
     errors = []
     for disks, need, what in (
         (output, min_output_gb, "saved output: copy finished runs off"),
-        (scratch, min_scratch_gb, "scratch: model ~16 GB, random reference ~16 GB"),
+        (
+            scratch,
+            min_scratch_gb,
+            "scratch: model ~16 GB, random reference ~16 GB"
+            + (", re-encoded checkpoint ~16 GB" if cfg.reencode.enabled else ""),
+        ),
     ):
         for name, path in disks.items():
             if _free_gb(path) < need:
@@ -1176,6 +1253,30 @@ def utility_records(cfg: SBUConfig, test: list[dict]) -> list[dict]:
         )
     test_ids = {r["id"] for r in test}
     return [r for r in load_records(cfg, split) if r["id"] not in test_ids]
+
+
+def trace_sets(cfg: SBUConfig, tokenizer, splits: Splits) -> dict:
+    """
+    The re-encoding check's inputs (D33; reencode.trace_values): the forget
+    (members) and test (non-members) records as stored memory texts and as
+    the evaluation's MIA chat texts, and the zero-shot probes of the
+    held-out dev split and the forget questions (as the dev curve's).
+    """
+
+    def memory_texts(records):
+        return [format_qa_text(r["question"], r["answer"]) for r in records]
+
+    def chat_texts(records):
+        return [
+            chat_example(tokenizer, user_prompt(r), target_answer(r)) for r in records
+        ]
+
+    return {
+        "memory": (memory_texts(splits.forget), memory_texts(splits.test)),
+        "chat": (chat_texts(splits.forget), chat_texts(splits.test)),
+        "dev": probe_set(tokenizer, utility_records(cfg, splits.test)),
+        "forget": probe_set(tokenizer, splits.forget),
+    }
 
 
 def _dev_set(cfg: SBUConfig, test: list[dict]) -> list[dict]:

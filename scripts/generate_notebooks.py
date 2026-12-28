@@ -637,7 +637,8 @@ for i in range(torch.cuda.device_count()):
 # Disk check before a run (03-05, 08) on Kaggle
 DISK_CHECK = """# Disk check (stops here with what is short): one run's results in
 # /kaggle/working, the saved output (>= 2 GB); the model (~16 GB) and the
-# random-reference temp files (~16 GB) on scratch (>= 40 GB)
+# random-reference temp files (~16 GB) on scratch (>= 40 GB; + 16 GB for
+# the re-encoded checkpoint with reencode.enabled)
 if CONFIG_NAME == "kaggle":
     for name, (path, free_gb) in factory.check_disk_space(cfg).items():
         print(f"Disk OK: {name:12s} {free_gb:7.1f} GB free  {path}")"""
@@ -684,12 +685,21 @@ SMOKE_TEST = True
 # and the full evaluation run on its chosen checkpoint.
 LR_TUNING = True
 
+# Re-encoding (docs/decisions.md, D33; our construction): with
+# OVERRIDES = {"reencode": {"enabled": True}} the original model is the base
+# with the stored memories re-encoded into it (section 1c). REENCODE_CHECK
+# = True measures the pre-registered check on the base, the adapter and the
+# re-encoded model, then stops (a planned stop) after loading the model.
+REENCODE_CHECK = False
+
 # Per-run changes without editing + pushing the config file. Validated like
 # the file (typos raise), applied last, and saved with the results. E.g.
 # OVERRIDES = {"data": {"seed": 123}}
 # OVERRIDES = {"eval": {"max_new_tokens": 4096, "batch_size": 4}}
 # The paper's literal forget input, the KL on the forget query (D24), per rate:
 # OVERRIDES = {"parameter": {"forget_input": "query", "learning_rate": 1.0e-5}}
+# The re-encoding check (D33; with REENCODE_CHECK = True):
+# OVERRIDES = {"reencode": {"enabled": True}}
 OVERRIDES = {}
 
 cfg = load_config(CONFIG_PATH)
@@ -738,6 +748,7 @@ print(f"Model:  {cfg.model.name} | 4-bit: {cfg.quantization.student_4bit}")
 print(f"Device: {factory.resolve_device()} | dtype: {factory.student_dtype(cfg)}")
 print(f"Overrides: {OVERRIDES or 'none'}")
 print(f"LoRA:      {vars(cfg.lora)}")
+print(f"Re-encode: {vars(cfg.reencode)} | check: {REENCODE_CHECK}")
 print(f"Training:  {vars(cfg.parameter)}")
 print(f"Reference: {cfg.reference.mode}")
 print(f"Eval:      {vars(cfg.eval)}")
@@ -920,7 +931,8 @@ free = sum(torch.cuda.mem_get_info(i)[0] for i in range(torch.cuda.device_count(
 print(f"GPU free before loading: {free / 1e9:.1f} GB on {torch.cuda.device_count()} GPU(s)")
 
 model, tokenizer = factory.load_model_and_tokenizer(cfg)
-# Identity check: expect Intelligent-Internet/II-Medical-8B, Qwen3ForCausalLM
+# Identity check: expect Intelligent-Internet/II-Medical-8B (with re-encoding,
+# the re-encoded checkpoint's folder, section 1c), Qwen3ForCausalLM
 print(f"Loaded {model.config._name_or_path} ({model.config.architectures[0]}): "
       f"{model.get_memory_footprint() / 1e9:.1f} GB of weights, dtype={model.dtype}")
 # Placement: with device_map "auto" the layers are split across the GPUs
@@ -928,6 +940,110 @@ placement = pd.Series(model.hf_device_map).astype(str).value_counts().sort_index
 print("Modules per device:", placement.to_dict())
 for i in range(torch.cuda.device_count()):
     print(f"  cuda:{i}: {torch.cuda.memory_allocated(i) / 1e9:.1f} GB allocated")"""
+
+REENCODE_MD = """### 1c. Re-encode the stored memories (docs/decisions.md, D33)
+
+Our construction, not the paper's experiment. It runs only with
+`OVERRIDES = {"reencode": {"enabled": True}}`; otherwise this cell does
+nothing and the original model is II-Medical-8B as released.
+
+Why: the paper's backflow is about memories "re-encoded into the model
+during subsequent updates" (§1), but II-Medical-8B shows no trace of our
+forget set (forget accuracy = test accuracy, MIA AUC 0.49; D23). So the
+stored memories are first trained into the weights, the way TOFU
+fine-tunes a model on its facts before unlearning them:
+
+1. a separate LoRA adapter is trained on the stored memory texts
+   ("Question: ... Answer: ..."), with the loss on the answer tokens only:
+   5 epochs, warmup over the first epoch, 32 texts per update (TOFU);
+   r 64, alpha 16, dropout 0.1, learning rate 2e-4, gradient clipping 0.3
+   (QLoRA's recipe);
+2. the adapter is merged into the base checkpoint (W + alpha / r x B A),
+   and section 2 loads the merged checkpoint in 4-bit like every student.
+
+The adapter is saved in the output (`sbu_checkpoints/reencode_<id>/`, and
+reused by a later session through `RESUME_FROM`). The merged checkpoint
+(~16 GB) is rebuilt on the scratch disk in every session.
+
+With `REENCODE_CHECK = True` this cell also measures the base model, and
+the 4-bit base with the adapter not yet merged. That second row shows the
+stated risk: re-quantizing the merged weights to 4-bit may erase part of a
+small change. Sanity check: the base row's zero-shot accuracies equal Run
+11's update 0 (dev 0.6486, forget 0.63)."""
+
+REENCODE_CELL = """from sbu.eval.results import load_json, save_json
+from sbu.parameter import reencode
+from sbu.parameter.data import format_qa_text
+
+TRACE = {}  # the re-encoding check's numbers per model (D33)
+if cfg.reencode.enabled:
+    REENCODE_DIR, MERGED_DIR = factory.reencode_dir(cfg), factory.merged_dir(cfg)
+    TRACE_PATH = THESIS / "reencode" / "trace.json"  # each row saved once measured
+    TRACE = load_json(TRACE_PATH) or {}
+    measure = REENCODE_CHECK and not {"base", "adapter"} <= set(TRACE)
+    print(f"Re-encoding adapter:   {REENCODE_DIR} (trained: {reencode.trained(REENCODE_DIR)})")
+    print(f"Re-encoded checkpoint: {MERGED_DIR}")
+    if measure or not reencode.trained(REENCODE_DIR):
+        if "model" in globals():  # re-run safe, as in section 2
+            del model
+            gc.collect()
+            torch.cuda.empty_cache()
+        model, tokenizer = factory.load_model_and_tokenizer(cfg, weights=cfg.model.name)
+        if measure:
+            SETS = factory.trace_sets(cfg, tokenizer, splits)
+
+        def measure_row(name, measured):
+            if REENCODE_CHECK and name not in TRACE:
+                TRACE[name] = reencode.trace_values(
+                    measured, tokenizer, SETS, cfg.eval.batch_size, cfg.model.max_length)
+                save_json(TRACE_PATH, TRACE)
+                print(f"Check row {name!r}: {TRACE[name]}")
+
+        measure_row("base", model)
+        # Every stored memory, exactly as the memory store holds it (D31)
+        texts = [format_qa_text(r["question"], r["answer"]) for r in splits.memory_pool]
+        print(f"One training text: {texts[0]!r}")
+        model, history = reencode.train_adapter(
+            model, tokenizer, texts, cfg.reencode, cfg.lora.target_modules, REENCODE_DIR)
+        measure_row("adapter", model)
+        del model
+        gc.collect()
+        torch.cuda.empty_cache()
+    reencode.merge_into(cfg.model.name, REENCODE_DIR, MERGED_DIR)
+else:
+    print("Re-encoding off: the original model is the base model as released")"""
+
+REENCODE_CHECK_CELL = """# The re-encoding check (D33), pre-registered on the re-encoded model:
+# (a) trace: the memory-text MIA AUC (forget memories vs test records written
+# the same way) >= the paper's Origin AUC 0.637 (Table 2); (b) utility: its
+# zero-shot dev accuracy >= parameter.utility_floor x the base model's.
+# Then a planned stop; stage 2 (pool, Original, reading B) is its own decision.
+if cfg.reencode.enabled and REENCODE_CHECK:
+    if "merged" not in TRACE:
+        SETS = factory.trace_sets(cfg, tokenizer, splits)
+        TRACE["merged"] = reencode.trace_values(
+            model, tokenizer, SETS, cfg.eval.batch_size, cfg.model.max_length)
+        save_json(TRACE_PATH, TRACE)
+    check = reencode.check_table(TRACE)
+    display(check.round(4))
+    result = reencode.verdict(TRACE, cfg.parameter.utility_floor)
+    print(result["text"])
+    print(f"Saved {save_csv(check, THESIS / 'results', 'reencode_check')}")
+    history = reencode.load_history(REENCODE_DIR)
+    print(f"Saved {save_csv(pd.DataFrame(history).set_index('update'), THESIS / 'reencode', 'history')}")
+    warmup = round(cfg.reencode.warmup_epochs * reencode.updates_per_epoch(
+        len(splits.memory_pool), cfg.reencode))
+    fig = reencode.history_figure(history, warmup)
+    save_figure(fig, THESIS / "reencode", "history")
+    plt.show()
+    thesis_zip, results_zip = factory.export_downloads(cfg)  # D28
+    print(f"Downloads (Output tab): {thesis_zip} (tables, figures); "
+          f"{results_zip} (every result file)")
+    raise RuntimeError(
+        "REENCODE CHECK (a planned stop, not an error): " + result["text"] + ". "
+        + ("Both bars met: stage 2 (pool, Original, reading B on the re-encoded "
+           "model) is the next decision" if result["passed"] else
+           "A bar is not met: stop; the two causes stay findings (D33)"))"""
 
 INSPECT_MD = """## 3. Inspect what the model sees (before training)
 
@@ -2379,8 +2495,11 @@ held-out splits, so they are unseen."""),
         code(SPLITS_CELL),
         md(sampling_md(dataset)),
         code(SAMPLING_CELL),
+        md(REENCODE_MD),
+        code(REENCODE_CELL),
         md("## 2. Load the model"),
         code(MODEL_CELL),
+        code(REENCODE_CHECK_CELL),
         md(INSPECT_MD),
         code(INSPECT_GENERATION_CELL),
         code(INSPECT_TRAINING_CELL),

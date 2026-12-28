@@ -236,6 +236,54 @@ def should_halt(curve: list[dict], floor: float = UTILITY_FLOOR) -> str | None:
     return None
 
 
+def attention_kernels(device):
+    """On CUDA, sdpa may only use the flash or the memory-efficient kernel
+    (forward and the recomputing backward): the math fallback materialises
+    heads x L x L scores, ~5 GB for one long answer on a T4, and now fails at
+    once with PyTorch's reason instead. factory.no_gqa_attention_without_flash
+    keeps the T4 eligible."""
+    if not str(device).startswith("cuda"):
+        return contextlib.nullcontext()
+    from torch.nn.attention import SDPBackend, sdpa_kernel
+
+    return sdpa_kernel([SDPBackend.FLASH_ATTENTION, SDPBackend.EFFICIENT_ATTENTION])
+
+
+def decoder_and_head(model: torch.nn.Module):
+    """The transformer body and the lm_head of a (peft) causal LM. A peft
+    model's LoRA layers sit inside the body, so they stay active."""
+    base = model.get_base_model() if hasattr(model, "get_base_model") else model
+    return base.base_model, base.get_output_embeddings()
+
+
+@torch.no_grad()
+def probe_accuracy(model: torch.nn.Module, probe: dict, device) -> float:
+    """
+    Zero-shot multiple-choice accuracy of a factory.probe_set
+    (docs/decisions.md, D26; WMDP's standard protocol): for each question,
+    the top logit among the option tokens (" A"-" D") at the last prompt
+    token, against the gold option. One forward pass per question, no
+    generation. Also the re-encoding check's utility (D33).
+    """
+    was_training = model.training
+    model.eval()
+    body, head = decoder_and_head(model)
+    options = torch.tensor(probe["option_ids"], device=device)
+    correct = 0
+    try:
+        with attention_kernels(device):
+            for row in range(len(probe["input_ids"])):
+                width = int(probe["attention_mask"][row].sum())
+                ids = probe["input_ids"][row : row + 1, :width].to(device)
+                mask = probe["attention_mask"][row : row + 1, :width].to(device)
+                hidden = body(input_ids=ids, attention_mask=mask).last_hidden_state[0]
+                logits = head(hidden[width - 1 : width]).float()[0]
+                correct += int(int(logits[options].argmax()) == int(probe["gold"][row]))
+    finally:
+        model.train(was_training)
+    return correct / len(probe["input_ids"])
+
+
 class ParameterUnlearner:
     """
     Manages the parameter unlearning training loop (LoRA adapters).
@@ -496,23 +544,9 @@ class ParameterUnlearner:
     # --- One sequence at a time, chunked logits (micro_batch_size 1) ---
 
     def _attention_kernels(self):
-        """On CUDA, sdpa may only use the flash or the memory-efficient
-        kernel (forward and the recomputing backward): the math fallback
-        materialises heads x L x L scores, ~5 GB for one long answer on a
-        T4, and now fails at once with PyTorch's reason instead.
-        factory.no_gqa_attention_without_flash keeps the T4 eligible."""
-        if not str(self.device).startswith("cuda"):
-            return contextlib.nullcontext()
-        from torch.nn.attention import SDPBackend, sdpa_kernel
+        return attention_kernels(self.device)
 
-        return sdpa_kernel([SDPBackend.FLASH_ATTENTION, SDPBackend.EFFICIENT_ATTENTION])
-
-    @staticmethod
-    def _decoder_and_head(model: torch.nn.Module):
-        """The transformer body and the lm_head of a (peft) causal LM. A
-        peft model's LoRA layers sit inside the body, so they stay active."""
-        base = model.get_base_model() if hasattr(model, "get_base_model") else model
-        return base.base_model, base.get_output_embeddings()
+    _decoder_and_head = staticmethod(decoder_and_head)
 
     def _hidden(self, model, ids, mask) -> torch.Tensor:
         body, _ = self._decoder_and_head(model)
@@ -724,33 +758,7 @@ class ParameterUnlearner:
 
     @torch.no_grad()
     def probe_accuracy(self, probe: dict) -> float:
-        """
-        Zero-shot multiple-choice accuracy of a factory.probe_set
-        (docs/decisions.md, D26; WMDP's standard protocol): for each
-        question, the top logit among the option tokens (" A"-" D") at the
-        last prompt token, against the gold option. One forward pass per
-        question, no generation.
-        """
-        was_training = self.student.training
-        self.student.eval()
-        _, head = self._decoder_and_head(self.student)
-        options = torch.tensor(probe["option_ids"], device=self.device)
-        correct = 0
-        try:
-            with self._attention_kernels():
-                for row in range(len(probe["input_ids"])):
-                    width = int(probe["attention_mask"][row].sum())
-                    ids = probe["input_ids"][row : row + 1, :width].to(self.device)
-                    mask = probe["attention_mask"][row : row + 1, :width].to(
-                        self.device
-                    )
-                    hidden = self._hidden(self.student, ids, mask)
-                    logits = head(hidden[width - 1 : width]).float()[0]
-                    choice = int(logits[options].argmax())
-                    correct += int(choice == int(probe["gold"][row]))
-        finally:
-            self.student.train(was_training)
-        return correct / len(probe["input_ids"])
+        return probe_accuracy(self.student, probe, self.device)
 
     def memory_test(self, dataset) -> dict:
         """One forward + backward, no update, on the longest retain and the

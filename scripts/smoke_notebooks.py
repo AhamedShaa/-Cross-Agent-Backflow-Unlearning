@@ -17,6 +17,10 @@ for real. Three more checks:
   prompts (docs/decisions.md, D24, D25): the query; memories + the query;
   memories + the stored memory text; memories without the memory pathway
   (w/o Mem);
+- re-encoding (docs/decisions.md, D33), 03 with the re-encoded model: the
+  check (REENCODE_CHECK = True) trains the adapter, measures the base, the
+  adapter and the merged model, saves the check table and stops (a planned
+  stop); then 03 in full on the re-encoded model (the adapter reused);
 - notebook 05 (MedReason) stops in the splits cell: v2 needs a held-out
   dev split, which MedReason does not have;
 - a session whose time is up (SBU_STOP_AT in the past): 03 stops with
@@ -53,6 +57,8 @@ POOL_CELL_START = (
 )
 SPLITS_CELL_START = "splits = factory.make_splits(cfg)"
 NO_OVERRIDES = "\nOVERRIDES = {}\n"  # the config cell's default line
+NO_CHECK = "\nREENCODE_CHECK = False\n"
+REENCODE = '{"reencode": {"enabled": True, "epochs": 1}}'  # D33, 1 epoch
 # label: the OVERRIDES the config cell gets (D24, D25)
 VARIANTS = {
     "query": '{"parameter": {"forget_input": "query"}}',
@@ -190,6 +196,28 @@ def main() -> int:
             "forget_input" not in overrides,
         )
         results.append(_views(nb, label, memory, letter))
+
+    # 3b. Re-encoding (D33): the check stops after its table; then the full
+    # notebook on the re-encoded model (the adapter is reused)
+    for label, check in (("reencode_check", True), ("reencode_full", False)):
+        nb = nbformat.read(NOTEBOOKS / name, as_version=4)
+        config = next(c for c in nb.cells if NO_OVERRIDES in c.source)
+        config.source = config.source.replace(
+            NO_OVERRIDES, f"\nOVERRIDES = {REENCODE}\n", 1
+        ).replace(NO_CHECK, f"\nREENCODE_CHECK = {check}\n", 1)
+        model_at = _cell_index(nb, "# Re-run safe: free a model")
+        nb.cells.insert(model_at + 1, nbformat.v4.new_code_cell(FAKE_POOL_CELL))
+        if check:
+            stopped = _run(
+                name, nb, label, expect_error="REENCODE CHECK (a planned stop"
+            )
+            tables = list(OUT.glob("results/*/thesis/results/reencode_check.csv"))
+            ok = stopped and len(tables) == 1
+            print(f"{'PASS' if ok else 'FAIL'} {label}: check table {tables}")
+            results.append(ok)
+        else:
+            results.append(_run(name, nb, label))
+            results.append(_views(nb, label, memory=False, letter=True))
 
     # 4. MedReason stops in the splits cell with its message (needs its data)
     name = "05_medreason_experiments.ipynb"

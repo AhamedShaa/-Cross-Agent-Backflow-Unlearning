@@ -3,7 +3,7 @@
 **Question:** Does training the model on its stored memories give the forget memories a trace that SBU can then remove?
 
 - **Runs:** none yet
-- **Decisions:** D33 (to be written before any code) (docs/decisions.md)
+- **Decisions:** D33 (docs/decisions.md)
 - **Run index:** docs/results_index.md
 
 No files yet: the runs have not happened.

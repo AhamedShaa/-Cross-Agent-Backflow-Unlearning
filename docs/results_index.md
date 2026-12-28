@@ -78,6 +78,6 @@ check at `c8a8ae8`, not a result).
 | Results 2: the full evaluation | What does the chosen checkpoint do to forget, test, gen and MIA? | Run 9 | [3_evaluation_seed42/](../thesis_assets/3_evaluation_seed42/README.md) | D19, D20 |
 | Results 3: the paper's literal forget inputs with memory | Does Eq. 3 as written (reading A, reading B) forget selectively with the agent's memories? | Runs 10, 11 | [4_paper_readings_with_memory/](../thesis_assets/4_paper_readings_with_memory/README.md) | D24, D25, D26, D29–D32 |
 | Discussion: why the paper's numbers are not reproduced | Which differences we can identify, and the two causes | Runs 9–11 | — | D23 (with its amendment of 2026-12-28) |
-| Results 4 (planned): re-encoding | Does training on the stored memories create a trace that SBU can remove? | not run yet | [5_reencoding/](../thesis_assets/5_reencoding/README.md) | D33 (to be written) |
+| Results 4 (planned): re-encoding | Does training on the stored memories create a trace that SBU can remove? | not run yet (the check is coded: notebook section 1c, `REENCODE_CHECK`) | [5_reencoding/](../thesis_assets/5_reencoding/README.md) | D33 |
 | Results 5 (planned): the memory pathway | Table 6's Original + memory and Mem-Only | not run yet | [6_memory_pathway/](../thesis_assets/6_memory_pathway/README.md) | D25 |
 | Debugging history (appendix, optional) | What the early runs taught about the design | Runs 1–4, arm C attempt, arm A | — | Reset 2026-12-16, D12–D15 |

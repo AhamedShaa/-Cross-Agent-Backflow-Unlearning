@@ -78,7 +78,7 @@ SECTIONS = (
         "Does training the model on its stored memories give the forget memories a "
         "trace that SBU can then remove?",
         "none yet",
-        "D33 (to be written before any code)",
+        "D33",
     ),
     Section(
         "6_memory_pathway",
