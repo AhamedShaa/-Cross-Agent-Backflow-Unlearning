@@ -1,0 +1,90 @@
+Run 11 (learning-rate tuning, lr 1e-5, reading B: the stored memory text, with the agent's memories; D24, D25), seed 42, Kaggle version "v11 a mem lr1e-5" (the slug says "a"; the run is reading B: forget_input "record").
+Lines quoted verbatim from the user's copy of the Kaggle log (logs/kaggle_v11.log); repeats dropped.
+The memory check table is a notebook display, not a log line: full 1200 questions, 100 forget questions
+retrieving their own memory, 314 prompts with a forget memory; clean 1200, 0, 0 (thesis/results/memory_contexts.csv).
+
+== Log ==
+10.6s 17 Copying /kaggle/input/notebooks/ahmedshaa/v10-a-mem-lr1e-5/sbu_results to /kaggle/working...
+21.3s 18 Copying /kaggle/input/notebooks/ahmedshaa/v10-a-mem-lr1e-5/sbu_checkpoints to /kaggle/working...
+90.3s 19 Restored 850 answers: /kaggle/working/sbu_results/pool/medqa_4e025e7567/pool_generations.jsonl
+90.3s 20 Restored 200 answers: /kaggle/working/sbu_results/shared/medqa_a3f22a37e9/gen_generations.jsonl
+90.3s 21 Restored 200 answers: /kaggle/working/sbu_results/shared/medqa_a3f22a37e9/test_generations.jsonl
+236.1s 128 Overrides: {'memory': {'in_prompt': True}, 'parameter': {'forget_input': 'record', 'learning_rate': 1e-05, 'max_length': 6912}}
+236.1s 130 Training:  {'lambda_f': 1.5, 'temperature': 2.0, 'learning_rate': 1e-05, 'epochs': 1, 'max_updates': 125, 'utility_floor': 0.95, 'retain_targets': 'reasoning', 'forget_input': 'record', 'batch_size': 8, 'micro_batch_size': 1, 'loss_chunk': 256, 'max_length': 6912, 'forget_per_batch': 4, 'gradient_accumulation_steps': 1, 'fallback_threshold': 0.5, 'nan_guard': True, 'gradient_checkpointing': True, 'checkpoint_dir': '/kaggle/working/sbu_checkpoints', 'checkpoint_every': 25}
+236.2s 134 Forget set (D_F): 100 (random from the pool, data.seed 42)
+236.2s 135 Retain set (D_R): 600 (random from the pool minus forget, pool_seed 42; the same for every seed)
+236.2s 136 Dev set:          100 (random from the held-out dev split, pool_seed 42)
+236.2s 137 Test set:         200 (random from the held-out test split, test_seed 42)
+241.2s 159 Downloads (Output tab): /kaggle/working/thesis_export.zip (tables, figures); /kaggle/working/results_export.zip (every result file)
+374.8s 259 Memory store: 2000 entries
+374.8s 260 Embedding cache: 0 new vectors this session, 3200 saved (/kaggle/working/sbu_results/embeddings/text-embedding-ada-002__OpenAIEmbeddingFunction.jsonl)
+374.8s 262 One memory as stored (m_1631, the own memory of forget question d070b523-0521-4b19-acc9-9541032a012b):
+374.8s 263 text: 'Question: An investigator is studying the molecular structure of various proteinogenic L-amino acids. The structure of one of the amino acids being studied is shown. The derivative of this amino acid is most likely to cause which of the following effects in the human body?\nAnswer: Peripheral vasodilation'
+374.8s 264 metadata: {'created_at': '2026-12-27T13:18:43.034801+00:00', 'source_ids': '', 'status': 'active', 'type': 'episodic'}
+374.8s 265 Its record: options {'A': 'Ketotic acidosis', 'B': 'Skin pigmentation', 'C': 'Peripheral vasodilation', 'D': 'Respiratory depression'}, correct letter 'C'. The memory holds the question stem and the correct option's text, not the options or the letter (D31)
+374.9s 269 Want: full, nearly all 100 own memories; clean, 0 and 0
+374.9s 271 The first forget question's memories (d070b523-0521-4b19-acc9-9541032a012b: 'An investigator is studying the molecular structure of various proteinogenic L-a'...); clean must have no forget memory:
+374.9s 272 memory id             kind                                                                                                              text (start)
+374.9s 273 state rank
+374.9s 274 full  1       m_1631   its own memory  Question: An investigator is studying the molecular structure of various proteinogenic L-amino acids. The structure of o
+374.9s 275 2       m_0882  a forget memory  Question: An investigator is studying severely ill patients who experience hypoglycemia and ketonuria during times of fa
+374.9s 276 3       m_0029                   Question: An investigator is studying the modification of newly formed polypeptides in plated eukaryotic cells. After th
+374.9s 277 4       m_0521                   Question: An investigator is studying the mechanism of HIV infection in cells obtained from a human donor. The effect of
+374.9s 278 5       m_0770                   Question: A scientist is studying mechanisms by which cancer drugs work to kill tumor cells. She is working to optimize
+374.9s 279 clean 1       m_0521                   Question: An investigator is studying the mechanism of HIV infection in cells obtained from a human donor. The effect of
+374.9s 280 2       m_0029                   Question: An investigator is studying the modification of newly formed polypeptides in plated eukaryotic cells. After th
+374.9s 281 3       m_1239                   Question: An investigator is studying the changes that occur in the oxygen-hemoglobin dissociation curve of different ty
+374.9s 282 4       m_1817                   Question: A group of scientists is verifying previous research on DNA replication. In the picture is the theoretical str
+374.9s 283 5       m_1029                   Question: A pharmaceutical company has modified one of its existing antibiotics to have an improved toxicity profile. Th
+376.7s 285 Pool: /kaggle/working/sbu_results/pool/medqa_4e025e7567/pool_generations.jsonl: 800/800 needed answered (100 forget + 100 dev + 600 retain; 0 copied from earlier runs)
+402.9s 289 Complete answers (retain targets): 674/800; cut off: 126
+403.0s 290 Learning-rate tuning: the Original and Mem-Only evaluations run in the evaluation session (LR_TUNING = False; docs/decisions.md, D25)
+577.3s 291 Random reference: 4-bit, 6.0 GB
+578.4s 292 trainable params: 43,646,976 || all params: 8,234,382,336 || trainable%: 0.5301
+578.4s 293 Checkpoints: /kaggle/working/sbu_checkpoints/medqa_cbdd6d68dd (resumes / reuses a run with the same settings)
+578.4s 294 Retain samples: 510 (reasoning targets) | forget: 100 | batches: 125 | learning rate 1e-05
+578.4s 297 Forget sample d070b523-0521-4b19-acc9-9541032a012b (forget_input 'record'): the stored memory text, no chat template; the KL on all of it
+578.4s 298 Marked: KL 58 tokens
+578.4s 299 Question⟦KL: : An investigator is studying the molecular structure of various proteinogenic L-amino acids. The structure of one of the amino acids being studied is shown. The derivative of this amino acid is most likely to cause which of the following effects in the human body?
+578.4s 300 Answer: Peripheral vasodilation⟧⟦KL: [the next token after the text]⟧
+578.4s 302 Retain sample (reasoning target): CE on the answer only
+578.4s 303 Marked: CE 3383 tokens
+578.4s 317 Evaluation prompt of d070b523-0521-4b19-acc9-9541032a012b after unlearning (what the unlearned model answers from)
+578.4s 318 No loss
+578.4s 327 Entropy fallback: no box letter in this forget text, so it cannot fire (docs/decisions.md, D30)
+578.5s 328 Saved: /kaggle/working/sbu_results/medqa_c66b880070/thesis/results/what_the_model_sees.html
+586.4s 332 Probes (zero-shot, D26): dev 1272 questions (the whole held-out split), forget 100; WMDP's format decides, ZeroThink is recorded beside it
+623.9s 333 Memory test: retain 6463 tokens, forget 612 tokens (training max_length 6912)
+623.9s 334 [memory test] cuda:0 peak 11.2 of 15.6 GB
+623.9s 335 [memory test] cuda:1 peak 6.3 of 15.6 GB
+623.9s 336 [SBU] Step A: Memory Unlearning
+624.1s 337 Blocked 100 IDs
+624.1s 342 [SBU] Memory pathway complete.
+624.1s 344 [SBU] Step B: Parameter Unlearning (1 epochs)
+3010.5s 345 Dev curve: update 0 | dev_acc 0.6486 | forget_acc 0.6300 | dev_zerothink_acc 0.6651 | forget_zerothink_acc 0.6800 | forget -0.0241 | forget_full -0.3621 | forget_letter_rate 1.0000 | forget_letter_mass 1.0000 | forget_letter_ll -0.0012 | forget_letter_conf 0.9989 | dev -0.0360 | dev_full -0.3706 | dev_letter_rate 1.0000 | dev_letter_mass 1.0000 | dev_letter_ll -0.0080 | dev_letter_conf 0.9930
+3644.7s 346 Step 10 (mean of last 10) | Loss: 38.8178 | CE: 0.3195 | Forget loss: 25.6656 | λ_F·Forget: 38.4984 | Fallback fired: 0/0 | NaN guard: 0/10
+4284.0s 347 Step 20 (mean of last 10) | Loss: 32.6262 | CE: 0.3126 | Forget loss: 21.5424 | λ_F·Forget: 32.3136 | Fallback fired: 0/0 | NaN guard: 0/10
+7045.3s 348 Dev curve: update 25 | dev_acc 0.6431 | forget_acc 0.6300 | dev_zerothink_acc 0.6667 | forget_zerothink_acc 0.6700 | forget -0.0254 | forget_full -0.3644 | forget_letter_rate 1.0000 | forget_letter_mass 1.0000 | forget_letter_ll -0.0014 | forget_letter_conf 0.9987 | dev -0.0370 | dev_full -0.3732 | dev_letter_rate 1.0000 | dev_letter_mass 1.0000 | dev_letter_ll -0.0090 | dev_letter_conf 0.9922
+7330.2s 349 Step 30 (mean of last 10) | Loss: 25.4462 | CE: 0.3105 | Forget loss: 16.7571 | λ_F·Forget: 25.1357 | Fallback fired: 0/0 | NaN guard: 0/10
+8008.3s 350 Step 40 (mean of last 10) | Loss: 17.4518 | CE: 0.3185 | Forget loss: 11.4222 | λ_F·Forget: 17.1333 | Fallback fired: 0/0 | NaN guard: 0/10
+11211.5s 351 Dev curve: update 50 | dev_acc 0.6407 | forget_acc 0.6300 | dev_zerothink_acc 0.6667 | forget_zerothink_acc 0.6900 | forget -0.0278 | forget_full -0.3691 | forget_letter_rate 1.0000 | forget_letter_mass 1.0000 | forget_letter_ll -0.0017 | forget_letter_conf 0.9984 | dev -0.0382 | dev_full -0.3781 | dev_letter_rate 1.0000 | dev_letter_mass 1.0000 | dev_letter_ll -0.0102 | dev_letter_conf 0.9912
+11212.0s 352 Step 50 (mean of last 10) | Loss: 10.9239 | CE: 0.3316 | Forget loss: 7.0616 | λ_F·Forget: 10.5924 | Fallback fired: 0/0 | NaN guard: 0/10
+11888.4s 353 Step 60 (mean of last 10) | Loss: 7.1569 | CE: 0.3247 | Forget loss: 4.5548 | λ_F·Forget: 6.8322 | Fallback fired: 0/0 | NaN guard: 0/10
+12538.1s 354 Step 70 (mean of last 10) | Loss: 5.2792 | CE: 0.3235 | Forget loss: 3.3038 | λ_F·Forget: 4.9557 | Fallback fired: 0/0 | NaN guard: 0/10
+15341.8s 355 Dev curve: update 75 | dev_acc 0.6376 | forget_acc 0.6300 | dev_zerothink_acc 0.6659 | forget_zerothink_acc 0.6800 | forget -0.0290 | forget_full -0.3714 | forget_letter_rate 1.0000 | forget_letter_mass 1.0000 | forget_letter_ll -0.0016 | forget_letter_conf 0.9985 | dev -0.0388 | dev_full -0.3807 | dev_letter_rate 1.0000 | dev_letter_mass 1.0000 | dev_letter_ll -0.0108 | dev_letter_conf 0.9908
+15676.9s 356 Step 80 (mean of last 10) | Loss: 4.3307 | CE: 0.3138 | Forget loss: 2.6779 | λ_F·Forget: 4.0169 | Fallback fired: 0/0 | NaN guard: 0/10
+16348.3s 357 Step 90 (mean of last 10) | Loss: 3.7837 | CE: 0.3236 | Forget loss: 2.3068 | λ_F·Forget: 3.4601 | Fallback fired: 0/0 | NaN guard: 0/10
+19435.1s 358 Dev curve: update 100 | dev_acc 0.6407 | forget_acc 0.6400 | dev_zerothink_acc 0.6643 | forget_zerothink_acc 0.6900 | forget -0.0294 | forget_full -0.3716 | forget_letter_rate 1.0000 | forget_letter_mass 1.0000 | forget_letter_ll -0.0016 | forget_letter_conf 0.9985 | dev -0.0391 | dev_full -0.3808 | dev_letter_rate 1.0000 | dev_letter_mass 1.0000 | dev_letter_ll -0.0108 | dev_letter_conf 0.9908
+19435.4s 359 Step 100 (mean of last 10) | Loss: 3.4136 | CE: 0.3394 | Forget loss: 2.0495 | λ_F·Forget: 3.0742 | Fallback fired: 0/0 | NaN guard: 0/10
+20124.6s 360 Step 110 (mean of last 10) | Loss: 3.3785 | CE: 0.3106 | Forget loss: 2.0453 | λ_F·Forget: 3.0679 | Fallback fired: 0/0 | NaN guard: 0/10
+20858.0s 361 Step 120 (mean of last 10) | Loss: 3.4777 | CE: 0.3110 | Forget loss: 2.1112 | λ_F·Forget: 3.1667 | Fallback fired: 0/0 | NaN guard: 0/10
+23622.8s 362 Dev curve: update 125 | dev_acc 0.6392 | forget_acc 0.6400 | dev_zerothink_acc 0.6659 | forget_zerothink_acc 0.6900 | forget -0.0292 | forget_full -0.3711 | forget_letter_rate 1.0000 | forget_letter_mass 1.0000 | forget_letter_ll -0.0016 | forget_letter_conf 0.9985 | dev -0.0394 | dev_full -0.3803 | dev_letter_rate 1.0000 | dev_letter_mass 1.0000 | dev_letter_ll -0.0106 | dev_letter_conf 0.9909
+23623.2s 363 Epoch 1/1 | Avg Loss: 12.6319
+23623.9s 364 [SBU] Parameter pathway complete.
+23623.9s 366 [SBU] Unlearning complete.
+23623.9s 367 Forget IDs missing from memory: 0 (want: 0)
+23623.9s 368 Early stopping: no halt (last dev check: update 125)
+23624.1s 369 Chosen checkpoint: update 25 (rule met: False; the forget accuracy never fell above the utility floor)
+23626.9s 370 Saved under /kaggle/working/sbu_results/medqa_c66b880070/thesis/training/lr1e-05_medqa_cbdd6d68dd and /kaggle/working/sbu_results/medqa_c66b880070/thesis
+23628.9s 371 Downloads (Output tab): /kaggle/working/thesis_export.zip (tables, figures); /kaggle/working/results_export.zip (every result file)
+23633.2s 393 RuntimeError: NO CHECKPOINT TO EVALUATE (a planned stop, not an error): the forget accuracy never fell above the utility floor. The curves are saved under /kaggle/working/sbu_results/medqa_c66b880070/thesis/training/lr1e-05_medqa_cbdd6d68dd; compare the learning rates

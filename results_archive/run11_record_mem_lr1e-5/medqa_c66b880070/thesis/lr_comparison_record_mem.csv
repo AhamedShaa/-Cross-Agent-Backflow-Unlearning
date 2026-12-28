@@ -1,0 +1,2 @@
+learning_rate,run,chosen_update,rule_met,forget_acc_0,dev_acc_0,forget_acc,dev_acc,halted_at,halt_reason,last_update
+1e-05,medqa_cbdd6d68dd,25,False,0.63,0.6485849056603774,0.63,0.6430817610062893,,,125

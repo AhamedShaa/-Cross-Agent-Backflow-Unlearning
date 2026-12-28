@@ -2029,6 +2029,50 @@ check against the papers before citing.
     forget input (D24).
   - An evaluation with memory in the prompt (Table 6's setting) is a later
     option, decided by the user after D24.
+- **Amendment 2026-12-28 (after Runs 10 and 11: readings A and B with
+  memories, neither selective).** The two causes we can identify. Each item
+  says what is a fact and what is our interpretation.
+  1. **The original model's weights hold no forget-specific trace.**
+     - Fact (ours): Run 9's Original answers forget 93.0 and test 89.5
+       with reasoning; zero-shot (D26) forget 0.63 and dev 0.6486 at update
+       0 of Runs 10 and 11; MIA AUC 0.493. The paper's Origin AUC is 0.637
+       (Table 2), so its original model does show a membership signal.
+     - Fact (the II-Medical-8B model card,
+       https://huggingface.co/Intelligent-Internet/II-Medical-8B, read
+       2026-12-28): under "2. Synthetic Medical QA Data with QwQ (225,700
+       samples)" it lists "MedQA: 10,000 samples" (linked to
+       `bigbio/med_qa`); its SFT used "Learning-Rate: 5e-5." and "Number Of
+       Epoch: 8.", then DAPO. It does not state the MedQA split, or how the
+       QA data were generated. It decontaminated "using 10-grams with the
+       evaluation datasets", then with s1k's fuzzy matching "with threshold
+       90%". (Its listed parts sum to 681,786, not the stated "555,000
+       samples".) Our MedQA train split has 10,178 records.
+     - Interpretation: the forget questions may or may not have been in
+       its training data. Either way the model treats them like unseen
+       questions, so unlearning has nothing forget-specific to remove: a
+       forget accuracy drop can only come from damage that also reaches
+       similar unseen questions (dev).
+  2. **Readings A and B put the KL on the question or memory text, not on
+     the answer.**
+     - Fact: the KL fell 93% (Run 10) and 91% (Run 11), while zero-shot
+       forget accuracy moved by one question (63 → 62, 63 → 64) and the
+       forget box confidence stayed ≥ 0.998.
+     - Fact: Runs 5–9 put the loss on the answer (the fallback fired at
+       every box), and forget and dev moved together (D22).
+     - Interpretation: moving the loss to the answer does not help while
+       cause 1 holds.
+  3. **QLoRA (point 5) stays open.** Fact: the paper updates θ (§3.2.2,
+     Alg. 1 line 13; LoRA appears only in its baselines). Run 11's retain
+     CE stayed at 0.31–0.32, so the adapters kept the retain answers.
+     Interpretation: a possible contributing cause, not testable here
+     (full fine-tuning of 8B does not fit 2× T4).
+  - **Consequence:** the user's decision (2026-12-28): first re-encode the
+    stored memories into the model, as the paper's §1 describes memories
+    being "re-encoded into the model during subsequent updates" and as
+    TOFU fine-tunes on its facts before unlearning them, then check (~3 h)
+    whether the forget memories now leave a trace. This is our
+    construction, not the paper's experiment (D33, written before any
+    code).
 - **Status:** written 2026-12-25, the user's question ("why we couldnt get
   the same results of the sbu? ... without changing what they specified
   the loss function and all can we improve this more"). The plan was
@@ -2098,6 +2142,10 @@ check against the papers before citing.
   2026-12-25: "Both A and B").
   2026-12-27: "query" with memories at 1e-5 is not selective (Run 10).
   The user confirmed "record" as written, without the fallback (D31).
+  2026-12-28: "record" with memories at 1e-5 is not selective either (Run
+  11: the KL fell 91%, zero-shot forget 63 → 64, no checkpoint met D26's
+  rule). The causes are D23's amendment. The other rates (2e-5, 5e-5) of
+  both readings wait: the user chose to re-encode the memories first (D33).
 
 ### D25. Mirror SBU's agent: memory in training and in evaluation
 - **The user's decisions, 2026-12-25:**

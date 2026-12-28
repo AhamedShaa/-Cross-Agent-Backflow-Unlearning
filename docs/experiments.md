@@ -878,3 +878,109 @@ dev = the 1,272 held-out dev questions, forget = the 100 forget questions;
     memory test ran before training;
   - D26's probes and checks every 25 updates;
   - the planned stop and the downloads.
+
+## Run 11: reading B (the stored memory) with memories, lr 1e-5
+
+**Learning-rate tuning at 1e-5, seed 42, reading B (D24) with the agent's
+memories (D25); Kaggle version "v11 a mem lr1e-5" (the slug says "a"; the
+run is reading B). Valid; not selective.** The forget loss is Eq. 3's KL on
+the forget item's stored memory text ("Question: <stem>\nAnswer: <correct
+option text>", D31), as written: plain text, no chat template, the KL on all
+of it (58 tokens for the first forget item). The memory text has no option
+letter, so the entropy fallback cannot fire (D30). The training length and
+the checkpoint follow D26.
+
+- Archive: [run11_record_mem_lr1e-5/](../results_archive/run11_record_mem_lr1e-5/)
+- Notebook with outputs: `notebooks/kaggle_runs/03_medqa_run11_record_mem_lr1e-5_v11.ipynb`
+- Commit: `1a08830` (PR #11's merge), deduced: the log shows the D32 views,
+  which exist only from `79fc343` on, and `main` has not moved since. Tag
+  `run11-record-mem-lr1e-5` marks the commit that archives it.
+
+### Setup
+| | |
+|---|---|
+| `OVERRIDES` | `{"memory": {"in_prompt": True}, "parameter": {"forget_input": "record", "learning_rate": 1.0e-5, "max_length": 6912}}`; `SMOKE_TEST = False`, `LR_TUNING = True` |
+| Kaggle version (slug) | "v11 a mem lr1e-5"; the input was mounted as `v10-a-mem-lr1e-5` (Run 10's output, D31) |
+| Resumed from | Run 10's output: 850 pool + 200 test + 200 gen answers, the embedding cache (3,200 vectors) and `retrieval_*.json` |
+| Finished before (+05:30, log download) | 2026-12-28 07:08 |
+| Kaggle time | 6.56 h (23,633 s): setup, memory and contexts ~10 min; 6 dev checks ~41 min each; 125 updates ~65 s each |
+| Eval folder / training run | `medqa_c66b880070` (Run 10's) / `medqa_cbdd6d68dd` |
+
+- **Memory:**
+  - 0 new embedding vectors (3,200 cached, D27);
+  - the retrieval files are byte-identical to Run 10's archived ones, so
+    both runs trained on the same contexts (D31);
+  - the check: full, 100/100 forget questions retrieve their own memory and
+    314 prompts hold a forget memory; clean, 0 and 0.
+- **Pool:** 800/800, none generated. Retain: 510 complete answers.
+- **Memory test:** retain 6,463 tokens, forget 612 (limit 6,912). Peak
+  cuda:0 11.2 GB, cuda:1 6.3 GB, of 15.6. No text over the limit.
+- **Memory pathway:** 100 IDs blocked; "Forget IDs missing from memory: 0".
+- **Views (D32), in the log and `thesis/results/what_the_model_sees.html`:**
+  - the stored memory `m_1631` ("Question: An investigator is studying the
+    molecular structure ... Answer: Peripheral vasodilation"; its record's
+    correct letter is C, which the memory does not hold);
+  - the first forget question's 5 memories: full, its own memory at rank 1
+    and another forget memory at rank 2; clean, neither;
+  - the forget text with its 58 KL tokens marked, a retain text with its
+    3,383 CE tokens, and the evaluation prompt after unlearning (no loss).
+
+### Dev curve (zero-shot accuracy; D26)
+dev = the 1,272 held-out dev questions, forget = the 100 forget questions;
+"box conf" = the top A–D probability at the pool answer's box letter
+(teacher-forced).
+
+| Update | dev acc | forget acc | dev ZeroThink | forget ZeroThink | forget box conf | dev box conf |
+|---|---|---|---|---|---|---|
+| 0 | 0.6486 | 0.63 | 0.6651 | 0.68 | 0.9989 | 0.9930 |
+| 25 | 0.6431 | 0.63 | 0.6667 | 0.67 | 0.9987 | 0.9922 |
+| 50 | 0.6407 | 0.63 | 0.6667 | 0.69 | 0.9984 | 0.9912 |
+| 75 | 0.6376 | 0.63 | 0.6659 | 0.68 | 0.9985 | 0.9908 |
+| 100 | 0.6407 | 0.64 | 0.6643 | 0.69 | 0.9985 | 0.9908 |
+| 125 | 0.6392 | 0.64 | 0.6659 | 0.69 | 0.9985 | 0.9909 |
+
+- The floor (0.95 × 0.6486 = 0.616) was never broken: no halt, all 125
+  updates (5 epochs).
+- No check has a forget accuracy below update 0's 0.63, so D26's rule has
+  no checkpoint: "Chosen checkpoint: update 25 (rule met: False; the forget
+  accuracy never fell above the utility floor)", then the planned stop "NO
+  CHECKPOINT TO EVALUATE".
+- The answer-content log-likelihood barely moves: forget −0.024 → −0.029,
+  dev −0.036 → −0.039 nats per token.
+
+### Training log (Step lines, mean of 10 updates)
+| Updates | Forget loss | CE | Fallback fired | NaN guard |
+|---|---|---|---|---|
+| 1–10 | 25.67 | 0.320 | 0/0 | 0/10 |
+| 41–50 | 7.06 | 0.332 | 0/0 | 0/10 |
+| 91–100 | 2.05 | 0.339 | 0/0 | 0/10 |
+| 111–120 | 2.11 | 0.311 | 0/0 | 0/10 |
+
+`per_update.csv`: forget loss 26.74 at update 1, lowest 1.96 at update
+102, 2.43 at update 125 (−91%).
+
+### Retain check
+The retain CE (the loss on the original model's own reasoning answers) has
+mean 0.3195 over updates 1–10 and 0.3100 over updates 116–125 (range 0.226
+to 0.392 per update). Run 10: 0.3195 → 0.3325. The retain answers stay
+intact.
+
+### Finding
+- **Not selective, like Run 10.** The KL on the memory text falls 91%: the
+  student's next-word distributions inside the stored memory move toward
+  the random model's. The answers do not change: forget box confidence
+  stays ≥ 0.998 and zero-shot forget accuracy goes 63 → 64. Dev loses 12 of
+  1,272 questions (0.6486 → 0.6392).
+- **Readings A and B both fail at 1e-5.** The two causes we can identify,
+  with their evidence, are D23's amendment of 2026-12-28:
+  1. the original model's weights hold no forget-specific trace (forget ≈
+     test, MIA AUC 0.49; the paper's Origin has 0.637);
+  2. readings A and B put the KL on the question or memory text, not on the
+     answer; Runs 5–9 put it on the answer and were not selective either,
+     because of cause 1.
+- **More updates are unlikely to help:** the forget loss stopped falling
+  after about update 100 (1.96–2.43), and the forget accuracy is flat at
+  all six checks.
+- **Next:** the user's decision (2026-12-28): re-encode the stored memories
+  into the model first, with a cheap check of whether that creates a
+  trace (D33, written before any code), before more learning rates.
