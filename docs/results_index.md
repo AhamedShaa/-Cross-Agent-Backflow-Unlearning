@@ -39,7 +39,8 @@ All runs: MedQA, QF = 100, seed 42, Kaggle GPU T4 x2.
 | [Run 10](experiments.md#run-10-reading-a-the-query-with-memories-lr-1e-5) | Reading A: Eq. 3's KL on the forget query, with the agent's memories, lr 1e-5 | valid | Not selective: the KL fell 93%, zero-shot forget 63 → 62, dev 0.649 → 0.625 | D24, D25, D26, D29, D31 |
 | [Run 11](experiments.md#run-11-reading-b-the-stored-memory-with-memories-lr-1e-5) | Reading B: Eq. 3's KL on the stored memory text, with the agent's memories, lr 1e-5 | valid | Not selective: the KL fell 91%, zero-shot forget 63 → 64, dev 0.649 → 0.639; no checkpoint met D26's rule | D24, D25, D26, D30–D32; D23's amendment |
 | [Run 12](experiments.md#run-12-re-encoding-the-stored-memories-the-check-d33) | Re-encoding: SFT (LoRA) on the 2,000 stored memory texts, merged; the pre-registered trace check | valid | Both bars passed: memory-text MIA AUC 0.454 → 0.979, dev 0.649 → 0.644. The trace stays in that format: zero-shot forget 0.63 → 0.64 (= dev), chat MIA 0.493 → 0.528 | D33, D34 |
-| Run 13 (planned) | Stage 2: the re-encoded model's own pool, then reading B at 1e-5 with memories, the planted trace at every dev check | not run yet | — | D34 |
+| Run 13 (running) | The final design, seed 42, end to end (stage 2): the re-encoded model's own pool, Original + memory, Mem-Only, reading B at 1e-5 with memories (the planted trace at every dev check), the gate, SBU | session 1 (the pool) started 2026-12-28 | — | D34–D36 |
+| Runs 14–15 (planned) | The same for seeds 123 and 456 | not run yet | — | D36 |
 
 ## Where each run's files are
 
@@ -81,6 +82,6 @@ check at `c8a8ae8`, not a result).
 | Results 2: the full evaluation | What does the chosen checkpoint do to forget, test, gen and MIA? | Run 9 | [3_evaluation_seed42/](../thesis_assets/3_evaluation_seed42/README.md) | D19, D20 |
 | Results 3: the paper's literal forget inputs with memory | Does Eq. 3 as written (reading A, reading B) forget selectively with the agent's memories? | Runs 10, 11 | [4_paper_readings_with_memory/](../thesis_assets/4_paper_readings_with_memory/README.md) | D24, D25, D26, D29–D32 |
 | Discussion: why the paper's numbers are not reproduced | Which differences we can identify, and the two causes | Runs 9–11 | — | D23 (with its amendment of 2026-12-28) |
-| Results 4: re-encoding | Does training on the stored memories create a trace that SBU can remove? | Run 12 (the check: a trace in the memory-text format only); Run 13 planned (stage 2) | [5_reencoding/](../thesis_assets/5_reencoding/README.md) | D33, D34 |
-| Results 5 (planned): the memory pathway | Table 6's Original + memory and Mem-Only | not run yet | [6_memory_pathway/](../thesis_assets/6_memory_pathway/README.md) | D25 |
+| Results 4: re-encoding | Does training on the stored memories create a trace that SBU can remove? | Run 12 (the check: a trace in the memory-text format only); Run 13's dev curve (stage 2, running) | [5_reencoding/](../thesis_assets/5_reencoding/README.md) | D33, D34 |
+| Results 5 (planned): the final design on three seeds | Table 6's Original + memory, Mem-Only and SBU per seed, mean ± std, McNemar's test per seed | Runs 13–15 (seeds 42, 123, 456) | [6_memory_pathway/](../thesis_assets/6_memory_pathway/README.md) | D20, D25, D35, D36 |
 | Debugging history (appendix, optional) | What the early runs taught about the design | Runs 1–4, arm C attempt, arm A | — | Reset 2026-12-16, D12–D15 |

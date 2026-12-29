@@ -208,3 +208,88 @@ def test_outside_kaggle_only_the_smoke_config_runs(monkeypatch):
     namespace = {"os": os, "IN_KAGGLE": False}
     with pytest.raises(RuntimeError, match="Run this notebook on Kaggle"):
         exec(generate_notebooks.ENV_CELL, namespace)
+
+
+def _run_record(cfg, seed, forget):
+    """A run record as the notebook writes it (only the fields the
+    aggregation reads); `forget` = the Original, Mem-Only and SBU forget
+    accuracies."""
+    from dataclasses import asdict
+
+    from sbu.config import apply_overrides
+
+    metrics = ("test_acc", "test_strict_acc", "gen_acc", "gen_strict_acc")
+
+    def stage(value):
+        return {
+            "forget_acc": value,
+            "forget_strict_acc": value,
+            **dict.fromkeys(metrics, 0.9),
+            "mia_auc": 0.5,
+            "mia_score": 0.0,
+        }
+
+    original, mem_only, unlearned = forget
+    return {
+        "dataset": "medqa",
+        "forget_size": cfg.data.qf,
+        "seed": seed,
+        "smoke_test": False,
+        "variant": factory.variant(cfg),
+        "evaluated_update": 125,
+        "halted_at": None,
+        "parser_version": 2,
+        "settings": asdict(apply_overrides(cfg, {"data": {"seed": seed}})),
+        "original": stage(original),
+        "mem_only": stage(mem_only),
+        "unlearned": stage(unlearned),
+    }
+
+
+def test_the_aggregation_averages_every_condition_over_the_seeds(tmp_path, capsys):
+    # docs/decisions.md, D36: Original, Mem-Only and SBU on seeds 42, 123 and
+    # 456, mean ± std (the smoke test has one seed, so it never gets here)
+    import pandas as pd
+
+    from sbu.eval.results import load_json, save_csv, save_json
+
+    cfg = config_from_dict(
+        {
+            "eval": {"results_dir": str(tmp_path / "sbu_results")},
+            "memory": {"in_prompt": True},
+            "parameter": {"forget_input": "record"},
+        }
+    )
+    runs = tmp_path / "sbu_results" / "runs"
+    forget = {42: (0.63, 0.62, 0.60), 123: (0.65, 0.64, 0.62), 456: (0.61, 0.60, 0.58)}
+    for seed, values in forget.items():
+        path = runs / f"medqa_qf100_{factory.variant(cfg)}_seed{seed}.json"
+        save_json(path, _run_record(cfg, seed, values))
+    namespace = {
+        "cfg": cfg,
+        "factory": factory,
+        "pd": pd,
+        "display": lambda *args: None,
+        "load_json": load_json,
+        "save_csv": save_csv,
+        "RUNS_DIR": runs,
+    }
+    exec(generate_notebooks.AGGREGATE_CELL, namespace)
+    assert "WARNING" not in capsys.readouterr().out
+    name = "medqa_qf100_record_mem"
+    table = pd.read_csv(tmp_path / "sbu_results" / "thesis" / f"aggregate_{name}.csv")
+    table = table.set_index(table.columns[0])
+    assert list(table.index) == [
+        "Original",
+        "Mem-Only",
+        "SBU",
+        "SBU - Original (paired)",
+    ]
+    assert list(table["forget_acc"]) == [
+        "63.00 ± 2.00",
+        "62.00 ± 2.00",
+        "60.00 ± 2.00",
+        "-3.00 ± 0.00",
+    ]
+    per_seed = pd.read_csv(tmp_path / "sbu_results" / "thesis" / f"per_seed_{name}.csv")
+    assert list(per_seed["Mem-Only forget_acc"]) == pytest.approx([62.0, 64.0, 60.0])

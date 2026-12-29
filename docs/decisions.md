@@ -50,6 +50,13 @@ our choice". Runs and their numbers are in [experiments.md](experiments.md).
 > ([D27](#d27-memory-embeddings-cached)).
 > Every result file is downloadable
 > ([D28](#d28-downloads-every-result-file)).
+>
+> **2026-12-28:** the final design and scope: stage 2 (the re-encoded
+> model, reading B, with memories) evaluated end to end on seeds 42, 123
+> and 456, with no further experiments
+> ([D36](#d36-scope-run-13-end-to-end-then-seeds-123-and-456-no-further-experiments)),
+> and the evaluated checkpoint when D26's rule finds no forget drop
+> ([D35](#d35-the-evaluated-checkpoint-when-d26s-rule-finds-no-forget-drop-the-end-of-training)).
 
 ## Model: II-Medical-8B
 - **What:** `Intelligent-Internet/II-Medical-8B`, based on Qwen3-8B. It
@@ -1716,7 +1723,9 @@ the fall from update 0, as in the Reset section.
   test that the config gives Run 6's run id; tests, lint and the local
   smoke test pass. Seed 42 evaluated 2026-12-25 (Run 9: forget 93.0 before
   and after; no paired test significant). Seeds 123 and 456 wait: the user
-  first has the paper's literal forget input tested (D23, D24).
+  first has the paper's literal forget input tested (D23, D24). Replaced
+  2026-12-28 by D36: the three seeds run stage 2's design; Run 9 stays the
+  no-memory result.
 
 ### Timing (Runs 5–7 Kaggle logs)
 Early stopping halted every run at 20–40 updates, so one rate took 1.4–2.3 h
@@ -2383,6 +2392,10 @@ check against the papers before citing.
   Tests and lint pass. The smoke test passes 7/7: the probes, the choice and
   the gate run in every variant.
 
+  Amended 2026-12-28 by D35: when the rule finds no forget drop, the last
+  check above the floor is evaluated (R-TOFU's final epoch), not a planned
+  stop.
+
 ### D27. Memory embeddings cached
 - **What:** each text's embedding vector (memories and retrieval queries) is
   saved once, keyed by a hash of the text, in
@@ -2961,4 +2974,152 @@ check against the papers before citing.
     uses stage 2's settings and must read the saved contexts and print the
     trace at every check.
 - **Status:** decided by the user, 2026-12-28; coded and checked (469 tests, lint, the smoke test).
-  Next: Run 13's Kaggle sessions.
+  Run 13's session 1 (the pool) started 2026-12-28. Point 4 (the order) is
+  amended by D36: the evaluations are decided, and from session 2 on
+  `LR_TUNING = False`.
+
+## Decisions of 2026-12-28: the end-to-end evaluation and the seeds
+
+### D35. The evaluated checkpoint when D26's rule finds no forget drop: the end of training
+- **The user's decisions, 2026-12-28** (Run 13's session 1 running, before
+  its training):
+  - "i planned to evalaute this one end to end. now the first run is
+    running. even we get a negative results i think this is enough - the
+    experiments are enough. so i need to move into take eval matrics and 3
+    seeds".
+  - Asked which checkpoint gets the full evaluation when D26's rule finds
+    none: "End of training (Recommended)". The other option was the check
+    whose memory-text membership AUC is closest to 0.5.
+- **The problem:**
+  - D26's rule evaluates the check with the lowest zero-shot forget
+    accuracy above the utility floor, but only if that accuracy is below
+    the original model's. Otherwise the notebook stops ("NO CHECKPOINT TO
+    EVALUATE"), and nothing is evaluated.
+  - Run 11 ended that way (forget 0.63 at update 0, 0.63–0.64 at every
+    check). Run 10 met the rule by one question (0.63 → 0.62 at update 50)
+    and stopped only because it was a tuning session.
+  - In Run 12 the re-encoded model's zero-shot forget accuracy already
+    equals dev's (0.64 vs 0.644), so Run 13 may well find no drop either.
+    An end-to-end evaluation therefore needs a checkpoint that is fixed
+    before the training.
+- **What:**
+  1. D26's rule first, unchanged (a drop of any size counts, as in Run 10).
+  2. If it finds no forget drop: **the last check whose dev accuracy is at
+     least the floor** (95% of the original's). That is update 125 (the
+     5-epoch cap), or after a halt at the floor, the check before the halt.
+  3. The gate (D26) runs at that checkpoint. If it fails, the previous
+     check above the floor is gated, latest first. If none is left: a
+     planned stop.
+  4. No check above the floor at all: a planned stop, as before (nothing
+     to evaluate but the original model).
+  5. The same for every seed (D4). It uses dev and forget only, never test.
+  6. The rule that picked the checkpoint ("D26" or "D35") is saved with the
+     choice (`settings.json`, the learning-rate comparison) and reported
+     next to the results.
+- **Paper:** not specified by the paper; our choice. η and T_max are only
+  symbols (Alg. 1), and no epochs are stated (D26).
+- **Literature** (D26's quotes, verbatim):
+  - R-TOFU (Yoon et al., 2025), for reasoning models: "We train for up to 5
+    epochs and report evaluation results at the final epoch where the model
+    utility (MU) remains at or above 0.6, stopping early if MU drops below
+    this threshold" (App. C.1). D35 is this rule, with ReGLU's floor (95%
+    of the original's) in place of 0.6.
+  - MUSE (Shi et al., 2024): "we stop at the first epoch where this
+    condition holds; otherwise, we take a checkpoint from the 10th epoch"
+    (§5.1). When the target is not reached, a fixed checkpoint at the end
+    is evaluated.
+  - TOFU (Maini et al., 2024) trains "for five epochs" (§3.2).
+- **Why:**
+  - **No forgetting measure picks it:** the checkpoint cannot be chosen to
+    make the result look better. The other option would pick by our own
+    measure (the memory-text AUC, D34), which a reviewer could question.
+  - **It is the field's rule for reasoning models** (R-TOFU), and the
+    training the budget allows above the utility floor.
+  - **The other checks are still reported:** the dev curve keeps every
+    check's zero-shot forget and dev accuracy and the planted trace (D34).
+    Only the full evaluation (generated answers) is limited to one
+    checkpoint.
+- **What it does not change:** the loss, the run id and folders, the dev
+  curve, the halt, the gate. Runs 10 and 11 stay as archived (not re-run).
+- **How it is coded** (2026-12-28):
+  - `trainer.choose_update`: D26's pick when it finds a drop, else the last
+    check above the floor; it returns `"rule"` ("D26", "D35", or None when
+    no check keeps the floor) beside `"rule_met"` (D26's rule found a drop),
+    and `"order"` in that rule's order (D35: latest first) for the gate.
+  - The SBU cell stops only when no check keeps the floor; it prints and
+    saves the rule (`settings.json`, the learning-rate comparison).
+- **Status:** decided by the user, 2026-12-28. Coded and checked
+  2026-12-29: 472 tests, lint, the smoke test (every training variant took
+  D35's path on the tiny model, saved `"rule": "D35"`, and ran through the
+  gate and the evaluation).
+
+### D36. Scope: Run 13 end to end, then seeds 123 and 456; no further experiments
+- **The user's decisions, 2026-12-28:** D35's first quote; for the seeds,
+  "All conditions, 3 seeds (Recommended)", asked with the cost below.
+- **What:**
+  - **The thesis's final SBU design is stage 2 (D34):** the re-encoded
+    model (D33), reading B (the KL on the stored memory text, Eq. 3 as
+    written, without the fallback; D24, D30), the memories in the prompts
+    (D25), learning rate 1e-5, `max_length` 6912, D26's rule with D35.
+  - **Every seed (42, 123, 456)** gets the same three conditions:
+    - Original + memory (the original model with the full memory);
+    - Mem-Only (the original model with the cleaned memory);
+    - SBU (the D26/D35 checkpoint, after the gate).
+    Each with the paper's metrics (forget, test and gen accuracy; MIA),
+    McNemar's paired test per seed and split (D20), and the dev curve with
+    the planted trace (D34).
+  - **No further experiments:** no more learning rates, forget inputs or
+    loss changes. A negative result is reported as it is.
+  - **From Run 13's session 2 on, `LR_TUNING = False`** (amends D34 point
+    4). The evaluation is decided before the dev curve, so the tuning stop
+    has no purpose, and one setting for every remaining session avoids
+    mistakes. Over several sessions, each resuming the last, the notebook
+    runs: the rest of the pool, Original + memory, Mem-Only, the training,
+    the gate, SBU.
+  - **Seeds 123 and 456:** the same `OVERRIDES` plus
+    `"data": {"seed": 123}` (then 456). The seed changes the forget set,
+    the unlearning adapter's start, the batch order and the sampling (D4).
+    Shared with seed 42, because their folders leave the run seed out:
+    - the re-encoding adapter (it has its own `reencode.seed`), so every
+      seed unlearns the same re-encoded model, as every seed would share
+      the base model;
+    - the pool, except the seed's new forget questions;
+    - the original model's test and gen answers.
+- **Not in the scope** (stated limitations):
+  - **w/o Mem** (Table 6's fourth row) is not run: it needs its own
+    training and evaluation, ~17 GPU-h per seed.
+  - **The learning rate** 1e-5 is Run 11's and the field's (TOFU, MUSE,
+    R-TOFU's forget01; D26), not tuned on the re-encoded model.
+  - **Earlier results:** Run 9 (seed 42, no memory, Run 6's pick) stays the
+    no-memory result. D19's plan to evaluate Run 6's design on seeds 123
+    and 456 is replaced by this decision (D23–D25 had already put those
+    seeds on hold).
+- **Cost** (estimates: 72–74 s per answer on both T4s, measured in Runs 2
+  and 4; the training from Run 11):
+  - **Seed 42, ~51 GPU-h:**
+    - the pool, ~16 h (session 1 does ~11 h);
+    - Original + memory, ~10 h (100 forget + 200 test + 200 gen);
+    - Mem-Only, ~3 h (only prompts whose memories change);
+    - the training, ~7 h;
+    - the gate, ~2.5 h (120 answers);
+    - SBU, ~10 h;
+    - plus each session's setup.
+  - **Seeds 123 and 456, ~28 GPU-h each:**
+    - the new forget questions' pool answers and the Original's forget
+      answers, ~2 h each;
+    - Mem-Only, ~3 h;
+    - the training, ~7 h;
+    - the gate, ~2.5 h;
+    - SBU, ~10 h.
+  - **In all, ~107 GPU-h:** about 4 weeks of Kaggle's weekly GPU quota.
+- **How it is coded** (2026-12-28):
+  - The aggregation cell averages Mem-Only over the seeds too, next to
+    Original and SBU (each run record has held `mem_only` since D25, but
+    only Original and SBU were averaged). McNemar's paired test stays
+    Original vs SBU (D20).
+  - A unit test runs the aggregation cell on three seeds' run records: the
+    smoke test has one seed, so it never reaches the per-seed tables.
+  - The notebook's reproducibility text, the `LR_TUNING` comment, the
+    README's experiment order and CLAUDE.md give stage 2's settings for
+    every seed.
+- **Status:** decided by the user, 2026-12-28. Run 13 is seed 42.

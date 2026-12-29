@@ -1,9 +1,9 @@
-# The memory pathway's evaluation (planned)
+# The final design on three seeds (planned)
 
-**Question:** Table 6's conditions: the original model with its full memories, and with the forget memories deleted (Mem-Only)
+**Question:** Table 6's conditions per seed: the original model with its full memories, with the forget memories deleted (Mem-Only), and SBU; mean ± std and McNemar's test per seed
 
-- **Runs:** none yet
-- **Decisions:** D25 (docs/decisions.md)
+- **Runs:** none yet (Runs 13-15: seeds 42, 123, 456)
+- **Decisions:** D20, D25, D35, D36 (docs/decisions.md)
 - **Run index:** docs/results_index.md
 
 No files yet: the runs have not happened.

@@ -2,7 +2,7 @@
 
 **Question:** Does training the model on its stored memories give the forget memories a trace that SBU can then remove?
 
-- **Runs:** Run 12 (the check: a trace in the memory-text format only); Run 13 (stage 2) planned
+- **Runs:** Run 12 (the check: a trace in the memory-text format only); Run 13's dev curve (stage 2, running)
 - **Decisions:** D33, D34 (docs/decisions.md)
 - **Run index:** docs/results_index.md
 

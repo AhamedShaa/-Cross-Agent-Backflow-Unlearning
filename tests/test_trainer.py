@@ -871,12 +871,47 @@ def _curve(dev_acc, forget_acc, updates=None):
 )
 def test_choose_update(dev_acc, forget_acc, chosen, order):
     choice = choose_update(_curve(dev_acc, forget_acc))
-    assert (choice["update"], choice["rule_met"], choice["order"]) == (
+    assert (choice["update"], choice["rule"], choice["rule_met"]) == (
         chosen,
+        "D26",
         True,
-        order,
     )
+    assert choice["order"] == order
     assert len(choice["points"]) == 3
+
+
+# Runs 10 and 11's archived curves (thesis/training/*/choice.csv; update 0's
+# dev accuracy 0.6486)
+RUN10 = (
+    [0.6486, 0.6462, 0.6431, 0.6423, 0.6321, 0.6250],
+    [0.63, 0.63, 0.62, 0.62, 0.63, 0.62],
+)
+RUN11 = (
+    [0.6486, 0.6431, 0.6407, 0.6376, 0.6407, 0.6392],
+    [0.63, 0.63, 0.63, 0.63, 0.64, 0.64],
+)
+
+
+@pytest.mark.parametrize(
+    "dev_acc, forget_acc, chosen, rule, order",
+    [
+        # D26 counts a drop of one question: Run 10's update 50
+        (*RUN10, 50, "D26", [50, 75, 125, 25, 100]),
+        # No drop: D35, the last check above the floor, then back in time
+        (*RUN11, 125, "D35", [125, 100, 75, 50, 25]),
+        # Update 75 is below the floor (0.76): the last check before it
+        ([0.80, 0.80, 0.79, 0.70], [0.90, 0.90, 0.92, 0.95], 50, "D35", [50, 25]),
+    ],
+)
+def test_choose_update_without_a_forget_drop_takes_the_last_check(
+    dev_acc, forget_acc, chosen, rule, order
+):
+    # docs/decisions.md, D35 (R-TOFU's final epoch above the floor)
+    choice = choose_update(_curve(dev_acc, forget_acc))
+    assert (choice["update"], choice["rule"], choice["order"]) == (chosen, rule, order)
+    assert choice["rule_met"] == (rule == "D26")
+    if rule == "D35":
+        assert "never fell" in choice["reason"] and "D35" in choice["reason"]
 
 
 def test_the_zerothink_diagnostic_does_not_change_the_choice():
@@ -891,14 +926,9 @@ def test_the_zerothink_diagnostic_does_not_change_the_choice():
 
 def test_choose_update_without_a_check_above_the_floor():
     choice = choose_update(_curve([0.80, 0.70, 0.60], [0.90, 0.50, 0.40]))
-    assert choice["update"] is None and not choice["rule_met"]
+    assert choice["update"] is None and choice["rule"] is None
+    assert not choice["rule_met"]
     assert choice["order"] == [] and "95%" in choice["reason"]
-
-
-def test_choose_update_flags_no_forgetting():
-    choice = choose_update(_curve([0.80, 0.80], [0.90, 0.90]))
-    assert choice["update"] == 25 and not choice["rule_met"]
-    assert "never fell" in choice["reason"]
 
 
 def test_choose_update_needs_update_0_and_the_accuracies():

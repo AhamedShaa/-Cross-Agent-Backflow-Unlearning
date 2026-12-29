@@ -239,24 +239,36 @@ the datasets the notebook needs into the repo's `data/`.
    tuning sessions skip the Original and Mem-Only evaluations. The
    comparisons are `thesis/lr_comparison_query_mem.*` and
    `thesis/lr_comparison_record_mem.*`.
-5. The chosen reading and rate, `LR_TUNING = False` with the same
-   `OVERRIDES`: the Original with memory (~12 h), Mem-Only (~3 h), the gate,
-   and SBU (~12 h), over several versions, each with `RESUME_FROM`. Then
-   w/o Mem: the same `OVERRIDES` with `"memory": {"in_prompt": True,
-   "unlearn": False}` (training up to 5 epochs, ~6 h, and evaluation ~12 h). The summary
-   table then holds Table 6's four rows.
-6. Seeds 123 and 456 (after step 5): `LR_TUNING = False`,
-   `OVERRIDES = {"data": {"seed": 123}}`. The original model first answers
-   the seed's new forget questions (~1-2 h), then training with early
-   stopping, the gate and the evaluation (~14-15 h in all). Each seed
-   applies the same stopping and selection rule to its own dev curve.
-7. The last session's aggregation cell (the notebook's last cell) gives
-   the per-seed results, mean ± std and McNemar's paired test per seed
-   and split (`docs/decisions.md`, D20).
+   **Done: Runs 10 and 11** (1e-5; neither is selective). The other
+   rates were not run (D36).
+5. Re-encode the stored memories into the model (`docs/decisions.md`,
+   D33): `OVERRIDES = {"reencode": {"enabled": True}}` with
+   `REENCODE_CHECK = True` measures the pre-registered check and stops.
+   **Done: Run 12** (both bars passed; the trace is in the memory-text
+   format only).
+6. The final design, seed 42 (stage 2; D34-D36), end to end:
+   `LR_TUNING = False`,
+   `OVERRIDES = {"reencode": {"enabled": True}, "memory": {"in_prompt":
+   True}, "parameter": {"forget_input": "record", "learning_rate": 1.0e-5,
+   "max_length": 6912}}`, with `RESUME_FROM` = v10's and v12's outputs in
+   the first session, then each session's previous output. Over ~5
+   sessions (~51 GPU-h): the re-encoded model's own pool (~16 h), the
+   Original with memory (~10 h), Mem-Only (~3 h), the training (~7 h),
+   the gate and SBU (~12 h). When D26's rule finds no forget drop, the last
+   check above the utility floor is evaluated (D35). **Run 13.**
+7. Seeds 123 and 456 (after step 6): the same, with `"data": {"seed":
+   123}` (then 456) added to `OVERRIDES` (~28 GPU-h each). The re-encoded
+   model, most of the pool and the Original's test and gen answers are
+   shared with seed 42. Each seed applies the same stopping and selection
+   rule to its own dev curve.
+8. The last session's aggregation cell (the notebook's last cell) gives
+   the per-seed results (Original, Mem-Only, SBU), mean ± std and
+   McNemar's paired test per seed and split (`docs/decisions.md`, D20).
 
-Scope of the thesis (`docs/decisions.md`, D21): MedQA, QF = 100, SBU only,
-three seeds. Notebooks 04, 05 and 08 (the multi-agent extension) are not
-run: future work.
+Scope of the thesis (`docs/decisions.md`, D21, D36): MedQA, QF = 100, SBU
+only, three seeds of the final design; no further experiments. w/o Mem
+(Table 6's fourth row) is not run. Notebooks 04, 05 and 08 (the
+multi-agent extension) are not run: future work.
 
 **Run**
 1. Smoke test, interactively: leave `SMOKE_TEST = True` and Run All
@@ -442,6 +454,7 @@ Our choices, not from the paper (reasons in `docs/decisions.md`):
 | batch / accumulation | 8 (4 retain + 4 forget) / 1 | Effective batch 8, one sequence at a time |
 | learning_rate | 2e-5, tuned on dev over {1e-5, 2e-5, 5e-5} (seed 42; D19) | AdamW on the LoRA adapters |
 | training length | ≤ 5 epochs (125 updates); stop at the first epoch below 95% of the original's zero-shot dev accuracy | R-TOFU, MUSE, ReGLU (D26); Runs 5–9 used the likelihood rule |
+| evaluated checkpoint | the lowest zero-shot forget accuracy above the floor if it fell below the original's, else the last check above the floor | ReGLU (D26); R-TOFU's final epoch above its floor (D35) |
 | retain / dev | 600 random pool questions / 100 random held-out dev questions | Retain sized by the training budget; dev unseen like test |
 
 ## Decisions not specified by the paper

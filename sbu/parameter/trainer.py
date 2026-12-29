@@ -173,15 +173,18 @@ def _accuracy_curve(curve: list[dict]) -> list[dict]:
 
 def choose_update(curve: list[dict], floor: float = UTILITY_FLOOR) -> dict:
     """
-    The checkpoint to evaluate (docs/decisions.md, D26; ReGLU's rule): among
-    the checks u > 0 whose dev accuracy (the zero-shot utility probe) is at
-    least `floor` x the original model's (update 0), the one with the lowest
-    forget accuracy; ties: the earliest. Selection uses dev and forget only;
-    the test set is never used.
-    Returns {"update", "rule_met", "reason", "points", "order"}: "update"
-    None when no check keeps the floor; "rule_met" False then, or when the
-    forget accuracy never fell below the original's; "order": every check
-    above the floor, best first (the gate tries them in this order).
+    The checkpoint to evaluate, among the checks u > 0 whose dev accuracy
+    (the zero-shot utility probe) is at least `floor` x the original
+    model's (update 0). Selection uses dev and forget only; the test set is
+    never used.
+    - D26 (ReGLU's rule): the lowest forget accuracy, ties the earliest, if
+      it is below the original's;
+    - D35 otherwise (R-TOFU's final epoch above the floor): the last check.
+    Returns {"update", "rule", "rule_met", "reason", "points", "order"}:
+    "update" and "rule" None when no check keeps the floor; "rule_met"
+    whether D26's rule found a forget drop; "order": every check above the
+    floor in that rule's order, the chosen first (the gate steps back in
+    this order).
     """
     points = _accuracy_curve(curve)
     if len(points) < 2:
@@ -196,32 +199,37 @@ def choose_update(curve: list[dict], floor: float = UTILITY_FLOOR) -> dict:
         }
         for p in points[1:]
     ]
-    order = sorted(
-        (r for r in rows if r["within_floor"]),
-        key=lambda r: (r["forget_acc"], r["update"]),
-    )
-    if not order:
+    kept = [r for r in rows if r["within_floor"]]
+    if not kept:
         return {
             "update": None,
+            "rule": None,
             "rule_met": False,
             "reason": f"no check kept dev accuracy at {floor:.0%} of the original's",
             "points": rows,
             "order": [],
         }
-    best = order[0]
-    rule_met = best["forget_acc"] < base["forget_acc"]
+    order = sorted(kept, key=lambda r: (r["forget_acc"], r["update"]))
+    rule_met = order[0]["forget_acc"] < base["forget_acc"]
     if rule_met:
-        reason = (
-            f"lowest forget accuracy above the utility floor (forget "
-            f"{base['forget_acc']:.3f} -> {best['forget_acc']:.3f}; dev "
-            f"{base['dev_acc']:.3f} -> {best['dev_acc']:.3f})"
-        )
+        rule, best = "D26", order[0]
+        reason = "lowest forget accuracy above the utility floor"
     else:
-        reason = "the forget accuracy never fell above the utility floor"
+        order = sorted(kept, key=lambda r: -r["update"])
+        rule, best = "D35", order[0]
+        reason = (
+            "the forget accuracy never fell above the utility floor; D35: "
+            "the last check above it"
+        )
     return {
         "update": best["update"],
+        "rule": rule,
         "rule_met": rule_met,
-        "reason": reason,
+        "reason": (
+            f"{reason} (forget {base['forget_acc']:.3f} -> "
+            f"{best['forget_acc']:.3f}; dev {base['dev_acc']:.3f} -> "
+            f"{best['dev_acc']:.3f})"
+        ),
         "points": rows,
         "order": [r["update"] for r in order],
     }

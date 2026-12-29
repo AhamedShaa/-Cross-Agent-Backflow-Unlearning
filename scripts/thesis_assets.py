@@ -77,17 +77,18 @@ SECTIONS = (
         "Re-encoding the stored memories",
         "Does training the model on its stored memories give the forget memories a "
         "trace that SBU can then remove?",
-        "Run 12 (the check: a trace in the memory-text format only); Run 13 "
-        "(stage 2) planned",
+        "Run 12 (the check: a trace in the memory-text format only); Run 13's "
+        "dev curve (stage 2, running)",
         "D33, D34",
     ),
     Section(
         "6_memory_pathway",
-        "The memory pathway's evaluation (planned)",
-        "Table 6's conditions: the original model with its full memories, and with "
-        "the forget memories deleted (Mem-Only)",
-        "none yet",
-        "D25",
+        "The final design on three seeds (planned)",
+        "Table 6's conditions per seed: the original model with its full memories, "
+        "with the forget memories deleted (Mem-Only), and SBU; mean ± std and "
+        "McNemar's test per seed",
+        "none yet (Runs 13-15: seeds 42, 123, 456)",
+        "D20, D25, D35, D36",
     ),
 )
 

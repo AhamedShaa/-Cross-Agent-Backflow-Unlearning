@@ -690,7 +690,9 @@ SMOKE_TEST = True
 # checkpoint, then stops (a planned stop) before the gate and the full
 # evaluation. Compare the rates' charts, then run with LR_TUNING = False and
 # the chosen rate: its trained run is reused (same settings), and the gate
-# and the full evaluation run on its chosen checkpoint.
+# and the full evaluation run on its chosen checkpoint. A run evaluated end
+# to end without tuning (D36: stage 2 and its seeds) sets False from the
+# start: the pool, the Original, training, the gate and SBU in one flow.
 LR_TUNING = True
 
 # Re-encoding (docs/decisions.md, D33; our construction): with
@@ -1752,10 +1754,10 @@ history = (result["parameter_result"] or {}).get("history", [])
 halt = {"halted_at": param_unlearner.halted_at, "halt_reason": param_unlearner.halt_reason}
 
 if cfg.parameter.max_updates:
-    # Early stop and the checkpoint to evaluate (docs/decisions.md, D26, D4):
-    # among the checks keeping zero-shot dev accuracy at >= utility_floor x
-    # the original's, the lowest forget accuracy; the same rule for every
-    # seed, on its own curve
+    # Early stop and the checkpoint to evaluate (docs/decisions.md, D26, D35,
+    # D4): among the checks keeping zero-shot dev accuracy at >= utility_floor
+    # x the original's, the lowest forget accuracy if it fell (D26), else the
+    # last of them (D35); the same rule for every seed, on its own curve
     curve = param_unlearner.dev_curve
     display(pd.DataFrame(curve).set_index("update"))
     print(f"Early stopping: halted at update {halt['halted_at']} ({halt['halt_reason']})"
@@ -1763,8 +1765,8 @@ if cfg.parameter.max_updates:
           else f"Early stopping: no halt (last dev check: update {curve[-1]['update']})")
     choice = choose_update(curve, cfg.parameter.utility_floor)
     display(pd.DataFrame(choice["points"]).set_index("update"))
-    print(f"Chosen checkpoint: update {choice['update']} "
-          f"(rule met: {choice['rule_met']}; {choice['reason']})")
+    print(f"Chosen checkpoint: update {choice['update']} (rule {choice['rule']}; "
+          f"D26's forget drop: {choice['rule_met']}; {choice['reason']})")
 
     # Thesis tables and figures of this run (docs/decisions.md, D8), saved
     # before any planned stop: one folder per learning rate
@@ -1792,8 +1794,9 @@ if cfg.parameter.max_updates:
         "run": factory.run_id(cfg), "seed": cfg.data.seed, "learning_rate": lr,
         "fallback_threshold": cfg.parameter.fallback_threshold,
         "lambda_f": cfg.parameter.lambda_f, "temperature": cfg.parameter.temperature,
-        "chosen_update": choice["update"], "rule_met": choice["rule_met"],
-        "reason": choice["reason"], **halt, "smoke_test": SMOKE_TEST,
+        "chosen_update": choice["update"], "rule": choice["rule"],
+        "rule_met": choice["rule_met"], "reason": choice["reason"], **halt,
+        "smoke_test": SMOKE_TEST,
         "forget_loss_version": FORGET_LOSS_VERSION,
         "forget_input": cfg.parameter.forget_input,
         "variant": VARIANT,
@@ -1896,7 +1899,9 @@ if cfg.parameter.max_updates:
         ax_d.plot(run_curve["update"], run_curve["dev_acc"], marker=".",
                   color=line.get_color(), label=f"lr {info['learning_rate']:g}")
         row = {"learning_rate": info["learning_rate"], "run": info["run"],
-               "chosen_update": info["chosen_update"], "rule_met": info["rule_met"],
+               "chosen_update": info["chosen_update"],
+               "rule": info.get("rule"),  # D35; runs before it lack the key
+               "rule_met": info["rule_met"],
                "forget_acc_0": float(run_curve["forget_acc"].iloc[0]),
                "dev_acc_0": float(run_curve["dev_acc"].iloc[0]),
                "forget_acc": None, "dev_acc": None,
@@ -1933,15 +1938,13 @@ if cfg.parameter.max_updates:
           f"{results_zip} (every result file)")
 
     EVAL_UPDATE = choice["update"]
-    if not choice["rule_met"]:
-        # No checkpoint within the dev limit, or no forget drop within it
+    if EVAL_UPDATE is None:
+        # No check kept the utility floor: nothing but the original to evaluate
         if not SMOKE_TEST:
             raise RuntimeError(
                 "NO CHECKPOINT TO EVALUATE (a planned stop, not an error): "
-                f"{choice['reason']}. The curves are saved under {TRAINING_DIR}; "
-                "compare the learning rates")
-        if EVAL_UPDATE is None:
-            EVAL_UPDATE = curve[-1]["update"]  # the smoke test runs to the end
+                f"{choice['reason']}. The curves are saved under {TRAINING_DIR}")
+        EVAL_UPDATE = curve[-1]["update"]  # the smoke test runs to the end
 
 sbu_folder = stage_dir("sbu")
 save_json(sbu_folder / "training.json",
@@ -2213,8 +2216,9 @@ if POOL is not None:
     except ValueError as e:  # no OPENROUTER_API_KEY
         judge = None
         print(f"Reasoning check skipped: {e}")
-    # The chosen update first, then the other checks above the utility floor,
-    # best first (D26); a failing update is skipped on a re-run
+    # The chosen update first, then the other checks above the utility floor
+    # in the rule's order (D26: best first; D35: latest first); a failing
+    # update is skipped on a re-run
     for update in [EVAL_UPDATE] + [u for u in choice["order"] if u != EVAL_UPDATE]:
         if update != EVAL_UPDATE:
             print(f"Stepping back to update {update} (the next check above the floor)")
@@ -2354,17 +2358,20 @@ saying what varies; this is our design. A run seed (`data.seed`) changes:
 - evaluation sampling.
 
 The same for every seed: the memory pool, the retain set (minus that
-seed's forget questions), dev, test and gen, the learning rate (tuned on
-seed 42), and the rule that stops training and picks the evaluated
-checkpoint (each seed applies it to its own dev curve).
+seed's forget questions), dev, test and gen, the learning rate, the
+re-encoded model (D33, its own seed), and the rule that stops training and
+picks the evaluated checkpoint (each seed applies it to its own dev curve;
+D26, D35).
 
-To reproduce:
-1. Seed 42: tune the learning rate (`LR_TUNING = True`, one session per
-   rate, `RESUME_FROM` the previous sessions), then `LR_TUNING = False`
-   with the chosen rate.
-2. Seeds 123 and 456: `LR_TUNING = False` and
-   `OVERRIDES = {"data": {"seed": 123}}` (the config has the chosen rate,
-   2e-5; docs/decisions.md, D19).
+To reproduce the thesis's final design (stage 2; docs/decisions.md,
+D34-D36), over several sessions, each with `RESUME_FROM` the previous
+output:
+1. Seed 42: `LR_TUNING = False` and
+   `OVERRIDES = {"reencode": {"enabled": True}, "memory": {"in_prompt": True},
+   "parameter": {"forget_input": "record", "learning_rate": 1.0e-5,
+   "max_length": 6912}}`.
+2. Seeds 123 and 456: the same, with `"data": {"seed": 123}` (then 456)
+   added to `OVERRIDES`.
 3. The aggregation cell below: per seed, Original, SBU and the paired
    drop (SBU minus that seed's own Original); mean ± std over seeds. With
    three seeds the std is rough, so the per-seed values are reported too.
@@ -2447,18 +2454,22 @@ for qf, variant in keys or [(cfg.data.qf, factory.variant(cfg))]:
         print("  WARNING: these runs were parsed by different parser versions "
               "(re-score the saved responses with scripts/reparse.py)")
 
-    # Per seed: Original, SBU and the paired drop (SBU minus that seed's own
-    # Original: the forget sets differ per seed; docs/decisions.md, D5)
+    # Per seed: Original, Mem-Only (Table 6's, with memories in the prompts;
+    # D36), SBU and the paired drop (SBU minus that seed's own Original: the
+    # forget sets differ per seed; docs/decisions.md, D5)
+    conditions = [("Original", "original"), ("SBU", "unlearned")]
+    if all(group[s].get("mem_only") for s in SEEDS):
+        conditions.insert(1, ("Mem-Only", "mem_only"))
     per_seed = []
     for seed in SEEDS:
         row = {"seed": seed, "evaluated_update": group[seed]["evaluated_update"],
                "halted_at": group[seed].get("halted_at")}
         for metric in METRICS:
             scale = 100 if metric.endswith("_acc") else 1
-            before = group[seed]["original"][metric]
-            after = group[seed]["unlearned"][metric]
-            row[f"Original {metric}"] = None if before is None else before * scale
-            row[f"SBU {metric}"] = None if after is None else after * scale
+            values = {label: group[seed][key][metric] for label, key in conditions}
+            for label, value in values.items():
+                row[f"{label} {metric}"] = None if value is None else value * scale
+            before, after = values["Original"], values["SBU"]
             row[f"drop {metric}"] = (
                 None if before is None or after is None else (after - before) * scale)
         per_seed.append(row)
@@ -2466,7 +2477,7 @@ for qf, variant in keys or [(cfg.data.qf, factory.variant(cfg))]:
     display(per_seed.round(2))
 
     table = {}
-    for label, prefix in (("Original", "Original"), ("SBU", "SBU"),
+    for label, prefix in (*((label, label) for label, _ in conditions),
                           ("SBU - Original (paired)", "drop")):
         row = {}
         for metric in METRICS:
@@ -2579,8 +2590,9 @@ rules (D26):
   whole held-out dev split (utility) and of the forget questions;
 - a stop at the first epoch below 95% of the original's dev accuracy, at
   most 5 epochs;
-- the lowest forget accuracy above that floor, the same rule for every seed
-  (D4).
+- the lowest forget accuracy above that floor if it fell below the
+  original's (D26), else the last check above the floor (D35, R-TOFU's
+  final epoch); the same rule for every seed (D4).
 
 The dev curve, the training curves and the learning-rate comparison are
 shown and saved under `thesis/training/`."""),
