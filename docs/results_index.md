@@ -39,7 +39,7 @@ All runs: MedQA, QF = 100, seed 42, Kaggle GPU T4 x2.
 | [Run 10](experiments.md#run-10-reading-a-the-query-with-memories-lr-1e-5) | Reading A: Eq. 3's KL on the forget query, with the agent's memories, lr 1e-5 | valid | Not selective: the KL fell 93%, zero-shot forget 63 → 62, dev 0.649 → 0.625 | D24, D25, D26, D29, D31 |
 | [Run 11](experiments.md#run-11-reading-b-the-stored-memory-with-memories-lr-1e-5) | Reading B: Eq. 3's KL on the stored memory text, with the agent's memories, lr 1e-5 | valid | Not selective: the KL fell 91%, zero-shot forget 63 → 64, dev 0.649 → 0.639; no checkpoint met D26's rule | D24, D25, D26, D30–D32; D23's amendment |
 | [Run 12](experiments.md#run-12-re-encoding-the-stored-memories-the-check-d33) | Re-encoding: SFT (LoRA) on the 2,000 stored memory texts, merged; the pre-registered trace check | valid | Both bars passed: memory-text MIA AUC 0.454 → 0.979, dev 0.649 → 0.644. The trace stays in that format: zero-shot forget 0.63 → 0.64 (= dev), chat MIA 0.493 → 0.528 | D33, D34 |
-| Run 13 (running) | The final design, seed 42, end to end (stage 2): the re-encoded model's own pool, Original + memory, Mem-Only, reading B at 1e-5 with memories (the planted trace at every dev check), the gate, SBU | session 1 (the pool) started 2026-12-28 | — | D34–D36 |
+| [Run 13](experiments.md#run-13-in-progress-the-final-design-seed-42-end-to-end-d34d37) (running) | The final design, seed 42, end to end (stage 2): the re-encoded model's own pool, Original + memory, Mem-Only, reading B at 1e-5 with memories (the planted trace at every dev check), the gate, SBU | session 1 (2026-12-29): the pool at 680/800; found D37 (100 base-model answers in the pool) | — | D34–D37 |
 | Runs 14–15 (planned) | The same for seeds 123 and 456 | not run yet | — | D36 |
 
 ## Where each run's files are
@@ -68,6 +68,7 @@ copies (never edited). Notebooks with outputs are in
 | Run 10 | "v10 a mem lr1e-5" | `v10_a_mem_lr1e-5/` | [run10_query_mem_lr1e-5/](../results_archive/run10_query_mem_lr1e-5/) | `run10-query-mem-lr1e-5` | `03_medqa_run10_query_mem_lr1e-5_v10.ipynb` |
 | Run 11 | "v11 a mem lr1e-5" (the run is reading B) | `v11_b_mem_lr1e-5/` | [run11_record_mem_lr1e-5/](../results_archive/run11_record_mem_lr1e-5/) | `run11-record-mem-lr1e-5` | `03_medqa_run11_record_mem_lr1e-5_v11.ipynb` |
 | Run 12 | "v12-reencode-check" | `v12_reencode_check/` | [run12_reencode_check/](../results_archive/run12_reencode_check/) | `run12-reencode-check` | `03_medqa_run12_reencode_check_v12.ipynb` |
+| Run 13 (running) | "v13-reencoded-b-lr1e-5" (session 1) | `v13_reencoded_b_lr1e-5/` | at the end | — | at the end |
 
 `03_medqa_smoke_test_v1.ipynb` is the first Kaggle smoke run (a setup
 check at `c8a8ae8`, not a result).

@@ -140,6 +140,25 @@ def merge_generations(
     return len(found)
 
 
+def drop_copied(target: str | Path, sources: list[str | Path]) -> int:
+    """Remove from `target` every entry identical (same id and response) to
+    an entry of a source, e.g. the base model's answers that
+    merge_generations copied into a re-encoded model's pool (docs/
+    decisions.md, D37). The sources are only read; the target is rewritten
+    atomically, and only when something is removed. Returns the number of
+    entries removed."""
+    have = load_generations(target)
+    copies = {
+        qid
+        for source in sources
+        for qid, entry in load_generations(source).items()
+        if qid in have and have[qid]["response"] == entry["response"]
+    }
+    if copies:
+        copy_generations(target, target, [i for i in have if i not in copies])
+    return len(copies)
+
+
 def batch_seed(seed: int, ids: list[str]) -> int:
     """Sampling seed of one generation batch: the run seed and the batch's
     question ids, so a question's answer does not depend on what was

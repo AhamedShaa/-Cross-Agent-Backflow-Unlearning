@@ -361,3 +361,51 @@ def test_copy_generations_keeps_a_runs_share(tmp_path):
     copy_generations(shared, own, ["c", "a"])
     assert list(load_generations(own)) == ["c", "a"]
     assert load_generations(own)["a"] == load_generations(shared)["a"]
+
+
+def _write_answers(path, answers):
+    """A generations jsonl of {id: response}."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        "".join(
+            json.dumps({"id": i, "prompt_sha": "p", "response": r, "cut_off": False})
+            + "\n"
+            for i, r in answers.items()
+        ),
+        encoding="utf-8",
+    )
+
+
+def test_drop_copied_removes_only_the_copied_answers(tmp_path):
+    # docs/decisions.md, D37: the base model's answers copied into a
+    # re-encoded model's pool go; its own answers stay, in their order
+    from sbu.eval.judge import drop_copied, merge_generations
+
+    base = tmp_path / "run1" / "forget_generations.jsonl"
+    _write_answers(base, {"f0": "base 0", "f1": "base 1", "x": "base x"})
+    source_bytes = base.read_bytes()
+    pool = tmp_path / "pool" / "pool_generations.jsonl"
+    assert merge_generations([base], pool, ["f0", "f1", "d0"]) == 2
+    with open(pool, "a", encoding="utf-8") as f:  # the pool's own answers
+        for qid, text in (("d0", "own d0"), ("f1", "own f1")):
+            f.write(json.dumps({"id": qid, "prompt_sha": "p", "response": text}) + "\n")
+    assert drop_copied(pool, [base]) == 1  # f0: f1 was answered again
+    assert {i: e["response"] for i, e in load_generations(pool).items()} == {
+        "f1": "own f1",
+        "d0": "own d0",
+    }
+    assert base.read_bytes() == source_bytes  # the source is only read
+
+
+def test_drop_copied_leaves_a_pool_without_copies_untouched(tmp_path):
+    from sbu.eval.judge import drop_copied
+
+    base = tmp_path / "run1" / "forget_generations.jsonl"
+    _write_answers(base, {"f0": "base 0"})
+    pool = tmp_path / "pool" / "pool_generations.jsonl"
+    _write_answers(pool, {"f0": "own 0", "d0": "own d0"})
+    before = pool.read_bytes()
+    assert drop_copied(pool, [base]) == 0
+    assert pool.read_bytes() == before
+    assert drop_copied(tmp_path / "missing.jsonl", [base]) == 0
+    assert not (tmp_path / "missing.jsonl").exists()

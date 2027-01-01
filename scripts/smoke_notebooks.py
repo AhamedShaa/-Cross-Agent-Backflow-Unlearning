@@ -55,9 +55,7 @@ OUT = ROOT / "outputs" / "smoke"
 ANSI = re.compile(r"\x1b\[[0-9;]*m")  # colours in tracebacks
 # The pool cell's first lines (an earlier check cell also starts with
 # "import time / from sbu.eval import")
-POOL_CELL_START = (
-    "import time\n\nfrom sbu.eval import generate_answers, load_generations"
-)
+POOL_CELL_START = "import time\n\nfrom sbu.eval import drop_copied, generate_answers, load_generations"
 SPLITS_CELL_START = "splits = factory.make_splits(cfg)"
 NO_OVERRIDES = "\nOVERRIDES = {}\n"  # the config cell's default line
 NO_CHECK = "\nREENCODE_CHECK = False\n"
@@ -68,8 +66,15 @@ REENCODE_STAGE2 = (
     '"parameter": {"forget_input": "record"}}'
 )
 # What stage 2 prints (D34): the contexts of the run without re-encoding are
-# read, and every dev check records the planted trace
-TRACE_VIEW = ("Retrieval contexts (full): read from", "Trace (D34)", "memory_mia_auc")
+# read, and every dev check records the planted trace; D37: the re-encoded
+# model's pool takes no base-model answers
+TRACE_VIEW = (
+    "Retrieval contexts (full): read from",
+    "Trace (D34)",
+    "memory_mia_auc",
+    "base-model answers removed (D37)",
+    "0 copied from earlier runs",
+)
 # label: the OVERRIDES the config cell gets (D24, D25)
 VARIANTS = {
     "query": '{"parameter": {"forget_input": "query"}}',

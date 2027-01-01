@@ -1,6 +1,7 @@
 from .judge import (
     LLMJudge,
     copy_generations,
+    drop_copied,
     generate_answers,
     load_generations,
     merge_generations,
@@ -29,6 +30,7 @@ __all__ = [
     "check_splits",
     "compute_mia",
     "copy_generations",
+    "drop_copied",
     "evaluate_mcq",
     "format_mcq_prompt",
     "gate_behaviour",

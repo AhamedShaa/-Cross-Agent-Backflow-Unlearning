@@ -213,7 +213,7 @@ def test_outside_kaggle_only_the_smoke_config_runs(monkeypatch):
 def _run_record(cfg, seed, forget):
     """A run record as the notebook writes it (only the fields the
     aggregation reads); `forget` = the Original, Mem-Only and SBU forget
-    accuracies."""
+    accuracies, also used as the memory-text MIA AUC (D37)."""
     from dataclasses import asdict
 
     from sbu.config import apply_overrides
@@ -227,6 +227,9 @@ def _run_record(cfg, seed, forget):
             **dict.fromkeys(metrics, 0.9),
             "mia_auc": 0.5,
             "mia_score": 0.0,
+            "zeroshot_dev_acc": 0.64,
+            "zeroshot_forget_acc": value,
+            "memory_mia_auc": value,
         }
 
     original, mem_only, unlearned = forget
@@ -291,5 +294,27 @@ def test_the_aggregation_averages_every_condition_over_the_seeds(tmp_path, capsy
         "60.00 ± 2.00",
         "-3.00 ± 0.00",
     ]
+    # The dev curve's values at the evaluated update (D37)
+    assert list(table["memory_mia_auc"])[:3] == [
+        "0.63 ± 0.02",
+        "0.62 ± 0.02",
+        "0.60 ± 0.02",
+    ]
+    assert list(table["zeroshot_dev_acc"])[3] == "0.00 ± 0.00"
     per_seed = pd.read_csv(tmp_path / "sbu_results" / "thesis" / f"per_seed_{name}.csv")
     assert list(per_seed["Mem-Only forget_acc"]) == pytest.approx([62.0, 64.0, 60.0])
+
+
+def test_a_re_encoded_models_pool_takes_no_base_model_answers():
+    # docs/decisions.md, D37: Run 13's session 1 copied Run 1's base-model
+    # answers into the re-encoded model's pool
+    cell = generate_notebooks.POOL_CELL
+    guarded = cell.index("if cfg.reencode.enabled:")
+    assert (
+        guarded
+        < cell.index("drop_copied(POOL, sources)")
+        < cell.index("else:", guarded)
+    )
+    assert cell.index("else:", guarded) < cell.index(
+        "merge_generations(sources, POOL, pool_ids)"
+    )

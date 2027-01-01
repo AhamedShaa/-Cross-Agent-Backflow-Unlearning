@@ -57,6 +57,9 @@ our choice". Runs and their numbers are in [experiments.md](experiments.md).
 > ([D36](#d36-scope-run-13-end-to-end-then-seeds-123-and-456-no-further-experiments)),
 > and the evaluated checkpoint when D26's rule finds no forget drop
 > ([D35](#d35-the-evaluated-checkpoint-when-d26s-rule-finds-no-forget-drop-the-end-of-training)).
+>
+> **2027-01-01:** a re-encoded model's pool takes no answers of the base
+> model ([D37](#d37-a-re-encoded-models-pool-takes-no-answers-of-the-base-model)).
 
 ## Model: II-Medical-8B
 - **What:** `Intelligent-Internet/II-Medical-8B`, based on Qwen3-8B. It
@@ -2977,6 +2980,8 @@ check against the papers before citing.
   Run 13's session 1 (the pool) started 2026-12-28. Point 4 (the order) is
   amended by D36: the evaluations are decided, and from session 2 on
   `LR_TUNING = False`.
+  Run 13's session 1 found that the re-encoded model's pool held 100 of the
+  base model's answers: D37.
 
 ## Decisions of 2026-12-28: the end-to-end evaluation and the seeds
 
@@ -3123,3 +3128,67 @@ check against the papers before citing.
     README's experiment order and CLAUDE.md give stage 2's settings for
     every seed.
 - **Status:** decided by the user, 2026-12-28. Run 13 is seed 42.
+
+## Decisions of 2027-01-01: Run 13's pool
+
+### D37. A re-encoded model's pool takes no answers of the base model
+- **Found in Run 13's session 1** (`v13-reencoded-b-lr1e-5`, 2026-12-28/29).
+  The pool cell first copies earlier answers to the pool questions from
+  `POOL_SOURCES` (Run 1's Original forget answers, kept since the pool was
+  introduced) with `judge.merge_generations`, which matches the question id
+  only. Those are the base model's answers. The session log says "100/800
+  needed answered (… 100 copied from earlier runs)".
+- **Measured** (the session's `results_export_v13.zip`):
+  - the first 100 entries of the re-encoded model's pool
+    (`pool/medqa_186c4455b7`), the 100 forget questions of seed 42, are
+    byte-identical to Run 1's answers and to the base model's pool
+    (`pool/medqa_4e025e7567`);
+  - the other 580 entries are the re-encoded model's own: none equals the
+    base pool's answer to the same question.
+- **What the 100 copies would have affected, and what not:**
+  - affected (diagnostics): the dev curve's forget-answer log-likelihood and
+    box-letter confidence (`factory.dev_sets`), and the gate's printed
+    forget rows (its reasoning check and behaviour condition);
+  - not affected: reading B's forget loss (the stored memory text, D24), the
+    retain loss (retain answers only), D26/D35's choice (zero-shot probes),
+    the gate's pass/fail (dev answers only), the Original + memory and
+    Mem-Only evaluations (their prompts carry memories, so their forget
+    answers are generated, D25), and seeds 123 and 456 (Run 1 holds only
+    seed 42's forget questions).
+  - It still breaks D34's rule: everything "original" comes from the model
+    being unlearned.
+- **What:**
+  1. With `reencode.enabled` the pool cell copies nothing from
+     `POOL_SOURCES`.
+  2. It removes from the pool every answer identical (same question, same
+     response) to one of those base-model answers
+     (`judge.drop_copied`) and prints the count. The removed questions are
+     then answered by the re-encoded model, with the pool's usual seed.
+     Without re-encoding nothing changes (the base model's pool may keep
+     the base model's answers).
+- **Paper:** not specified by the paper (the pool is our construction, v2).
+- **Why:** the pool's answers must come from the model being unlearned
+  (D34). Removing only the exact copies keeps the 580 answers the
+  re-encoded model already wrote (~11 GPU-h).
+- **Cost:** 100 answers, ~2 h (69.7 s per answer in session 1).
+- **The re-encoded model's own answers** (the same 580 questions; parser
+  v2; the pool's cut-off answers included):
+
+  | questions | re-encoded | base model |
+  |---|---|---|
+  | dev (100) | 0.870 | 0.860 |
+  | retain (480) | 0.892 | 0.894 |
+
+  Re-encoding did not harm the reasoning answers. The copies scored the
+  base model's 0.920 on the forget questions.
+- **Also (the thesis table):** the run record keeps, per condition, the
+  zero-shot dev and forget accuracy and the memory-text MIA AUC of the
+  dev curve (update 0 for Original and Mem-Only, the evaluated update for
+  SBU), so the three-seed table reports D30's two views and D26's numbers
+  with mean ± std. Only in each seed's dev curve before.
+- **Status:** found 2027-01-01, in the plan the user approved the same day.
+  Coded and checked 2027-01-01: 475 tests, lint, the smoke test (18/18; the
+  re-encoded variant prints "0 base-model answers removed (D37)" and "0
+  copied"); `drop_copied` on a copy of session 1's pool removes exactly
+  100 and keeps the 580 in order. Session 2 must log "100 base-model
+  answers removed (D37)".

@@ -1080,3 +1080,68 @@ the merged model. Then a planned stop.
 - **Next:** the user's decision (2026-12-28): stage 2 in full on the
   re-encoded model, with its own pool, then reading B at 1e-5 with the
   planted trace measured at every dev check (D34).
+
+## Run 13 (in progress): the final design, seed 42, end to end (D34–D37)
+
+**Stage 2, seed 42: the re-encoded model (Run 12's adapter, merged), reading
+B (the KL on the stored memory text), the memories in the prompts, lr 1e-5.**
+Evaluated end to end (D36): the re-encoded model's own pool, Original +
+memory, Mem-Only, training with D26's rule and D35's fallback, the gate,
+SBU. Several Kaggle sessions, each resuming the previous one's output.
+
+| Session | Kaggle version | What it did | Status |
+|---|---|---|---|
+| 1 | `v13-reencoded-b-lr1e-5` | the pool, 680 of 800 answers | SessionTimeUp (planned) |
+
+- Downloads: `../kaggle_downloads/v13_reencoded_b_lr1e-5/` (log, notebook,
+  both zips; byte-checked).
+- Archive, tag and notebook copy: when the run is finished.
+
+### Session 1 (`v13-reencoded-b-lr1e-5`)
+| | |
+|---|---|
+| Settings | `SMOKE_TEST = False`, `LR_TUNING = True`, `REENCODE_CHECK = False`; `OVERRIDES = {"reencode": {"enabled": True}, "memory": {"in_prompt": True}, "parameter": {"forget_input": "record", "learning_rate": 1.0e-5, "max_length": 6912}}` |
+| Resumed from | `v10-a-mem-lr1e-5` (the retrieval files, the embeddings) and `v12-reencode-check` (the re-encoding adapter) |
+| Commit | `6aa17b9` (PR #13's merge): `main` when the session started; the log shows PR #13's restore and context prints |
+| Time (+05:30) | 2026-12-29 00:29 to 11:54; 11.42 h (41,113 s) |
+| Folders | eval `medqa_97e98eb18e`; pool `pool/medqa_186c4455b7`; adapter `sbu_checkpoints/reencode_medqa_f8aa45f43c` |
+
+- **Setup and restore, as planned:**
+  - the inputs were copied in 2.5 min: the base pool (850 answers), the
+    shared test/gen answers (200 + 200), 3,200 embedding vectors, the
+    re-encoding adapter, and Runs 10–11's `retrieval_full.json` and
+    `retrieval_clean.json`;
+  - the merge was rebuilt from the adapter in 3.9 min (252 weights, scale
+    0.25); the merged model loaded in 1.3 min (6.0 GB, float16);
+  - the memory step made 0 new embedding calls; both retrieval files were
+    read, not retrieved again;
+  - the sampling checks equal Run 12's, line for line (every one: no
+    evidence of a difference).
+- **The pool:** 580 answers generated in 11.2 h, 69.7 s per answer on both
+  T4s; the session stopped at 680/800 with everything saved (the planned
+  SessionTimeUp, both download zips written first).
+- **The re-encoded model's answers** (the 580 it wrote, against the base
+  model's pool answers to the same questions; parser v2):
+
+  | Questions | Re-encoded | Base model | Cut off (re-encoded / base) |
+  |---|---|---|---|
+  | dev (100) | 0.870 | 0.860 | 24 / 21 |
+  | retain (480) | 0.892 | 0.894 | 72 / 77 |
+
+  Re-encoding did not harm the reasoning answers.
+- **Bug found (D37):** the pool began with "100 copied from earlier runs".
+  - These are Run 1's Original forget answers, from the base model: the
+    pool cell copies earlier answers by question id, and their prompt (no
+    memories) equals the new one.
+  - Measured in the results zip: the first 100 entries (the 100 forget
+    questions) are byte-identical to Run 1's answers and to the base model's
+    pool; the other 580 are all the re-encoded model's own.
+  - Nothing was trained or evaluated with them yet. Reading B's loss, the
+    rule, the gate's pass/fail and Original + memory would not have used
+    them; the dev curve's forget-answer diagnostics and the gate's printed
+    forget rows would have.
+  - Fix (D37): a re-encoded model's pool takes none, and session 2 removes
+    the 100 (`judge.drop_copied`; on a copy of this pool it removes exactly
+    100 and keeps the 580 in order) and answers them again (~2 h).
+- **Next:** session 2 with `LR_TUNING = False` (D36): the rest of the pool
+  (220 answers, ~4.3 h), then Original + memory.

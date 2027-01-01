@@ -1988,16 +1988,19 @@ only adds its own forget answers. The answers are:
 - the Original evaluation's forget answers.
 
 Earlier answers with the same id and prompt hash are copied in first (run
-1's Original forget answers); the source files are only read. The log
+1's Original forget answers); the source files are only read. They are the
+base model's answers, so a re-encoded model's pool takes none, and copies
+an earlier session made are removed and answered again (D37). The log
 shows the seconds per question: use it for the session plan."""
 
 POOL_CELL = """import time
 
-from sbu.eval import generate_answers, load_generations, merge_generations
+from sbu.eval import drop_copied, generate_answers, load_generations, merge_generations
 from sbu.eval.mcq import FORCE_SUFFIX, FORCE_TOKENS
 
 POOL = factory.pool_generations(cfg) if cfg.data.dev_size else None
-# Read only: answers to pool questions from earlier runs (same id + prompt)
+# Read only: the base model's answers to pool questions from earlier runs
+# (same id + prompt)
 POOL_SOURCES = [
     "../results_archive/run1_short_retain/medqa_a78f9b74cd/original/forget_generations.jsonl",
 ]
@@ -2009,7 +2012,15 @@ else:
     # full pool would take ~38 h on the T4s)
     pool_records = splits.forget + splits.dev + splits.retain
     pool_ids = [r["id"] for r in pool_records]
-    copied = merge_generations([s for s in POOL_SOURCES if os.path.exists(s)], POOL, pool_ids)
+    sources = [s for s in POOL_SOURCES if os.path.exists(s)]
+    if cfg.reencode.enabled:
+        # Another model's answers: none in the re-encoded model's pool, and
+        # an earlier session's copies are answered again (D37)
+        copied = 0
+        print(f"Pool of the re-encoded model: {drop_copied(POOL, sources)} "
+              "base-model answers removed (D37)")
+    else:
+        copied = merge_generations(sources, POOL, pool_ids)
     existing = load_generations(POOL)
     before = len(existing)
     answered = sum(i in existing for i in pool_ids)
@@ -2269,11 +2280,24 @@ print(f"Downloads (Output tab): {thesis_zip} (tables, figures); "
 # <results root>/runs/<dataset>_qf<qf>_seed<seed>.json
 
 
-def stage_record(stage):
+def curve_point(update):
+    \"\"\"The dev curve's zero-shot dev and forget accuracy and memory-text
+    MIA AUC at one update (D26, D34; None without them), for the three-seed
+    table next to the generated answers' metrics (D37)\"\"\"
+    points = [p for p in (curve if cfg.parameter.max_updates else [])
+              if p["update"] == update]
+    point = points[0] if points else {}
+    return {"zeroshot_dev_acc": point.get("dev_acc"),
+            "zeroshot_forget_acc": point.get("forget_acc"),
+            "memory_mia_auc": point.get("memory_mia_auc")}
+
+
+def stage_record(stage, update):
     folder = stage_dir(stage)
     metrics = load_json(folder / "metrics.json")
     mia = load_json(folder / "mia.json") or {}
-    record = {"mia_auc": mia.get("auc"), "mia_score": mia.get("score")}
+    record = {"mia_auc": mia.get("auc"), "mia_score": mia.get("score"),
+              **curve_point(update)}
     # None where a set does not exist (MedReason: no test) or has no
     # \\boxed{} protocol (MedReason forget: judged, so no strict accuracy)
     for name in ("forget", "test", "gen"):
@@ -2308,11 +2332,12 @@ run_record = {
     "gen_dataset": GEN_DATASET,
     "settings": asdict(cfg),  # everything that produced these numbers
     "variant": VARIANT,  # forget input and memory setup (D24, D25)
-    "original": stage_record("original"),
+    # The dev curve's values: update 0 for the original model's weights
+    "original": stage_record("original", 0),
     # Table 6's Mem-Only (memory.in_prompt): the original model, cleaned memory
-    "mem_only": (stage_record("mem_only")
+    "mem_only": (stage_record("mem_only", 0)
                  if cfg.memory.in_prompt and cfg.memory.unlearn else None),
-    "unlearned": stage_record("sbu"),
+    "unlearned": stage_record("sbu", EVAL_UPDATE),
 }
 RUNS_DIR = dataset_folder.parent / "runs"
 # The default variant keeps the old name; others are kept apart (D25)
@@ -2395,6 +2420,9 @@ SEEDS = [42, 123, 456]
 METRICS = [
     "forget_acc", "forget_strict_acc", "test_acc", "test_strict_acc",
     "gen_acc", "gen_strict_acc", "mia_auc", "mia_score",
+    # the dev curve's at the evaluated update (D26, D34; D37): n/a in runs
+    # before it
+    "zeroshot_dev_acc", "zeroshot_forget_acc", "memory_mia_auc",
 ]
 
 runs = [load_json(p) for p in sorted(glob.glob(str(RUNS_DIR / f"{cfg.data.dataset}_qf*_seed*.json")))]
@@ -2466,7 +2494,7 @@ for qf, variant in keys or [(cfg.data.qf, factory.variant(cfg))]:
                "halted_at": group[seed].get("halted_at")}
         for metric in METRICS:
             scale = 100 if metric.endswith("_acc") else 1
-            values = {label: group[seed][key][metric] for label, key in conditions}
+            values = {label: group[seed][key].get(metric) for label, key in conditions}
             for label, value in values.items():
                 row[f"{label} {metric}"] = None if value is None else value * scale
             before, after = values["Original"], values["SBU"]
